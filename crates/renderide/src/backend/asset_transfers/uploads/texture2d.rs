@@ -12,12 +12,12 @@ use super::super::pending::PendingTextureUpload;
 use super::super::texture_task::TextureUploadTask;
 use super::PENDING_TEXTURE_UPLOAD_WARN_THRESHOLD;
 use super::allocations::flush_pending_texture_allocations;
-use super::texture_common::{TextureUploadAdmission, admit_texture_upload_data};
+use super::texture_common::{
+    TextureUploadAdmission, admit_texture_upload_data, warn_rejected_upload,
+};
 
-enum TextureUploadEnqueueResult {
-    Enqueued,
-    Defer(SetTexture2DData),
-    QueueFull { asset_id: i32 },
+fn complete_texture_upload(ipc: Option<&mut DualQueueIpc>, asset_id: i32) {
+    send_texture_2d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
 }
 
 fn send_texture_2d_result(
@@ -103,6 +103,7 @@ pub fn on_set_texture_2d_format(
         props.as_ref(),
     ) else {
         logger::warn!("texture {id}: SetTexture2DFormat rejected (bad size or device)");
+        discard_texture_storage(queue, id, ipc.as_deref_mut());
         send_texture_2d_result(
             ipc.as_deref_mut(),
             id,
@@ -155,8 +156,17 @@ pub fn on_set_texture_2d_data(
     _shm: Option<&mut SharedMemoryAccessor>,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    let Some(d) = admit_texture_upload_data(TextureUploadAdmission {
-        asset_id: d.asset_id,
+    submit_texture_upload(queue, d, ipc);
+}
+
+fn submit_texture_upload(
+    queue: &mut AssetTransferQueue,
+    d: SetTexture2DData,
+    mut ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    let asset_id = d.asset_id;
+    let admission = admit_texture_upload_data(TextureUploadAdmission {
+        asset_id,
         payload_len: d.data.length,
         data: d,
         kind: "texture",
@@ -168,10 +178,12 @@ pub fn on_set_texture_2d_data(
         push_pending: push_pending_texture_upload,
         has_resident: |queue, id| queue.pools.texture_pool.get(id).is_some(),
         flush_allocations: flush_pending_texture_allocations,
-    }) else {
-        return;
+    });
+    let Some(d) =
+        admission.ready_or_acknowledge(|| complete_texture_upload(ipc.as_deref_mut(), asset_id))
+    else {
+        return false;
     };
-    let asset_id = d.asset_id;
     logger::trace!(
         "texture_upload enqueue asset_id={} payload_bytes={} high_priority={} has_region={} mip_count={} start_mip={}",
         asset_id,
@@ -182,8 +194,12 @@ pub fn on_set_texture_2d_data(
         d.start_mip_level,
     );
 
-    let enqueue_result = enqueue_texture_upload_task(queue, d);
-    handle_live_texture_upload_enqueue_result(queue, enqueue_result, ipc);
+    if let Err(reason) = enqueue_texture_upload_task(queue, d) {
+        warn_rejected_upload("texture", asset_id, reason);
+        complete_texture_upload(ipc, asset_id);
+        return false;
+    }
+    true
 }
 
 /// Replay pending texture data after GPU attach (enqueue only; caller runs [`super::super::integrator::drain_asset_tasks_unbounded`]).
@@ -195,24 +211,33 @@ pub fn try_texture_upload_with_device(
     _consume_texture_upload_budget: bool,
 ) {
     if pending_texture_upload_is_stale(queue, &pending) {
-        logger::trace!(
-            "texture {}: dropped stale deferred upload generation {:?}",
-            pending.data.asset_id,
-            pending.generation
-        );
+        warn_rejected_upload("texture", pending.data.asset_id, "stale upload generation");
+        complete_texture_upload(ipc, pending.data.asset_id);
         return;
     }
-    let enqueue_result = enqueue_texture_upload_task(queue, pending.data.clone());
-    handle_replayed_texture_upload_enqueue_result(queue, pending, enqueue_result, ipc);
+    submit_texture_upload(queue, pending.data, ipc);
 }
 
 /// Remove a texture asset from CPU tables and the pool.
-pub fn on_unload_texture_2d(queue: &mut AssetTransferQueue, u: UnloadTexture2D) {
+pub fn on_unload_texture_2d(
+    queue: &mut AssetTransferQueue,
+    u: UnloadTexture2D,
+    ipc: Option<&mut DualQueueIpc>,
+) {
     let id = u.asset_id;
     queue.catalogs.texture_formats.remove(&id);
     queue.catalogs.texture_properties.remove(&id);
     queue.invalidate_texture_upload_generation(id);
-    remove_pending_texture_uploads_for_asset(queue, id);
+    discard_texture_storage(queue, id, ipc);
+}
+
+// A rejected replacement format cannot safely receive uploads into the old allocation.
+fn discard_texture_storage(
+    queue: &mut AssetTransferQueue,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) {
+    remove_pending_texture_uploads_for_asset(queue, id, ipc);
     if let Some(texture) = queue.pools.texture_pool.take(id) {
         queue
             .integrator_mut()
@@ -223,98 +248,24 @@ pub fn on_unload_texture_2d(queue: &mut AssetTransferQueue, u: UnloadTexture2D) 
 fn enqueue_texture_upload_task(
     queue: &mut AssetTransferQueue,
     d: SetTexture2DData,
-) -> TextureUploadEnqueueResult {
+) -> Result<(), &'static str> {
     let id = d.asset_id;
     let Some(fmt) = queue.catalogs.texture_formats.get(&id).cloned() else {
-        logger::warn!("texture {id}: missing format");
-        return TextureUploadEnqueueResult::Defer(d);
+        return Err("missing format");
     };
     let Some(wgpu_fmt) = queue.pools.texture_pool.get(id).map(|t| t.wgpu_format) else {
-        logger::warn!("texture {id}: missing GPU texture");
-        return TextureUploadEnqueueResult::Defer(d);
+        return Err("missing GPU texture");
     };
     let Some(generation) = queue.current_texture_upload_generation(id) else {
-        logger::warn!("texture {id}: missing upload generation");
-        return TextureUploadEnqueueResult::Defer(d);
+        return Err("missing upload generation");
     };
     let high = d.high_priority;
     let task = AssetTask::Texture(TextureUploadTask::new(d, fmt, wgpu_fmt, generation));
     if queue.integrator_mut().enqueue(task, high) {
-        TextureUploadEnqueueResult::Enqueued
+        Ok(())
     } else {
-        TextureUploadEnqueueResult::QueueFull { asset_id: id }
+        Err("asset integrator full")
     }
-}
-
-fn handle_live_texture_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    result: TextureUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) {
-    match result {
-        TextureUploadEnqueueResult::Enqueued => {}
-        TextureUploadEnqueueResult::Defer(data) => {
-            retain_deferred_texture_upload(queue, data, "live enqueue prerequisites changed");
-        }
-        TextureUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "texture {asset_id}: rejected data upload because asset integrator is full"
-            );
-            send_texture_2d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-        }
-    }
-}
-
-fn handle_replayed_texture_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetTexture2DData>,
-    result: TextureUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) -> bool {
-    match result {
-        TextureUploadEnqueueResult::Enqueued => true,
-        TextureUploadEnqueueResult::Defer(_data) => {
-            retain_deferred_texture_upload_record(queue, pending, "replay prerequisites changed");
-            false
-        }
-        TextureUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "texture {asset_id}: dropping replayed upload because asset integrator is full"
-            );
-            send_texture_2d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-            false
-        }
-    }
-}
-
-fn retain_deferred_texture_upload(
-    queue: &mut AssetTransferQueue,
-    data: SetTexture2DData,
-    reason: &'static str,
-) -> bool {
-    let generation = queue.current_texture_upload_generation(data.asset_id);
-    retain_deferred_texture_upload_record(
-        queue,
-        PendingTextureUpload::new(data, generation),
-        reason,
-    )
-}
-
-fn retain_deferred_texture_upload_record(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetTexture2DData>,
-    reason: &'static str,
-) -> bool {
-    if queue.pending.pending_texture_uploads.len() >= PENDING_TEXTURE_UPLOAD_WARN_THRESHOLD {
-        logger::warn!(
-            "texture {}: dropping deferred upload because pending queue reached cap {} ({reason})",
-            pending.data.asset_id,
-            PENDING_TEXTURE_UPLOAD_WARN_THRESHOLD
-        );
-        return false;
-    }
-    queue.pending.pending_texture_uploads.push_back(pending);
-    true
 }
 
 fn replay_pending_texture_uploads_for_asset(
@@ -330,39 +281,41 @@ fn replay_pending_texture_uploads_for_asset(
         if pending_upload.data.asset_id == asset_id {
             if pending_texture_upload_is_stale(queue, &pending_upload) {
                 dropped_stale += 1;
-            } else {
-                let enqueue_result =
-                    enqueue_texture_upload_task(queue, pending_upload.data.clone());
-                if handle_replayed_texture_upload_enqueue_result(
-                    queue,
-                    pending_upload,
-                    enqueue_result,
-                    ipc.as_deref_mut(),
-                ) {
-                    replayed += 1;
-                }
+                complete_texture_upload(ipc.as_deref_mut(), asset_id);
+            } else if submit_texture_upload(queue, pending_upload.data, ipc.as_deref_mut()) {
+                replayed += 1;
             }
         } else {
-            retain_deferred_texture_upload_record(queue, pending_upload, "unrelated replay");
+            queue
+                .pending
+                .pending_texture_uploads
+                .push_back(pending_upload);
         }
     }
     if replayed > 0 {
         logger::debug!("texture {asset_id}: replayed {replayed} deferred data upload(s)");
     }
     if dropped_stale > 0 {
-        logger::debug!("texture {asset_id}: dropped {dropped_stale} stale deferred upload(s)");
+        warn_rejected_upload("texture", asset_id, "stale deferred uploads");
     }
 }
 
-fn remove_pending_texture_uploads_for_asset(queue: &mut AssetTransferQueue, asset_id: i32) {
+fn remove_pending_texture_uploads_for_asset(
+    queue: &mut AssetTransferQueue,
+    asset_id: i32,
+    mut ipc: Option<&mut DualQueueIpc>,
+) {
     let pending_before = queue.pending.pending_texture_uploads.len();
     queue
         .pending
         .pending_texture_uploads
         .retain(|upload| upload.data.asset_id != asset_id);
     let removed = pending_before.saturating_sub(queue.pending.pending_texture_uploads.len());
+    for _ in 0..removed {
+        complete_texture_upload(ipc.as_deref_mut(), asset_id);
+    }
     if removed > 0 {
-        logger::debug!("texture {asset_id}: removed {removed} deferred upload(s) on unload");
+        logger::debug!("texture {asset_id}: removed {removed} deferred upload(s)");
     }
 }
 
@@ -500,7 +453,7 @@ mod tests {
         on_set_texture_2d_data(&mut queue, data(7), None, None);
         on_set_texture_2d_data(&mut queue, data(8), None, None);
 
-        on_unload_texture_2d(&mut queue, UnloadTexture2D { asset_id: 7 });
+        on_unload_texture_2d(&mut queue, UnloadTexture2D { asset_id: 7 }, None);
 
         assert_eq!(queue.pending.pending_texture_uploads.len(), 1);
         assert_eq!(queue.pending.pending_texture_uploads[0].data.asset_id, 8);

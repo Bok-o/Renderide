@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crate::crash_context::{self, RenderMode, TargetMode, TickPhase};
+use crate::diagnostics::Heartbeat;
 use crate::gpu::GpuContext;
 use crate::ipc::HeadlessParams;
 use crate::run_error::RunError;
@@ -26,9 +27,18 @@ pub(crate) fn run_headless(
     params: HeadlessParams,
     external_shutdown: Option<ExternalShutdownCoordinator>,
     gpu_config: GpuStartupConfig,
+    main_heartbeat: Option<&Heartbeat>,
 ) -> Result<RunExit, RunError> {
+    let startup_pause = main_heartbeat.map(Heartbeat::pause);
     let mut driver = HeadlessDriver::new(runtime, params, external_shutdown, gpu_config)?;
-    driver.run()
+    drop(startup_pause);
+    let exit = driver.run(main_heartbeat);
+    let _shutdown_pause = main_heartbeat.map(Heartbeat::pause);
+    if exit == RunExit::Clean {
+        driver.drain_graceful_shutdown();
+    }
+    drop(driver);
+    Ok(exit)
 }
 
 struct HeadlessDriver<'a> {
@@ -38,6 +48,18 @@ struct HeadlessDriver<'a> {
     gpu: GpuContext,
     schedule: HeadlessSchedule,
     frames_written: u64,
+}
+
+/// Even a long render interval still runs lockstep ticks that report progress.
+fn begin_headless_tick(
+    schedule: &HeadlessSchedule,
+    now: Instant,
+    main_heartbeat: Option<&Heartbeat>,
+) -> HeadlessTickKind {
+    if let Some(heartbeat) = main_heartbeat {
+        heartbeat.pet();
+    }
+    schedule.tick_kind(now)
 }
 
 impl<'a> HeadlessDriver<'a> {
@@ -79,27 +101,26 @@ impl<'a> HeadlessDriver<'a> {
         })
     }
 
-    fn run(&mut self) -> Result<RunExit, RunError> {
+    fn run(&mut self, main_heartbeat: Option<&Heartbeat>) -> RunExit {
         loop {
             if self.external_shutdown_requested() {
                 logger::info!("Headless: external shutdown requested, exiting");
-                self.drain_graceful_shutdown();
-                break;
+                return RunExit::Clean;
             }
 
             let now = Instant::now();
+            let tick_kind = begin_headless_tick(&self.schedule, now, main_heartbeat);
             crash_context::set_tick_phase(TickPhase::Headless);
             self.runtime.tick_frame_wall_clock_begin(now);
-            let tick_kind = self.schedule.tick_kind(now);
             let outcome = self.run_tick(tick_kind);
             let render_skipped = outcome.render_skipped;
             if let Some(exit) = self.handle_tick_outcome(outcome) {
-                return Ok(exit);
+                return exit;
             }
+            // The synchronous PNG readback and cadence sleep can both block.
+            let _pause = main_heartbeat.map(Heartbeat::pause);
             self.after_tick(tick_kind, render_skipped);
         }
-
-        Ok(RunExit::Clean)
     }
 
     fn external_shutdown_requested(&self) -> bool {
@@ -126,12 +147,11 @@ impl<'a> HeadlessDriver<'a> {
         }
     }
 
-    fn handle_tick_outcome(&mut self, outcome: TickOutcome) -> Option<RunExit> {
+    fn handle_tick_outcome(&self, outcome: TickOutcome) -> Option<RunExit> {
         if outcome.shutdown_requested {
             logger::info!("Headless: host shutdown requested, exiting");
             self.runtime
                 .log_compact_renderer_summary("headless-host-shutdown");
-            self.drain_graceful_shutdown();
             return Some(RunExit::Clean);
         }
         if outcome.fatal_error {
@@ -190,6 +210,27 @@ impl<'a> HeadlessDriver<'a> {
         } else {
             self.frames_written = self.frames_written.saturating_add(1);
             logger::trace!("Headless wrote PNG #{}", self.frames_written);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_and_lockstep_only_ticks_both_refresh_the_main_heartbeat() {
+        let now = Instant::now();
+        let mut schedule = HeadlessSchedule::new(60_000, now);
+        for expected in [HeadlessTickKind::FullFrame, HeadlessTickKind::LockstepOnly] {
+            Heartbeat::assert_petted_during(|heartbeat| {
+                assert_eq!(
+                    begin_headless_tick(&schedule, now, Some(heartbeat)),
+                    expected
+                );
+            });
+            assert_eq!(begin_headless_tick(&schedule, now, None), expected);
+            schedule.complete_full_frame(now);
         }
     }
 }

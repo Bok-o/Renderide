@@ -33,6 +33,10 @@ pub fn run() -> Result<RunExit, RunError> {
     let logging = logging::init_logging()?;
     let app_config = config::load_app_config(logging.log_level_cli);
     let mut runtime = runtime::build_runtime(&app_config.load)?;
+    if runtime.shutdown_requested() {
+        logger::info!("Host requested shutdown during IPC initialization");
+        return Ok(RunExit::Clean);
+    }
     let services = services::install_app_services(app_config.load.settings.watchdog);
 
     if let Some(headless_params) = get_headless_params() {
@@ -46,6 +50,7 @@ pub fn run() -> Result<RunExit, RunError> {
             headless_params,
             external_shutdown,
             app_config.gpu,
+            main_heartbeat.as_ref(),
         );
         drop(main_heartbeat);
         drop(watchdog);

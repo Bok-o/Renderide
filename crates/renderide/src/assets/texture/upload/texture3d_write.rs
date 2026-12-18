@@ -122,7 +122,7 @@ fn texture3d_mip_volume_payload_slice<'a>(
     Ok((w, h, d, mip_src, slice_bytes, vol_bytes))
 }
 
-/// Prepares decoded RGBA8 slab or passes raw host bytes through for 3D volume upload.
+/// Prepares a volume using native bytes, per-slice RGBA8 decode or float narrowing.
 fn texture3d_mip_to_upload_pixels(
     ctx: MipUploadFormatCtx,
     geom: Texture3dMipGeom,
@@ -167,7 +167,7 @@ fn texture3d_mip_to_upload_pixels(
                 "texture3d {asset_id}: host {fmt_format:?} must decode to RGBA but GPU format is {wgpu_format:?}"
             )));
         }
-        mip_src.to_vec()
+        ctx.copy_or_convert_float_pixels(mip_src)?
     };
     Ok(pixels)
 }
@@ -563,6 +563,57 @@ mod tests {
     use super::*;
 
     use crate::shared::{ColorProfile, TextureFormat};
+
+    #[test]
+    fn texture3d_bc_fallback_decodes_each_slice_when_only_2d_bc_is_available() {
+        // BC1 color endpoint 0 is red in the first slice and blue in the second.
+        let src = [0x00, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0];
+        let pixels = texture3d_mip_to_upload_pixels(
+            MipUploadFormatCtx {
+                asset_id: 7,
+                fmt_format: TextureFormat::BC1,
+                wgpu_format: wgpu::TextureFormat::Rgba8Unorm,
+                needs_rgba8_decode: false,
+            },
+            Texture3dMipGeom {
+                w: 4,
+                h: 4,
+                d: 2,
+                level_idx: 0,
+                slice_bytes: 8,
+                vol_bytes: src.len(),
+            },
+            &src,
+        )
+        .unwrap();
+        assert_eq!(pixels.len(), 128);
+        assert_eq!(marker_at(&pixels, 4, 4, 0, 0, 0), [255, 0, 0, 255]);
+        assert_eq!(marker_at(&pixels, 4, 4, 3, 3, 1), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn texture3d_float_fallback_converts_the_entire_volume() {
+        let src = [1.0f32, -2.0].map(f32::to_le_bytes).concat();
+        let pixels = texture3d_mip_to_upload_pixels(
+            MipUploadFormatCtx {
+                asset_id: 7,
+                fmt_format: TextureFormat::RFloat,
+                wgpu_format: wgpu::TextureFormat::R16Float,
+                needs_rgba8_decode: false,
+            },
+            Texture3dMipGeom {
+                w: 1,
+                h: 1,
+                d: 2,
+                level_idx: 0,
+                slice_bytes: 4,
+                vol_bytes: src.len(),
+            },
+            &src,
+        )
+        .unwrap();
+        assert_eq!(pixels, [0, 0x3c, 0, 0xc0]);
+    }
 
     /// Builds a Texture3D format record for local upload-layout tests.
     fn texture3d_format(

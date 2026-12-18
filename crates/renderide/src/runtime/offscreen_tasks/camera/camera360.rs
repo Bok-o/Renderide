@@ -35,7 +35,7 @@ use super::{
     CAMERA_TASK_COLOR_FORMAT, CameraReadbackError, CameraTaskExtent, CameraTaskOutputFormat,
     CameraTaskRenderCtx, CameraTaskTargets, alpha_coverage, camera_render_task_layer_policy,
     camera_render_task_post_processing, camera_render_task_scope,
-    draw_filter_from_camera_render_task, output_byte_count, readback_camera_task_texture,
+    draw_filter_from_camera_render_task, plan_camera_output, readback_camera_task_texture,
     write_camera_task_result,
 };
 
@@ -140,16 +140,7 @@ fn plan_camera360_task(
         .parameters
         .as_ref()
         .ok_or(CameraReadbackError::MissingParameters)?;
-    let output_format = CameraTaskOutputFormat::from_texture_format(parameters.texture_format)
-        .ok_or(CameraReadbackError::UnsupportedFormat(
-            parameters.texture_format,
-        ))?;
-    let output_extent = CameraTaskExtent::from_parameters(parameters)?;
-    let required = output_byte_count(output_extent, output_format)?;
-    let actual = usize::try_from(ctx.task.result_data.length).unwrap_or(0);
-    if actual < required {
-        return Err(CameraReadbackError::ResultDescriptorTooSmall { required, actual });
-    }
+    let output = plan_camera_output(parameters, ctx.task.result_data.length, ctx.gpu.limits())?;
     let render_space_id = RenderSpaceId(ctx.task.render_space_id);
     let Some(space) = ctx.scene.space(render_space_id) else {
         return Err(CameraReadbackError::MissingRenderSpace(
@@ -162,9 +153,9 @@ fn plan_camera360_task(
         ));
     }
 
-    let face_size = camera360_face_size_for_extent(output_extent)?;
-    let cube_targets = create_camera360_cube_targets(ctx.gpu, face_size)?;
-    let output_targets = CameraTaskTargets::create(ctx.gpu, output_extent)?;
+    let face_size = camera360_face_size_for_extent(output.extent)?;
+    let cube_targets = create_camera360_cube_targets(ctx.gpu, face_size, output.allocation_bytes)?;
+    let output_targets = CameraTaskTargets::create(ctx.gpu, &output);
     let face_viewport = cube_targets.extent.viewport();
     let filter = draw_filter_from_camera_render_task(ctx.task);
     let clip = camera_render_task_clip(parameters);
@@ -210,7 +201,7 @@ fn plan_camera360_task(
         plans,
         cube_targets,
         output_targets,
-        output_format,
+        output_format: output.format,
     })
 }
 
@@ -218,6 +209,7 @@ fn plan_camera360_task(
 fn create_camera360_cube_targets(
     gpu: &GpuContext,
     face_size: u32,
+    output_bytes: u64,
 ) -> Result<CubeCaptureTargets, CameraReadbackError> {
     CubeCaptureTargets::create(
         gpu,
@@ -226,6 +218,7 @@ fn create_camera360_cube_targets(
         wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
+        output_bytes,
         "renderide-camera360-task-cube",
     )
     .map_err(camera360_target_error)
@@ -234,6 +227,7 @@ fn create_camera360_cube_targets(
 /// Converts shared cubemap allocation failures to CameraRenderTask errors.
 fn camera360_target_error(error: CubeCaptureTargetError) -> CameraReadbackError {
     match error {
+        CubeCaptureTargetError::Budget(error) => CameraReadbackError::Budget(error),
         CubeCaptureTargetError::SizeExceedsLimit { size, max } => {
             CameraReadbackError::ExtentExceedsLimit {
                 width: size,

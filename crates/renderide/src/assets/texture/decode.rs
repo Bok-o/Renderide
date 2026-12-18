@@ -288,28 +288,30 @@ fn decode_astc_with_block(
     Some(bgra_u32_buf_to_rgba8(&buf))
 }
 
-/// Returns true if host mip bytes must be decoded to RGBA8 before [`wgpu::Queue::write_texture`].
+/// These packed host formats need an RGBA8 unpack or swizzle even on fully featured devices.
+pub(super) fn needs_rgba8_unpack(host: TextureFormat) -> bool {
+    use TextureFormat::{ARGB32, Alpha8, BGR565, BGRA32, R8, RGB24, RGB565};
+    matches!(
+        host,
+        RGB24 | ARGB32 | BGRA32 | R8 | Alpha8 | RGB565 | BGR565
+    )
+}
+
+/// Returns true when host mip bytes always need RGBA8 decoding on this device.
 ///
-/// When the device advertises the relevant [`wgpu::Features`] compression family, the host bytes
-/// are uploaded as the native block-compressed GPU format instead (see
-/// [`crate::assets::texture::upload::format_resolve`]). When the feature is missing, the format
-/// falls back to RGBA8 via [`decode_mip_to_rgba8`] so the texture renders correctly with a
-/// quality / VRAM penalty rather than a silent all-RGBA8 reinterpretation.
+/// The upload path also decodes compressed sources whenever the destination is RGBA8, e.g.
+/// for volumes on devices that only support 2D BC textures.
 ///
 /// **BC3nm** normal-map channel packing is handled in shaders (`normal_decode.wgsl`,
 /// `decode_ts_normal_sample_raw`).
 pub fn needs_rgba8_decode_before_upload(device: &wgpu::Device, host: TextureFormat) -> bool {
     use TextureFormat::{
-        ARGB32, ASTC4x4, ASTC5x5, ASTC6x6, ASTC8x8, ASTC10x10, ASTC12x12, Alpha8, BC1, BC2, BC3,
-        BC4, BC5, BC6H, BC7, BGR565, BGRA32, ETC2RGB, ETC2RGBA1, ETC2RGBA8, R8, RGB24, RGB565,
+        ASTC4x4, ASTC5x5, ASTC6x6, ASTC8x8, ASTC10x10, ASTC12x12, BC1, BC2, BC3, BC4, BC5, BC6H,
+        BC7, ETC2RGB, ETC2RGBA1, ETC2RGBA8,
     };
     let feats = device.features();
     let bc_native = feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
     let etc2_native = feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
-    let packed_rgb = matches!(
-        host,
-        RGB24 | ARGB32 | BGRA32 | R8 | Alpha8 | RGB565 | BGR565
-    );
     let bc_cpu_fallback = matches!(host, BC1 | BC2 | BC3 | BC4 | BC5 | BC6H | BC7) && !bc_native;
     let etc2_cpu_fallback = matches!(host, ETC2RGB | ETC2RGBA1 | ETC2RGBA8) && !etc2_native;
     // ASTC is *always* CPU-decoded -- see [`crate::assets::texture::format::map_host_format`] for
@@ -318,7 +320,7 @@ pub fn needs_rgba8_decode_before_upload(device: &wgpu::Device, host: TextureForm
         host,
         ASTC4x4 | ASTC5x5 | ASTC6x6 | ASTC8x8 | ASTC10x10 | ASTC12x12
     );
-    packed_rgb || bc_cpu_fallback || etc2_cpu_fallback || astc_cpu_fallback
+    needs_rgba8_unpack(host) || bc_cpu_fallback || etc2_cpu_fallback || astc_cpu_fallback
 }
 
 fn rgb565_to_rgb8(c: u16) -> (u8, u8, u8) {

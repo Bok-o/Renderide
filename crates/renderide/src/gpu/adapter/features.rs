@@ -20,6 +20,7 @@ pub(crate) fn adapter_render_features_intersection(adapter: &wgpu::Adapter) -> w
 /// Optional adapter features requested for the normal wgpu-owned device path.
 fn optional_render_feature_mask() -> wgpu::Features {
     let compression = wgpu::Features::TEXTURE_COMPRESSION_BC
+        | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
         | wgpu::Features::TEXTURE_COMPRESSION_ETC2
         | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
     let optional_float32_filterable = wgpu::Features::FLOAT32_FILTERABLE;
@@ -40,6 +41,15 @@ fn optional_render_feature_mask() -> wgpu::Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_render_features_include_sampled_texture_capabilities() {
+        assert!(optional_render_feature_mask().contains(
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+                | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
+                | wgpu::Features::FLOAT32_FILTERABLE
+        ));
+    }
 
     #[test]
     fn optional_render_features_include_shader_barycentrics() {

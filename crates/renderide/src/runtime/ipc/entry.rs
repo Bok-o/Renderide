@@ -4,7 +4,7 @@
 //! by [`crate::frontend::dispatch`] and applied by [`super::effects`], keeping frontend dispatch
 //! independent of the runtime facade.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::frontend::InitState;
 use crate::frontend::dispatch::renderer_command_kind::renderer_command_variant_tag;
@@ -74,9 +74,20 @@ impl RendererRuntime {
                 let _tag = renderer_command_variant_tag(&cmd.command);
                 profiling::scope!("ipc::dispatch", _tag);
                 self.handle_timed_ipc_command(cmd);
+                if self.shutdown_requested() || self.fatal_error() {
+                    break;
+                }
             }
         }
         self.frontend.recycle_command_batch(batch);
+        if self.frontend.init_state() == InitState::InitReceived
+            && let Some((elapsed, deferred)) = self.ipc_state.finalize_wait_warning(Instant::now())
+        {
+            logger::warn!(
+                "IPC: still waiting for RendererInitFinalizeData after {}s, deferred commands={deferred}",
+                elapsed.as_secs()
+            );
+        }
         waited
     }
 }

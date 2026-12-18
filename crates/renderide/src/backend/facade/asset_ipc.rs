@@ -107,9 +107,9 @@ impl RenderBackend {
     }
 
     /// Remove a texture asset from CPU tables and the pool.
-    pub fn on_unload_texture_2d(&mut self, u: UnloadTexture2D) {
+    pub fn on_unload_texture_2d(&mut self, u: UnloadTexture2D, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_texture_2d(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_texture_2d(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetTexture3DFormat`](crate::shared::SetTexture3DFormat).
@@ -146,9 +146,9 @@ impl RenderBackend {
     }
 
     /// Handle [`UnloadTexture3D`](crate::shared::UnloadTexture3D).
-    pub fn on_unload_texture_3d(&mut self, u: UnloadTexture3D) {
+    pub fn on_unload_texture_3d(&mut self, u: UnloadTexture3D, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_texture_3d(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_texture_3d(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetCubemapFormat`](crate::shared::SetCubemapFormat).
@@ -181,9 +181,9 @@ impl RenderBackend {
     }
 
     /// Handle [`UnloadCubemap`](crate::shared::UnloadCubemap).
-    pub fn on_unload_cubemap(&mut self, u: UnloadCubemap) {
+    pub fn on_unload_cubemap(&mut self, u: UnloadCubemap, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_cubemap(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_cubemap(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetRenderTextureFormat`](crate::shared::SetRenderTextureFormat).
