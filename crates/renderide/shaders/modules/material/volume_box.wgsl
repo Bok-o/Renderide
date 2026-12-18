@@ -13,17 +13,8 @@ struct LocalSegment {
     distance: f32,
 }
 
-struct WorldSegment {
-    start: vec3<f32>,
-    end: vec3<f32>,
-    camera: vec3<f32>,
-    dir: vec3<f32>,
-    distance: f32,
-}
-
 const UNIT_BOX_HALF_EXTENT: f32 = 0.5;
 const VOLUME_EPSILON: f32 = 0.000001;
-const VOLUME_BIG_DISTANCE: f32 = 1000000.0;
 
 fn distance_sqr(a: vec3<f32>, b: vec3<f32>) -> f32 {
     let v = a - b;
@@ -49,16 +40,13 @@ fn clamp_volume_source_rgb(color: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
 }
 
-fn inside_unit_cube(pos: vec3<f32>) -> bool {
-    return all(abs(pos) <= vec3<f32>(UNIT_BOX_HALF_EXTENT));
-}
-
+// The camera is at t = 0 and the rasterized back face at t = 1.
 fn ray_axis_interval(origin: f32, dir: f32) -> vec2<f32> {
     if (abs(dir) <= VOLUME_EPSILON) {
         if (abs(origin) > UNIT_BOX_HALF_EXTENT) {
-            return vec2<f32>(1.0, -1.0);
+            return vec2<f32>(1.0, 0.0);
         }
-        return vec2<f32>(-VOLUME_BIG_DISTANCE, VOLUME_BIG_DISTANCE);
+        return vec2<f32>(0.0, 1.0);
     }
 
     let t0 = (-UNIT_BOX_HALF_EXTENT - origin) / dir;
@@ -73,21 +61,6 @@ fn ray_unit_cube_interval(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(max(max(x.x, y.x), z.x), min(min(x.y, y.y), z.y));
 }
 
-fn intersect_unit_cube(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
-    let interval = ray_unit_cube_interval(origin, dir);
-    if (interval.x > interval.y) {
-        return origin;
-    }
-    return origin + dir * interval.x;
-}
-
-fn clamp_inside_unit_cube(pos: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
-    if (inside_unit_cube(pos)) {
-        return pos;
-    }
-    return intersect_unit_cube(pos, dir);
-}
-
 fn world_to_object_position(draw: dt::PerDrawUniforms, world_pos: vec3<f32>) -> vec3<f32> {
     let local_from_world_linear = transpose(draw.normal_matrix);
     return local_from_world_linear * (world_pos - draw.model[3].xyz);
@@ -97,7 +70,17 @@ fn object_to_world_position(draw: dt::PerDrawUniforms, local_pos: vec3<f32>) -> 
     return (draw.model * vec4<f32>(local_pos, 1.0)).xyz;
 }
 
-fn local_camera_position(draw: dt::PerDrawUniforms, view_layer: u32) -> vec3<f32> {
+fn local_ray_origin(
+    draw: dt::PerDrawUniforms,
+    local_back_face: vec3<f32>,
+    part_depth: f32,
+    view_layer: u32,
+) -> vec3<f32> {
+    if (rg::view_is_orthographic(view_layer)) {
+        // Parallel rays start on the camera plane directly in front of this fragment.
+        let to_plane = rg::orthographic_view_dir_for_view(view_layer) * part_depth;
+        return local_back_face + transpose(draw.normal_matrix) * to_plane;
+    }
     return world_to_object_position(draw, rg::camera_world_pos_for_view(view_layer));
 }
 
@@ -110,7 +93,8 @@ fn object_scale(draw: dt::PerDrawUniforms) -> vec3<f32> {
 }
 
 fn depth_end_ratio(scene_depth: f32, part_depth: f32) -> f32 {
-    return min(scene_depth / max(part_depth, VOLUME_EPSILON), 1.0);
+    // Linear depth is view-space Z. Its ratio clips the ray even at oblique angles.
+    return clamp(scene_depth / max(part_depth, VOLUME_EPSILON), 0.0, 1.0);
 }
 
 fn local_depth_limited_segment(
@@ -120,21 +104,21 @@ fn local_depth_limited_segment(
     part_depth: f32,
     view_layer: u32,
 ) -> LocalSegment {
-    let camera = local_camera_position(draw, view_layer);
-    let dir = safe_normalize_or(local_back_face - camera, vec3<f32>(0.0, 0.0, 1.0));
-    let start = clamp_inside_unit_cube(camera, dir);
-    let max_dist = distance(camera, local_back_face);
-    let end = camera + dir * max_dist * depth_end_ratio(scene_depth, part_depth);
-    let dist = distance(start, end);
+    let camera = local_ray_origin(draw, local_back_face, part_depth, view_layer);
+    let ray = local_back_face - camera;
+    let interval = ray_unit_cube_interval(camera, ray);
+    let entry = clamp(interval.x, 0.0, 1.0);
+    let exit = clamp(interval.y, 0.0, depth_end_ratio(scene_depth, part_depth));
+    let start = mix(camera, local_back_face, entry);
+    let end = mix(camera, local_back_face, exit);
+    let dir = safe_normalize_or(ray, vec3<f32>(0.0, 0.0, 1.0));
+    // A miss or an occluder before entry must never accumulate a reversed segment.
+    let dist = max(exit - entry, 0.0) * length(ray);
     return LocalSegment(start, end, camera, dir, dist);
 }
 
-fn world_depth_limited_segment(
-    camera_world: vec3<f32>,
-    world_back_face: vec3<f32>,
-    scene_depth: f32,
-) -> WorldSegment {
-    let dir = safe_normalize_or(world_back_face - camera_world, vec3<f32>(0.0, 0.0, 1.0));
-    let end = camera_world + dir * scene_depth;
-    return WorldSegment(camera_world, end, camera_world, dir, distance(camera_world, end));
+fn world_segment_length(draw: dt::PerDrawUniforms, segment: LocalSegment) -> f32 {
+    let start = object_to_world_position(draw, segment.start);
+    let end = object_to_world_position(draw, segment.end);
+    return distance(start, end);
 }
