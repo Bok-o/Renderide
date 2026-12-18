@@ -51,9 +51,7 @@ pub struct GpuContext {
     /// command buffers and hands a [`super::driver_thread::SubmitBatch`] to the driver.
     ///
     /// Declared **first** so it drops before `queue`, `surface`, and `device`. On drop the
-    /// driver pushes a shutdown sentinel, the worker drains remaining batches (dropping any
-    /// unpresented [`wgpu::SurfaceTexture`] cleanly), and the thread joins -- after which
-    /// the queue and surface are safe to tear down.
+    /// driver closes the queue and waits a bounded time for pending work to drain.
     submission: GpuSubmissionState,
     /// Adapter metadata from construction (for diagnostics).
     adapter_info: wgpu::AdapterInfo,
@@ -227,15 +225,28 @@ impl GpuContext {
         self.device_health.is_lost()
     }
 
-    /// Abandons the configured window surface after device loss so wgpu does not unconfigure it.
+    /// Poll the worker without repeating a blocking wait during a known stall.
+    pub(crate) fn driver_ready(&self) -> Result<(), super::driver_thread::DriverWaitError> {
+        self.gpu_queue_access_gate.poll_recovery();
+        self.submission.driver_thread.ready()
+    }
+
+    /// Whether the worker exited unexpectedly or exceeded the continuous stall limit.
+    pub(crate) fn driver_failed(&self) -> bool {
+        self.driver_ready() == Err(super::driver_thread::DriverWaitError::Failed)
+    }
+
+    /// Abandons the configured window surface after GPU failure so wgpu does not unconfigure it.
     ///
     /// wgpu's Vulkan backend validates that every swapchain semaphore has been released when
     /// `Surface::drop` unconfigures the swapchain. If the device is already lost,
     /// `SurfaceTexture::present` can fail before wgpu clears the acquired texture record, leaving
     /// the surface impossible to tear down cleanly inside wgpu. The process is exiting on this
     /// path, so leaking the surface is preferable to a secondary panic that hides the device loss.
-    pub(crate) fn abandon_surface_after_device_loss(&mut self) {
-        if !self.device_lost() {
+    pub(crate) fn abandon_surface_after_gpu_failure(&mut self) {
+        // Normal shutdown also closes the ring. Only a latched failure makes
+        // surface teardown unsafe after the worker has joined.
+        if !self.device_lost() && !self.device_health.driver_failed() {
             return;
         }
         let Some(surface) = self.surface.take() else {
@@ -244,7 +255,7 @@ impl GpuContext {
         };
         self.surface_configured = false;
         logger::warn!(
-            "GPU device lost; abandoning configured wgpu surface during shutdown to avoid Vulkan swapchain unconfigure with a possibly outstanding SurfaceTexture"
+            "GPU unavailable, abandoning configured wgpu surface during shutdown to avoid Vulkan swapchain unconfigure with a possibly outstanding SurfaceTexture"
         );
         let _surface = std::mem::ManuallyDrop::new(surface);
     }
@@ -286,6 +297,7 @@ impl GpuContext {
 
 impl Drop for GpuContext {
     fn drop(&mut self) {
-        self.abandon_surface_after_device_loss();
+        self.submission.driver_thread.shutdown();
+        self.abandon_surface_after_gpu_failure();
     }
 }

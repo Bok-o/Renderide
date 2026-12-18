@@ -1,9 +1,9 @@
 //! Headless color-target readback and atomic PNG writing.
 
 use std::path::Path;
-use std::time::Duration;
 
 use crate::gpu::GpuContext;
+use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
 
 /// Copies the headless primary color texture to CPU memory and writes a PNG atomically.
 pub(super) fn readback_and_write_png_atomically(
@@ -14,6 +14,7 @@ pub(super) fn readback_and_write_png_atomically(
         .headless_color_texture()
         .ok_or(HeadlessReadbackError::NoOffscreenTexture)?;
     let layout = compute_readback_layout(color_texture.size(), gpu.limits().max_buffer_size())?;
+    gpu.flush_driver()?;
     let readback = create_readback_buffer(gpu, &layout);
 
     submit_texture_to_buffer_copy(gpu, color_texture, &layout, &readback);
@@ -84,8 +85,6 @@ fn submit_texture_to_buffer_copy(
     layout: &ReadbackLayout,
     readback: &wgpu::Buffer,
 ) {
-    gpu.flush_driver();
-
     let mut encoder = gpu
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -119,25 +118,13 @@ fn submit_texture_to_buffer_copy(
     gpu.queue().submit(std::iter::once(command_buffer));
 }
 
-fn await_buffer_map(
-    slice: wgpu::BufferSlice<'_>,
-    device: &wgpu::Device,
-) -> Result<(), HeadlessReadbackError> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| HeadlessReadbackError::DeviceLost(format!("{e:?}")))?;
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(result) => result.map_err(|e| HeadlessReadbackError::Map(format!("{e:?}"))),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(HeadlessReadbackError::ReadbackTimeout)
+impl From<AwaitBufferMapError> for HeadlessReadbackError {
+    fn from(err: AwaitBufferMapError) -> Self {
+        match err {
+            AwaitBufferMapError::Poll(error) => Self::Poll(error),
+            AwaitBufferMapError::Timeout => Self::ReadbackTimeout,
+            AwaitBufferMapError::Map(s) => Self::Map(s),
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(HeadlessReadbackError::Map(
-            "map_async callback disconnected".to_owned(),
-        )),
     }
 }
 
@@ -183,10 +170,13 @@ pub(super) enum HeadlessReadbackError {
     /// The offscreen target had a zero-sized extent.
     #[error("headless offscreen target has empty extent")]
     EmptyExtent,
-    /// `device.poll` reported device loss while waiting on `map_async`.
-    #[error("device lost during readback poll: {0}")]
-    DeviceLost(String),
-    /// `map_async` callback never delivered a result before the timeout.
+    /// Driver work did not complete before the copy.
+    #[error("headless readback skipped: {0}")]
+    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    /// `device.poll` rejected the readback wait.
+    #[error("readback poll failed: {0}")]
+    Poll(wgpu::PollError),
+    /// Polling or waiting for the map callback exhausted the readback deadline.
     #[error("buffer.map_async timed out")]
     ReadbackTimeout,
     /// `map_async` returned an error.
@@ -214,6 +204,19 @@ pub(super) enum HeadlessReadbackError {
 #[cfg(test)]
 mod tests {
     use super::{HeadlessReadbackError, compute_readback_layout, copy_padded_rows_to_tight};
+    use crate::gpu::driver_thread::DriverWaitError;
+
+    #[test]
+    fn headless_flush_distinguishes_a_skipped_capture_from_driver_loss() {
+        assert!(matches!(
+            HeadlessReadbackError::from(DriverWaitError::NotReady),
+            HeadlessReadbackError::Driver(DriverWaitError::NotReady)
+        ));
+        assert!(matches!(
+            HeadlessReadbackError::from(DriverWaitError::Failed),
+            HeadlessReadbackError::Driver(DriverWaitError::Failed)
+        ));
+    }
 
     #[test]
     fn constant_variants_render_stable_messages() {
@@ -226,7 +229,7 @@ mod tests {
             "headless offscreen target has empty extent"
         );
         assert_eq!(
-            HeadlessReadbackError::ReadbackTimeout.to_string(),
+            HeadlessReadbackError::from(super::AwaitBufferMapError::Timeout).to_string(),
             "buffer.map_async timed out"
         );
         assert_eq!(
@@ -237,8 +240,9 @@ mod tests {
 
     #[test]
     fn payload_variants_interpolate_inner_string() {
-        let lost = HeadlessReadbackError::DeviceLost("adapter went away".into()).to_string();
-        assert!(lost.contains("adapter went away"), "got {lost:?}");
+        let poll =
+            HeadlessReadbackError::Poll(wgpu::PollError::WrongSubmissionIndex(2, 1)).to_string();
+        assert!(poll.contains("submission index"), "got {poll:?}");
 
         let mapped = HeadlessReadbackError::Map("OOM".into()).to_string();
         assert!(mapped.contains("OOM"), "got {mapped:?}");

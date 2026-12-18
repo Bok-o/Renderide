@@ -41,6 +41,9 @@ pub fn openxr_begin_frame_tick(
         fs.predicted_display_time,
         flight_recorder,
     );
+    if handles.xr_session.exit_requested() {
+        return None;
+    }
     Some(build_openxr_frame_tick(
         runtime,
         fs.predicted_display_time,
@@ -103,6 +106,7 @@ fn wait_for_openxr_frame(
             None
         }
         Err(e) => {
+            handles.xr_session.observe_runtime_error(e);
             let streak = WAIT_FRAME_FAILURE_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(occurrence) = WAIT_FRAME_FAILURE_LOG.should_log(8, 64) {
                 logger::warn!(
@@ -117,7 +121,7 @@ fn wait_for_openxr_frame(
 
 /// Locates stereo views for a renderable frame and records throttled failure diagnostics.
 fn locate_openxr_views(
-    handles: &XrWgpuHandles,
+    handles: &mut XrWgpuHandles,
     runtime: &mut impl XrHostCameraSync,
     should_render: bool,
     predicted_display_time: xr::Time,
@@ -139,6 +143,7 @@ fn locate_openxr_views(
             v
         }
         Err(e) => {
+            handles.xr_session.observe_runtime_error(e);
             let streak = LOCATE_VIEWS_FAILURE_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
             flight_recorder.record(GpuFlightEventKind::OpenXrCall {
                 call: GpuFlightOpenXrCall::LocateViews,

@@ -218,7 +218,16 @@ impl RenderTarget {
     /// Advances graceful target shutdown and returns `true` once resources are quiescent.
     pub(super) fn poll_graceful_shutdown(&mut self, shutdown: &mut GracefulShutdown) -> bool {
         profiling::scope!("app::target_graceful_shutdown");
-        self.gpu.wait_for_previous_present();
+        // Let the event loop enforce its deadline. A failed worker may still own the
+        // Vulkan queue, so don't enter wgpu or the compositor again in that case.
+        match self.gpu.driver_ready() {
+            Ok(()) => {}
+            Err(crate::gpu::driver_thread::DriverWaitError::NotReady) => return false,
+            Err(crate::gpu::driver_thread::DriverWaitError::Failed) => return true,
+        }
+        if self.gpu.present_pending() {
+            return false;
+        }
         match &mut self.mode {
             RenderTargetMode::Desktop => true,
             RenderTargetMode::Openxr { session } => {

@@ -12,7 +12,9 @@ use std::time::Duration;
 use openxr as xr;
 
 use super::XrSessionState;
-use crate::gpu::driver_thread::wait_for_finalize;
+use crate::gpu::driver_thread::{
+    DRIVER_WAIT_TIMEOUT, wait_for_finalize, wait_for_previous_finalize,
+};
 use crate::gpu::flight_recorder::{GpuFlightCallResult, GpuFlightOpenXrCall, GpuFlightRecorder};
 
 impl XrSessionState {
@@ -36,7 +38,11 @@ impl XrSessionState {
         gpu_queue_access_gate: &crate::gpu::GpuQueueAccessGate,
         flight_recorder: &GpuFlightRecorder,
     ) -> Result<Option<xr::FrameState>, xr::sys::Result> {
-        self.wait_previous_finalize_if_pending(flight_recorder);
+        if !self.wait_previous_finalize_if_pending(gpu_queue_access_gate, flight_recorder) {
+            // A stalled finalizer may still own both the queue gate and frame stream.
+            // Retry the same signal before issuing another xrWaitFrame.
+            return Ok(None);
+        }
         if let Some(err) = self.take_finalize_error() {
             flight_recorder.record_openxr_call_result(
                 GpuFlightOpenXrCall::WaitFrame,
@@ -50,25 +56,34 @@ impl XrSessionState {
             std::thread::sleep(Duration::from_millis(10));
             return Ok(None);
         }
-        let state = self.wait_openxr_frame(flight_recorder)?;
-        self.begin_openxr_frame(gpu_queue_access_gate, flight_recorder, state)?;
+        let state = match self.pending_begin.take() {
+            Some(state) => state,
+            None => self.wait_openxr_frame(flight_recorder)?,
+        };
+        let Some(_gate) = gpu_queue_access_gate.lock_bounded() else {
+            self.pending_begin = Some(state);
+            return Ok(None);
+        };
+        self.begin_openxr_frame(flight_recorder, state)?;
         self.frame_open.store(true, Ordering::Release);
         Ok(Some(state))
     }
 
     /// Waits for the previous driver-thread finalize signal when one is pending.
-    fn wait_previous_finalize_if_pending(&mut self, flight_recorder: &GpuFlightRecorder) {
-        if let Some(rx) = self.pending_finalize.take() {
+    fn wait_previous_finalize_if_pending(
+        &mut self,
+        gate: &crate::gpu::GpuQueueAccessGate,
+        flight_recorder: &GpuFlightRecorder,
+    ) -> bool {
+        if self.pending_finalize.is_some() {
             profiling::scope!("xr::wait_previous_finalize");
             flight_recorder.record_openxr_call_started(
                 GpuFlightOpenXrCall::WaitPreviousFinalize,
                 None,
                 None,
             );
-            // Timeout means the driver thread is unresponsive; existing
-            // `take_pending_error` plumbing surfaces driver crashes separately so we
-            // log here and fall through to the error-slot drain below.
-            match wait_for_finalize(rx) {
+            match wait_for_previous_finalize(&mut self.pending_finalize, gate, DRIVER_WAIT_TIMEOUT)
+            {
                 Ok(()) => {
                     flight_recorder.record_openxr_call_result(
                         GpuFlightOpenXrCall::WaitPreviousFinalize,
@@ -84,11 +99,7 @@ impl XrSessionState {
                         None,
                         None,
                     );
-                    logger::warn!(
-                        "xr: timed out waiting for previous-frame finalize (session_running={} frame_open={})",
-                        self.session_running,
-                        self.frame_open.load(Ordering::Acquire)
-                    );
+                    return false;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     flight_recorder.record_openxr_call_result(
@@ -98,13 +109,18 @@ impl XrSessionState {
                         None,
                     );
                     logger::warn!(
-                        "xr: previous-frame finalize disconnected (session_running={} frame_open={})",
+                        "xr: previous-frame finalize disconnected, shutting down (session_running={} frame_open={})",
                         self.session_running,
                         self.frame_open.load(Ordering::Acquire)
                     );
+                    self.frame_open.store(false, Ordering::Release);
+                    self.exit_requested = true;
+                    self.begin_shutdown();
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// Runs `xrWaitFrame` and records the active call in diagnostics.
@@ -138,7 +154,6 @@ impl XrSessionState {
     /// Runs `xrBeginFrame` under the GPU queue gate and records diagnostics.
     fn begin_openxr_frame(
         &self,
-        gpu_queue_access_gate: &crate::gpu::GpuQueueAccessGate,
         flight_recorder: &GpuFlightRecorder,
         state: xr::FrameState,
     ) -> Result<(), xr::sys::Result> {
@@ -148,7 +163,6 @@ impl XrSessionState {
             None,
             Some(state.predicted_display_time.as_nanos()),
         );
-        let _gate = gpu_queue_access_gate.lock();
         let begin_result = self.frame_stream.lock().begin();
         let begin_flight_result = begin_result.as_ref().map_or_else(
             |error| GpuFlightCallResult::failed_debug(*error),
@@ -182,11 +196,11 @@ impl XrSessionState {
     /// [`AWAIT_FINALIZE_SHUTDOWN_TIMEOUT`] so a hung compositor cannot stall the Drop
     /// chain past the main-thread watchdog threshold.
     pub(in crate::xr) fn await_finalize_pending(&mut self) {
-        if let Some(rx) = self.pending_finalize.take()
-            && rx.recv_timeout(AWAIT_FINALIZE_SHUTDOWN_TIMEOUT).is_err()
+        if let Err(error) =
+            wait_for_finalize(&mut self.pending_finalize, AWAIT_FINALIZE_SHUTDOWN_TIMEOUT)
         {
             logger::warn!(
-                "xr: shutdown finalize wait timed out after {} ms; proceeding without driver-thread ack (session_running={} frame_open={})",
+                "xr: shutdown finalize wait failed (limit={}ms session_running={} frame_open={}): {error}",
                 AWAIT_FINALIZE_SHUTDOWN_TIMEOUT.as_millis(),
                 self.session_running,
                 self.frame_open.load(Ordering::Acquire)

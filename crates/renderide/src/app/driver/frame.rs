@@ -239,7 +239,9 @@ impl AppDriver {
         if let Some(target) = self.target.as_mut() {
             let gpu = target.gpu_mut();
             gpu.begin_frame_timing(frame_start);
-            if let Ok(settings) = self.runtime.settings().read() {
+            if gpu.driver_ready().is_ok()
+                && let Ok(settings) = self.runtime.settings().read()
+            {
                 gpu.set_present_mode(settings.rendering.presentation_mode);
             }
         }
@@ -449,28 +451,52 @@ impl AppDriver {
         true
     }
 
-    /// Requests renderer shutdown when wgpu reports that the active device is lost.
-    fn handle_gpu_device_loss_request(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
-        let Some(generation) = self
+    /// Skip GPU phases during a stall, but keep the event loop and IPC poll running.
+    fn driver_not_ready(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            target.gpu().driver_ready() == Err(crate::gpu::driver_thread::DriverWaitError::NotReady)
+        })
+    }
+
+    /// A sleeping display may stop delivering redraw events. Check driver progress
+    /// and host shutdown here too, without starting any new GPU asset work.
+    pub(super) fn poll_stalled_driver(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
+        if self
             .target
-            .as_mut()
-            .and_then(|target| target.gpu_mut().take_device_lost())
-        else {
+            .as_ref()
+            .is_none_or(|target| target.gpu().driver_ready().is_ok())
+        {
+            return false;
+        }
+        if let Some(heartbeat) = self.main_heartbeat.as_ref() {
+            heartbeat.pet();
+        }
+        self.runtime.poll_ipc();
+        if !self.handle_runtime_exit_requests(event_loop) {
+            self.handle_gpu_failure_request(event_loop);
+        }
+        true
+    }
+
+    /// Stop rendering on an unusable device or a failed submit/present worker.
+    fn handle_gpu_failure_request(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
+        let Some(target) = self.target.as_mut() else {
             return false;
         };
-
-        logger::error!("GPU device lost; shutting down renderer: generation={generation}");
-        if let Some(target) = self.target.as_ref() {
+        let (reason, label) = if let Some(generation) = target.gpu_mut().take_device_lost() {
+            logger::error!("GPU device lost; shutting down renderer: generation={generation}");
             target.gpu().record_device_loss_observed(generation);
-            target
-                .gpu()
-                .dump_gpu_flight_recorder_once("gpu-device-lost");
-        }
-        if let Some(target) = self.target.as_mut() {
-            target.gpu_mut().abandon_surface_after_device_loss();
-        }
-        self.runtime.log_compact_renderer_summary("gpu-device-lost");
-        self.request_exit(ExitReason::GpuDeviceLost, event_loop);
+            (ExitReason::GpuDeviceLost, "gpu-device-lost")
+        } else if target.gpu().driver_failed() {
+            logger::error!("GPU driver failed, shutting down renderer");
+            (ExitReason::GpuDriverFailed, "driver-thread-error")
+        } else {
+            return false;
+        };
+        target.gpu().dump_gpu_flight_recorder_once(label);
+        target.gpu_mut().abandon_surface_after_gpu_failure();
+        self.runtime.log_compact_renderer_summary(label);
+        self.request_exit(reason, event_loop);
         true
     }
 

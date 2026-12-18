@@ -39,7 +39,11 @@ impl GpuContext {
             self.surface_configured = false;
             return Ok(());
         }
-        self.wait_for_previous_present();
+        if let Err(error) = self.wait_for_previous_present() {
+            // Retry this configuration via set_present_mode after a temporary stall.
+            self.surface_configured = false;
+            return Err(error.to_string());
+        }
         let Some(surface) = self.surface.as_ref() else {
             self.surface_configured = false;
             return Ok(());
@@ -242,7 +246,9 @@ impl GpuContext {
             logger::debug!("surface acquire skipped because the surface is not configured");
             return Err(wgpu::CurrentSurfaceTexture::Validation);
         }
-        self.wait_for_previous_present();
+        if self.wait_for_previous_present().is_err() {
+            return Err(wgpu::CurrentSurfaceTexture::Timeout);
+        }
         let (first_acquire, first_acquire_wait) = timed_surface_get_current_texture(surface);
         self.record_frame_timing_excluded_wait(first_acquire_wait);
         match first_acquire {

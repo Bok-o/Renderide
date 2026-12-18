@@ -86,10 +86,10 @@ impl AppDriver {
     }
 
     fn sample_openxr_input(&mut self, tick: &OpenxrFrameTick) {
-        let Some(target) = self.target.as_ref() else {
+        let Some(target) = self.target.as_mut() else {
             return;
         };
-        let Some(session) = target.xr_session() else {
+        let Some(session) = target.xr_session_mut() else {
             return;
         };
         let Some(input) = session.handles.openxr_input.as_ref() else {
@@ -109,7 +109,10 @@ impl AppDriver {
                 self.xr_input_cache.trackers = sample.trackers;
                 self.xr_input_cache.hand_states = sample.hands;
             }
-            Err(error) => logger::trace!("OpenXR input sync: {error:?}"),
+            Err(error) => {
+                session.handles.xr_session.observe_runtime_error(error);
+                logger::trace!("OpenXR input sync: {error:?}");
+            }
         }
     }
 
@@ -165,9 +168,7 @@ impl AppDriver {
         let Some((gpu, session)) = target.openxr_parts_mut() else {
             return;
         };
-        // Atomic check is intentional: the driver thread clears `frame_open` from a deferred
-        // finalize, so this read is safe without holding any session mutex.
-        if !session.handles.xr_session.frame_open() {
+        if !session.handles.xr_session.needs_empty_end() {
             return;
         }
         profiling::scope!("xr::end_frame_if_open");

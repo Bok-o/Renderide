@@ -1,21 +1,19 @@
 //! Readback layout, GPU copy, and host packing for reflection-probe bake tasks.
 
-use std::time::Duration;
-
 use crate::gpu::GpuContext;
+use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
 use crate::ipc::SharedMemoryAccessor;
 use crate::log_throttle::LogThrottle;
 use crate::shared::ReflectionProbeRenderTask;
 use crate::skybox::ibl_cache::{SkyboxIblConvolver, mip_extent};
 
 use super::super::MAX_CAPTURE_RESULT_BYTES;
-use super::super::readback::{AwaitBufferMapError, align_u32_up, align_u64_up, await_buffer_map};
+use super::super::readback::{align_u32_up, align_u64_up};
 use super::{
     CUBE_FACE_COUNT, ProbeCubeFace, ProbeMipReadback, ProbeOutputFormat, ProbeReadbackLayout,
     ProbeTaskExtent, RGBA16F_BYTES_PER_PIXEL, ReflectionProbeBakeError,
 };
 
-const PROBE_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
 static ZERO_RESULT_LOG: LogThrottle = LogThrottle::new();
 
 fn validate_probe_result_length(actual: i32) -> Result<(), ReflectionProbeBakeError> {
@@ -31,7 +29,7 @@ fn validate_probe_result_length(actual: i32) -> Result<(), ReflectionProbeBakeEr
 impl From<AwaitBufferMapError> for ReflectionProbeBakeError {
     fn from(err: AwaitBufferMapError) -> Self {
         match err {
-            AwaitBufferMapError::DeviceLost(s) => Self::DeviceLost(s),
+            AwaitBufferMapError::Poll(error) => Self::Poll(error),
             AwaitBufferMapError::Timeout => Self::ReadbackTimeout,
             AwaitBufferMapError::Map(s) => Self::Map(s),
         }
@@ -145,8 +143,8 @@ pub(in crate::runtime) fn readback_reflection_probe_cube(
     layout: &ProbeReadbackLayout,
 ) -> Result<Vec<u8>, ReflectionProbeBakeError> {
     profiling::scope!("reflection_probe_task::gpu_copy_and_map");
+    gpu.flush_driver()?;
     let readback = create_probe_readback_buffer(gpu, layout);
-    gpu.flush_driver();
     let mut encoder = gpu
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -180,7 +178,7 @@ pub(in crate::runtime) fn readback_reflection_probe_cube(
     let slice = readback.slice(..);
     {
         profiling::scope!("reflection_probe_task::map_readback");
-        await_buffer_map(slice, gpu.device(), PROBE_READBACK_TIMEOUT)?;
+        await_buffer_map(slice, gpu.device())?;
     }
     let mapped = {
         profiling::scope!("reflection_probe_task::copy_mapped_readback");
@@ -446,6 +444,14 @@ mod tests {
 
     use super::super::{RGBA8_BYTES_PER_PIXEL, mip_levels_for_edge};
     use super::*;
+
+    #[test]
+    fn map_timeout_is_a_probe_bake_failure() {
+        assert!(matches!(
+            ReflectionProbeBakeError::from(AwaitBufferMapError::Timeout),
+            ReflectionProbeBakeError::ReadbackTimeout
+        ));
+    }
 
     fn task_with_origins(size: i32, hdr: bool) -> ReflectionProbeRenderTask {
         let size_u32 = u32::try_from(size).expect("test size must fit u32");

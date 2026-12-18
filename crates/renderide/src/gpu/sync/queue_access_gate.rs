@@ -34,13 +34,17 @@
 //! compositor stalls do not block unrelated GPU submissions.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
+
+use super::device_health::{DriverWait, GpuDeviceHealth};
+use crate::gpu::driver_thread::DRIVER_WAIT_TIMEOUT;
 
 /// Queue-gate acquisition policy for operations that can safely yield when the queue is busy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuQueueAccessMode {
-    /// Wait until the shared queue gate can be acquired.
+    /// Wait for the shared queue gate up to the driver stall deadline.
     #[default]
     Blocking,
     /// Return immediately when another queue owner currently holds the gate.
@@ -55,31 +59,73 @@ pub enum GpuQueueAccessMode {
 #[derive(Clone, Default)]
 pub struct GpuQueueAccessGate {
     inner: Arc<Mutex<()>>,
+    pub(in crate::gpu) health: Arc<GpuDeviceHealth>,
 }
 
 impl GpuQueueAccessGate {
     /// Creates an uncontended gate.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Locks the gate for the duration of the returned guard. Call immediately before
-    /// [`wgpu::Queue::write_texture`], [`wgpu::Queue::submit`],
-    /// [`wgpu::SurfaceTexture::present`], or an OpenXR queue-access call and drop the guard as
-    /// soon as that call returns.
+    /// Reports a wedged queue owner through the same state as the submit/present worker.
+    pub(in crate::gpu) fn with_device_health(health: Arc<GpuDeviceHealth>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(())),
+            health,
+        }
+    }
+
+    /// Worker-side gate for submit, present and deferred OpenXR finalize.
+    /// The app must use a bounded or nonblocking acquisition so it can shut down.
     pub fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.inner.lock()
     }
 
     /// Attempts to lock the gate without waiting for the current owner.
     pub fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        if self.health.driver_failed() {
+            return None;
+        }
         self.inner.try_lock()
     }
 
-    /// Locks according to `mode`, returning `None` only for contended non-blocking access.
+    /// App-side callers must be able to exit if a driver call stalls while holding the gate.
+    pub(crate) fn lock_bounded(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.lock_with_timeout(DRIVER_WAIT_TIMEOUT)
+    }
+
+    /// Observe a released upload gate even on frames that skip all GPU work.
+    pub(in crate::gpu) fn poll_recovery(&self) {
+        if !self.inner.is_locked() {
+            self.health.note_gate_available();
+        }
+    }
+
+    fn lock_with_timeout(&self, timeout: Duration) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        if self.health.driver_failed() {
+            return None;
+        }
+        if self.health.driver_stall().is_some() {
+            let guard = self.inner.try_lock()?;
+            self.health.note_gate_available();
+            return Some(guard);
+        }
+        let generation = self.health.progress_generation();
+        let Some(guard) = self.inner.try_lock_for(timeout) else {
+            self.health
+                .note_driver_timeout(DriverWait::QueueGate, generation);
+            return None;
+        };
+        // The worker can fail while this thread waits to take the gate.
+        (!self.health.driver_failed()).then_some(guard)
+    }
+
+    /// Returns `None` if the queue is busy in non-blocking mode or the driver has failed.
     pub fn lock_for(&self, mode: GpuQueueAccessMode) -> Option<parking_lot::MutexGuard<'_, ()>> {
         match mode {
-            GpuQueueAccessMode::Blocking => Some(self.lock()),
+            GpuQueueAccessMode::Blocking => self.lock_bounded(),
             GpuQueueAccessMode::NonBlocking => self.try_lock(),
         }
     }
@@ -88,6 +134,20 @@ impl GpuQueueAccessGate {
 #[cfg(test)]
 mod tests {
     use super::GpuQueueAccessGate;
+
+    #[test]
+    fn stalled_queue_owner_can_release_the_gate_and_recover() {
+        let gate = GpuQueueAccessGate::new();
+        let held = gate.lock();
+        assert!(gate.lock_with_timeout(std::time::Duration::ZERO).is_none());
+        assert!(!gate.health.driver_failed());
+        assert!(gate.health.driver_stall().is_some());
+        assert!(gate.clone().lock_bounded().is_none());
+        drop(held);
+        gate.poll_recovery();
+        assert!(gate.health.driver_stall().is_none());
+        assert!(gate.clone().lock_bounded().is_some());
+    }
 
     #[test]
     fn try_lock_returns_none_when_gate_is_held() {

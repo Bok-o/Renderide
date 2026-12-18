@@ -180,8 +180,10 @@ enum ReflectionProbeBakeError {
     Graph(#[from] GraphExecuteError),
     #[error("ReflectionProbeRenderTask IBL convolve failed: {0}")]
     Convolve(String),
-    #[error("device lost during ReflectionProbeRenderTask readback poll: {0}")]
-    DeviceLost(String),
+    #[error("ReflectionProbeRenderTask readback skipped: {0}")]
+    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    #[error("ReflectionProbeRenderTask readback poll failed: {0}")]
+    Poll(wgpu::PollError),
     #[error("ReflectionProbeRenderTask map_async timed out")]
     ReadbackTimeout,
     #[error("ReflectionProbeRenderTask map_async failed: {0}")]
@@ -397,9 +399,9 @@ impl RendererRuntime {
                         }
                         Err(error) => {
                             failed = failed.saturating_add(1);
-                            if PROBE_FAILURE_LOG.should_log(4, 128).is_some() {
+                            if let Some(occurrence) = PROBE_FAILURE_LOG.should_log(4, 128) {
                                 logger::warn!(
-                                    "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error}",
+                                    "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error} occurrence={occurrence}",
                                     queued.render_space_id.0,
                                     queued.task.render_task_id
                                 );

@@ -158,6 +158,14 @@ impl ApplicationHandler for AppDriver {
             self.flush_logs_if_due();
             return;
         }
+        if self.poll_stalled_driver(event_loop) {
+            if !self.exit_is_requested() {
+                let retry = std::time::Instant::now() + std::time::Duration::from_millis(10);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(retry));
+            }
+            self.flush_logs_if_due();
+            return;
+        }
 
         let wants_more_idle_asset_work = self
             .runtime

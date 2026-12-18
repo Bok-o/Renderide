@@ -2,6 +2,7 @@
 
 use crate::gpu::GpuContext;
 use crate::log_throttle::LogThrottle;
+use crate::xr::swapchain::XrSwapchainError;
 use crate::xr::{
     XR_COLOR_FORMAT, XR_VIEW_COUNT, XrStereoDepthSwapchain, XrStereoSwapchain,
     create_stereo_depth_texture,
@@ -31,6 +32,9 @@ pub(super) fn ensure_stereo_swapchain(bundle: &mut XrSessionBundle) -> bool {
             true
         }
         Err(e) => {
+            if let XrSwapchainError::OpenXr(error) = &e {
+                bundle.handles.xr_session.observe_runtime_error(*error);
+            }
             logger::debug!("OpenXR swapchain not created: {e}");
             false
         }
@@ -67,6 +71,9 @@ pub(super) fn ensure_stereo_depth_swapchain(
             true
         }
         Err(e) => {
+            if let XrSwapchainError::OpenXr(error) = &e {
+                bundle.handles.xr_session.observe_runtime_error(*error);
+            }
             if let Some(occurrence) = DEPTH_SWAPCHAIN_FAILURE_LOG.should_log(4, 128) {
                 logger::warn!("OpenXR depth swapchain not created: {e} occurrence={occurrence}");
             }
