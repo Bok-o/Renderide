@@ -8,7 +8,7 @@
 @group(0) @binding(0) var<storage, read> instances: array<dt::PerDrawUniforms>;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
 }
 
 @vertex

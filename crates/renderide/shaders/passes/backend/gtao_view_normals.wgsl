@@ -9,7 +9,9 @@
 @group(0) @binding(0) var<storage, read> instances: array<dt::PerDrawUniforms>;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    // Depth equality with the depth and forward passes preserves smooth normal coverage.
+    // Keep position invariant in all three or rounding can trigger the faceted depth fallback.
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) view_n: vec3<f32>,
 }
 

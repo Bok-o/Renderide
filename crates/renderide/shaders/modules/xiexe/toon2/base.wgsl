@@ -240,7 +240,7 @@ struct XiexeToon2Material {
 /// mirrors Unity `VertexOutput`/`g2f` so material-property UV selectors keep working.
 struct VertexOutput {
     /// Clip-space position for rasterisation.
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     /// World-space position used by lighting and view-direction math.
     @location(0) world_pos: vec3<f32>,
     /// World-space geometric normal (pre-perturbation).
