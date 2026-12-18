@@ -136,7 +136,7 @@ fn build_material_bind_cache_key(
         lookup,
         texture_bind_signature,
         offscreen_write_target,
-        uniform_binding.map(|binding| binding.buffer_generation),
+        uniform_binding.map(|binding| (binding.shard_index, binding.buffer_generation)),
     )
 }
 
@@ -145,10 +145,10 @@ fn build_material_bind_cache_key_parts(
     lookup: MaterialPropertyLookupIds,
     texture_bind_signature: u64,
     offscreen_write_target: OffscreenWriteTarget,
-    uniform_arena_generation: Option<u64>,
+    uniform_arena: Option<(usize, u64)>,
 ) -> MaterialBindCacheKey {
     let (material_asset_id, property_block_slot0, renderer_property_block_id) =
-        if uniform_arena_generation.is_some() {
+        if uniform_arena.is_some() {
             (
                 lookup.material_asset_id,
                 lookup.mesh_property_block_slot0,
@@ -157,6 +157,7 @@ fn build_material_bind_cache_key_parts(
         } else {
             (-1, None, None)
         };
+    let (uniform_arena_shard, uniform_arena_generation) = uniform_arena.unwrap_or_default();
     MaterialBindCacheKey {
         stem_hash,
         material_asset_id,
@@ -164,7 +165,8 @@ fn build_material_bind_cache_key_parts(
         renderer_property_block_id,
         texture_bind_signature,
         offscreen_write_target,
-        uniform_arena_generation: uniform_arena_generation.unwrap_or(0),
+        uniform_arena_shard,
+        uniform_arena_generation,
     }
 }
 
@@ -200,8 +202,7 @@ pub struct EmbeddedMaterialBindResources {
     /// `Mutex<MaterialUniformArena>` whose lock was the dominant contention point during
     /// `graph::per_view_fan_out` (3 ms `embedded_uniform_arena_critical_section` zone).
     ///
-    /// Per-shard growth bumps that shard's `buffer_generation`; the bind group cache key already
-    /// includes the slot's `buffer_generation`, so per-shard generations are self-consistent.
+    /// Each binding carries its shard index and local generation into the bind group cache.
     uniform_arena_shards: Box<[Mutex<MaterialUniformArena>]>,
     /// Deterministic per-process hasher routing a [`MaterialUniformCacheKey`] to its shard.
     uniform_arena_hasher: RandomState,
@@ -268,7 +269,13 @@ impl EmbeddedMaterialBindResources {
             property_registry,
             stem_cache: Mutex::new(HashMap::new()),
             uniform_arena_shards: (0..EMBEDDED_CACHE_SHARDS)
-                .map(|_| Mutex::new(MaterialUniformArena::new(device.clone(), limits.clone())))
+                .map(|index| {
+                    Mutex::new(MaterialUniformArena::new(
+                        index,
+                        device.clone(),
+                        limits.clone(),
+                    ))
+                })
                 .collect(),
             uniform_arena_hasher: RandomState::new(),
             bind_cache: ShardedLru::new(max_cached_embedded_bind_groups(), EMBEDDED_CACHE_SHARDS),
@@ -592,6 +599,7 @@ mod tests {
         assert_eq!(a.material_asset_id, -1);
         assert_eq!(a.property_block_slot0, None);
         assert_eq!(a.renderer_property_block_id, None);
+        assert_eq!(a.uniform_arena_shard, 0);
         assert_eq!(a.uniform_arena_generation, 0);
     }
 
@@ -602,14 +610,14 @@ mod tests {
             lookup_ids(1, Some(10), Some(20)),
             42,
             OffscreenWriteTarget::host_render_texture(5),
-            Some(7),
+            Some((0, 7)),
         );
         let b = build_material_bind_cache_key_parts(
             11,
             lookup_ids(2, Some(30), Some(40)),
             42,
             OffscreenWriteTarget::host_render_texture(5),
-            Some(7),
+            Some((0, 7)),
         );
 
         assert_ne!(a, b);
@@ -626,28 +634,28 @@ mod tests {
             lookup_ids(1, Some(10), Some(20)),
             42,
             OffscreenWriteTarget::host_render_texture(5),
-            Some(7),
+            Some((0, 7)),
         );
         let changed_texture = build_material_bind_cache_key_parts(
             11,
             lookup_ids(1, Some(10), Some(20)),
             43,
             OffscreenWriteTarget::host_render_texture(5),
-            Some(7),
+            Some((0, 7)),
         );
         let changed_offscreen = build_material_bind_cache_key_parts(
             11,
             lookup_ids(1, Some(10), Some(20)),
             42,
             OffscreenWriteTarget::host_render_texture(6),
-            Some(7),
+            Some((0, 7)),
         );
         let untracked_offscreen = build_material_bind_cache_key_parts(
             11,
             lookup_ids(1, Some(10), Some(20)),
             42,
             OffscreenWriteTarget::Untracked,
-            Some(7),
+            Some((0, 7)),
         );
 
         assert_ne!(base, changed_texture);
@@ -662,7 +670,7 @@ mod tests {
             lookup_ids(1, Some(10), Some(20)),
             42,
             OffscreenWriteTarget::host_render_texture(5),
-            Some(7),
+            Some((0, 7)),
         );
         let allowed = build_material_bind_cache_key_parts(
             11,
@@ -672,31 +680,28 @@ mod tests {
                 5,
                 crate::frame_contract::RenderTextureSelfSampling::AllowPreviousContents,
             ),
-            Some(7),
+            Some((0, 7)),
         );
 
         assert_ne!(suppressed, allowed);
     }
 
     #[test]
-    fn bind_cache_key_tracks_uniform_arena_generation() {
-        let first = build_material_bind_cache_key_parts(
-            11,
-            lookup_ids(1, Some(10), Some(20)),
-            42,
-            OffscreenWriteTarget::None,
-            Some(7),
-        );
-        let second = build_material_bind_cache_key_parts(
-            11,
-            lookup_ids(1, Some(10), Some(20)),
-            42,
-            OffscreenWriteTarget::None,
-            Some(8),
-        );
+    fn bind_cache_key_tracks_uniform_arena_shard_and_generation() {
+        let key = |shard, generation| {
+            build_material_bind_cache_key_parts(
+                11,
+                lookup_ids(1, Some(10), Some(20)),
+                42,
+                OffscreenWriteTarget::None,
+                Some((shard, generation)),
+            )
+        };
 
-        assert_ne!(first, second);
-        assert_eq!(first.uniform_arena_generation, 7);
-        assert_eq!(second.uniform_arena_generation, 8);
+        // Two variants can use different buffers before either shard grows.
+        assert_ne!(key(0, 0), key(1, 0));
+        assert_ne!(key(1, 7), key(1, 8));
+        assert_eq!(key(1, 7).uniform_arena_shard, 1);
+        assert_eq!(key(1, 7).uniform_arena_generation, 7);
     }
 }

@@ -9,11 +9,11 @@ use super::super::format::pick_wgpu_storage_format;
 
 /// Decides GPU storage format for a new 2D texture from host [`SetTexture2DFormat`].
 pub fn resolve_texture2d_wgpu_format(
-    device: &wgpu::Device,
+    features: wgpu::Features,
     fmt: &SetTexture2DFormat,
 ) -> wgpu::TextureFormat {
     resolve_wgpu_format(
-        device.features(),
+        features,
         fmt.format,
         fmt.profile,
         wgpu::TextureDimension::D2,
@@ -24,11 +24,11 @@ pub fn resolve_texture2d_wgpu_format(
 
 /// Decides GPU storage format for a new 3D texture from host [`SetTexture3DFormat`].
 pub fn resolve_texture3d_wgpu_format(
-    device: &wgpu::Device,
+    features: wgpu::Features,
     fmt: &SetTexture3DFormat,
 ) -> wgpu::TextureFormat {
     resolve_wgpu_format(
-        device.features(),
+        features,
         fmt.format,
         fmt.profile,
         wgpu::TextureDimension::D3,
@@ -39,11 +39,11 @@ pub fn resolve_texture3d_wgpu_format(
 
 /// Cubemaps are 2D arrays and can use the same native block formats as 2D textures.
 pub fn resolve_cubemap_wgpu_format(
-    device: &wgpu::Device,
+    features: wgpu::Features,
     fmt: &SetCubemapFormat,
 ) -> wgpu::TextureFormat {
     resolve_wgpu_format(
-        device.features(),
+        features,
         fmt.format,
         fmt.profile,
         wgpu::TextureDimension::D2,

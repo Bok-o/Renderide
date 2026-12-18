@@ -2,13 +2,13 @@
 
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
 use crate::materials::{MaterialSystem, RasterPipelineKind};
-use crate::shared::{MaterialsUpdateBatch, RendererCommand, ShaderUploadResult};
+use crate::shared::{MaterialsUpdateBatch, ShaderUploadResult};
 
 use super::super::AssetTransferQueue;
 use super::super::cubemap_task::CubemapUploadTask;
 use super::super::mesh_task::MeshUploadTask;
 use super::super::particle_task::{PointRenderBufferTask, TrailRenderBufferTask};
-use super::super::reliable_ack::send_background_reliable;
+use super::super::send_shader_upload_result;
 use super::super::texture_task::TextureUploadTask;
 use super::super::texture3d_task::Texture3dUploadTask;
 use super::gpu_context::AssetUploadGpuContext;
@@ -18,6 +18,8 @@ use super::gpu_context::AssetUploadGpuContext;
 pub struct ShaderRouteTask {
     /// Host shader asset id.
     pub asset_id: i32,
+    /// Assigned at upload receipt, before the resolver starts reading the bundle.
+    pub generation: u64,
     /// Resolved raster pipeline.
     pub pipeline: RasterPipelineKind,
     /// Resolved AssetBundle shader asset name, when available.
@@ -88,7 +90,9 @@ pub(super) fn step_asset_task(
     profiling::scope!("asset::upload", asset_task_kind_tag(task));
     match task {
         AssetTask::MaterialUpdate(batch) => step_material_update_task(materials, shm, ipc, batch),
-        AssetTask::ShaderRoute(route) => step_shader_route_task(materials, ipc, route),
+        AssetTask::ShaderRoute(route) => route.step(asset, materials, |result| {
+            send_shader_upload_result(ipc.as_deref_mut(), result);
+        }),
         AssetTask::PointRenderBuffer(task) => task.step(asset, particle_task_gpu(gpu), shm, ipc),
         AssetTask::TrailRenderBuffer(task) => task.step(asset, particle_task_gpu(gpu), shm, ipc),
         AssetTask::Mesh(task) => step_mesh_upload_task(asset, gpu, shm, ipc, task),
@@ -117,32 +121,40 @@ fn step_material_update_task(
     StepResult::Done
 }
 
-fn step_shader_route_task(
-    materials: &mut MaterialSystem,
-    ipc: &mut Option<&mut DualQueueIpc>,
-    route: &mut ShaderRouteTask,
-) -> StepResult {
-    let shader_asset_name = route.shader_asset_name.take();
-    materials.register_shader_route(
-        route.asset_id,
-        route.pipeline.clone(),
-        shader_asset_name,
-        route.shader_variant_bits,
-    );
-    let asset_id = route.asset_id;
-    let _ = send_background_reliable(
-        ipc,
-        RendererCommand::ShaderUploadResult(ShaderUploadResult {
+impl ShaderRouteTask {
+    pub(super) fn step(
+        &mut self,
+        asset: &AssetTransferQueue,
+        materials: &mut MaterialSystem,
+        acknowledge: impl FnOnce(ShaderUploadResult),
+    ) -> StepResult {
+        acknowledge(self.integrate(asset, materials));
+        StepResult::Done
+    }
+
+    /// A replacement or unload while queued cancels installation, but the upload
+    /// still owns one host completion.
+    #[must_use]
+    pub(in crate::backend) fn integrate(
+        &mut self,
+        asset: &AssetTransferQueue,
+        materials: &mut MaterialSystem,
+    ) -> ShaderUploadResult {
+        let asset_id = self.asset_id;
+        let instance_changed = asset.shader_generation_is_current(asset_id, self.generation);
+        if instance_changed {
+            materials.register_shader_route(
+                asset_id,
+                self.pipeline.clone(),
+                self.shader_asset_name.take(),
+                self.shader_variant_bits,
+            );
+        }
+        ShaderUploadResult {
             asset_id,
-            instance_changed: true,
-        }),
-        || {
-            format!(
-                "shader route asset_id={asset_id}: failed to enqueue reliable ShaderUploadResult ack"
-            )
-        },
-    );
-    StepResult::Done
+            instance_changed,
+        }
+    }
 }
 
 pub(super) fn particle_task_gpu<'context, 'handles: 'context>(

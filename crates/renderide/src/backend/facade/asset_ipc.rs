@@ -1,15 +1,15 @@
 //! Host IPC handlers for asset transfers, material batches, and shader routing (delegates to the asset queue and [`crate::materials::MaterialSystem`]).
 
+use crate::assets::ResolvedShaderUpload;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
-use crate::materials::RasterPipelineKind;
 use crate::shared::{
     DesktopTexturePropertiesUpdate, GaussianSplatConfig, GaussianSplatUploadEncoded,
     GaussianSplatUploadRaw, MaterialsUpdateBatch, MeshUnload, MeshUploadData,
     PointRenderBufferUnload, PointRenderBufferUpload, SetCubemapData, SetCubemapFormat,
     SetCubemapProperties, SetDesktopTextureProperties, SetRenderTextureFormat, SetTexture2DData,
     SetTexture2DFormat, SetTexture2DProperties, SetTexture3DData, SetTexture3DFormat,
-    SetTexture3DProperties, TrailRenderBufferUnload, TrailRenderBufferUpload, UnloadCubemap,
-    UnloadDesktopTexture, UnloadGaussianSplat, UnloadRenderTexture, UnloadTexture2D,
+    SetTexture3DProperties, ShaderUploadResult, TrailRenderBufferUnload, TrailRenderBufferUpload,
+    UnloadCubemap, UnloadDesktopTexture, UnloadGaussianSplat, UnloadRenderTexture, UnloadTexture2D,
     UnloadTexture3D, UnloadVideoTexture, VideoTextureLoad, VideoTextureProperties,
     VideoTextureStartAudioTrack, VideoTextureUpdate,
 };
@@ -396,41 +396,45 @@ impl RenderBackend {
         self.materials.on_unload_material_property_block(asset_id);
     }
 
-    /// Maps shader asset to raster pipeline kind and optional AssetBundle shader asset name, or defers until [`super::RenderBackend::attach`].
-    pub fn register_shader_route(
+    /// Reserves the host id before starting asynchronous shader resolution.
+    pub(crate) fn begin_shader_upload(&mut self, asset_id: i32) -> u64 {
+        self.asset_transfers.advance_shader_generation(asset_id)
+    }
+
+    /// Whether a pending resolution still belongs to the latest shader upload.
+    pub(crate) fn shader_generation_is_current(&self, asset_id: i32, generation: u64) -> bool {
+        self.asset_transfers
+            .shader_generation_is_current(asset_id, generation)
+    }
+
+    /// The queue owns the acknowledgement unless it is full and we integrate immediately.
+    #[must_use = "send the upload result when the shader was integrated immediately"]
+    pub(crate) fn register_shader_route(
         &mut self,
         asset_id: i32,
-        pipeline: RasterPipelineKind,
-        shader_asset_name: Option<String>,
-        shader_variant_bits: Option<u32>,
-    ) -> bool {
-        match self.asset_transfers.integrator_mut().enqueue_shader_route(
-            asset_uploads::ShaderRouteTask {
-                asset_id,
-                pipeline,
-                shader_asset_name,
-                shader_variant_bits,
-            },
-        ) {
-            None => true,
-            Some(route) => {
-                logger::warn!(
-                    "shader route asset_id={}: applying immediately because asset integrator is full",
-                    route.asset_id
-                );
-                self.materials.register_shader_route(
-                    route.asset_id,
-                    route.pipeline,
-                    route.shader_asset_name,
-                    route.shader_variant_bits,
-                );
-                false
-            }
-        }
+        generation: u64,
+        resolved: ResolvedShaderUpload,
+    ) -> Option<ShaderUploadResult> {
+        let route = asset_uploads::ShaderRouteTask {
+            asset_id,
+            generation,
+            pipeline: resolved.pipeline,
+            shader_asset_name: resolved.shader_asset_name,
+            shader_variant_bits: resolved.shader_variant_bits,
+        };
+        let mut route = self
+            .asset_transfers
+            .integrator_mut()
+            .enqueue_shader_route(route)?;
+        logger::warn!(
+            "shader route asset_id={asset_id}: applying immediately because asset integrator is full"
+        );
+        Some(route.integrate(&self.asset_transfers, &mut self.materials))
     }
 
     /// Removes shader routing for `asset_id`.
     pub fn unregister_shader_route(&mut self, asset_id: i32) {
+        self.asset_transfers.advance_shader_generation(asset_id);
         self.materials.unregister_shader_route(asset_id);
     }
 }

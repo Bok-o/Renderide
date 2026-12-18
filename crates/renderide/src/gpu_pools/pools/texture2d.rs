@@ -178,7 +178,7 @@ impl GpuTexture2d {
         limits: &GpuLimits,
         fmt: &SetTexture2DFormat,
     ) -> Option<Texture2dAllocationDesc> {
-        let wgpu_format = resolve_texture2d_wgpu_format(device, fmt);
+        let wgpu_format = resolve_texture2d_wgpu_format(device.features(), fmt);
         texture2d_allocation_desc(limits, fmt, wgpu_format)
     }
 

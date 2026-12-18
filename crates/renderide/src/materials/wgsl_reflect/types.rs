@@ -11,6 +11,8 @@ pub enum ReflectedUniformScalarKind {
     F32,
     /// `vec4<f32>` (or equivalent 16-byte float vector).
     Vec4,
+    /// `mat4x4<f32>` stored as four consecutive columns.
+    Mat4x4,
     /// Single `u32` (e.g. shader `flags`).
     U32,
     /// Not mapped automatically (padding or unsupported type).
