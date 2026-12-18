@@ -4,7 +4,7 @@
 //!
 //! - Stacked-column constants (`MARGIN`, `GAP`, `RENDERER_CONFIG_*`, `FRAME_TIMING_RESERVE_H`)
 //!   and first-use slot helpers drive the anchored windows so **Renderer config**,
-//!   **Frame timing**, **Feedback / Bug Report**, **Renderide debug**, and **Scene transforms**
+//!   **Frame timing**, **Renderide fork**, **Renderide debug**, and **Scene transforms**
 //!   do not share the same anchor (ImGui `FirstUseEver` only applies once).
 //! - The structured [`Viewport`] / [`WindowSlot`] types describe a window's first-use placement
 //!   declaratively. Slot helpers resolve against the current viewport into concrete values
@@ -26,9 +26,9 @@ pub const FRAME_TIMING_RESERVE_H: f32 = 225.0;
 pub const MAIN_DEBUG_PANEL_W: f32 = 760.0;
 /// First-use height of the **Renderide debug** main panel.
 pub const MAIN_DEBUG_PANEL_H: f32 = 460.0;
-/// First-use width of the compact **Feedback / Bug Report** panel.
+/// First-use width of the compact **Renderide fork** panel.
 pub const FEEDBACK_PANEL_W: f32 = 292.0;
-/// Reserved first-use height of the compact **Feedback / Bug Report** panel.
+/// Reserved first-use height of the compact **Renderide fork** panel.
 pub const FEEDBACK_PANEL_H: f32 = 54.0;
 
 /// First-use position for **Frame timing**: directly under **Renderer config** (same column).
@@ -48,7 +48,7 @@ pub fn scene_transforms_y(viewport_h: f32, window_h: f32) -> f32 {
     bottom_anchored.max(scene_transforms_min_y())
 }
 
-/// First-use slot for the compact **Feedback / Bug Report** panel.
+/// First-use slot for the compact **Renderide fork** panel.
 pub fn feedback_panel_slot(viewport: Viewport) -> WindowSlot {
     top_right_slot(
         viewport,
@@ -59,7 +59,7 @@ pub fn feedback_panel_slot(viewport: Viewport) -> WindowSlot {
     )
 }
 
-/// First-use slot for the **Renderide debug** panel below **Feedback / Bug Report**.
+/// First-use slot for the **Renderide debug** panel below **Renderide fork**.
 pub fn main_debug_panel_slot(viewport: Viewport) -> WindowSlot {
     top_right_slot(
         viewport,

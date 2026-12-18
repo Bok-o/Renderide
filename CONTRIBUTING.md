@@ -1,4 +1,6 @@
-# Contributing to Renderide
+# Contributing to the Bok-o fork of Renderide
+
+All changes and discussions belong in `Bok-o/Renderide`. GitHub may preselect the parent repository for a pull request. Always verify the base repository before proceeding. See the [AI policy](README.md#ai-policy).
 
 This document is a long-form guide for people who want to work on the Renderide renderer. It assumes you can build the workspace already (if not, [`README.md`](README.md) covers prerequisites, build commands, and how to run the renderer end-to-end). The point of this guide is to give you the conceptual map you need to make changes that fit the codebase, whether you are fixing a small bug, porting a shader, adding a render pass, or rebuilding a subsystem.
 

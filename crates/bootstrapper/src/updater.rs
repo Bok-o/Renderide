@@ -26,7 +26,7 @@ pub const ENV_ROLLBACK_UPDATE: &str = "RENDERIDE_ROLLBACK_UPDATE";
 /// Release channel string embedded into official GitHub CI builds.
 const RELEASE_CHANNEL: &str = "github-ci";
 /// GitHub repository owner used for release checks.
-const REPO_OWNER: &str = "DoubleStyx";
+const REPO_OWNER: &str = "Bok-o";
 /// GitHub repository name used for release checks.
 const REPO_NAME: &str = "Renderide";
 /// Prefix used by CI release tags that are eligible for auto-update.

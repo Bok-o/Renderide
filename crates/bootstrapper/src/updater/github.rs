@@ -125,12 +125,12 @@ mod tests {
             version: tag.to_owned(),
             date: "2026-05-27T00:00:00Z".to_owned(),
             body: Some(format!(
-                "Commit: {commit}\n\n## Changelog\n\n- [{short}](https://github.com/DoubleStyx/Renderide/commit/{commit}) Add updater changelog by Renderer Developer\n",
+                "Commit: {commit}\n\n## Changelog\n\n- [{short}](https://github.com/Bok-o/Renderide/commit/{commit}) Add updater changelog by Renderer Developer\n",
                 short = &commit[..8]
             )),
             assets: vec![ReleaseAsset {
                 name: asset_name.to_owned(),
-                download_url: "https://api.github.com/repos/DoubleStyx/Renderide/releases/assets/1"
+                download_url: "https://api.github.com/repos/Bok-o/Renderide/releases/assets/1"
                     .to_owned(),
             }],
         }
@@ -233,7 +233,7 @@ No previous release commit was available, so no commit changelog was generated f
             body: Some(format!("Commit: {commit}\n\nNightly build.")),
             assets: vec![ReleaseAsset {
                 name: asset_name_for(&metadata.platform, tag),
-                download_url: "https://api.github.com/repos/DoubleStyx/Renderide/releases/assets/1"
+                download_url: "https://api.github.com/repos/Bok-o/Renderide/releases/assets/1"
                     .to_owned(),
             }],
         }];

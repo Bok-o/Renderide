@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn changelog_dialog_text_renders_commit_links_as_text() {
-        let changelog = "- [22222222](https://github.com/DoubleStyx/Renderide/commit/2222222222222222222222222222222222222222) Add updater changelog by Renderer Developer";
+        let changelog = "- [22222222](https://github.com/Bok-o/Renderide/commit/2222222222222222222222222222222222222222) Add updater changelog by Renderer Developer";
 
         assert_eq!(
             changelog_text_for_dialog(changelog),
@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn changelog_dialog_text_renders_range_label_links_as_text() {
-        let changelog = "Changes since [nightly-2026-05-29-1111111](https://github.com/DoubleStyx/Renderide/releases/tag/nightly-2026-05-29-1111111) ([11111111](https://github.com/DoubleStyx/Renderide/commit/1111111111111111111111111111111111111111)).";
+        let changelog = "Changes since [nightly-2026-05-29-1111111](https://github.com/Bok-o/Renderide/releases/tag/nightly-2026-05-29-1111111) ([11111111](https://github.com/Bok-o/Renderide/commit/1111111111111111111111111111111111111111)).";
 
         assert_eq!(
             changelog_text_for_dialog(changelog),

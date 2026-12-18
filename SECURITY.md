@@ -1,3 +1,3 @@
 # Security Policy
 
-For critical security issues, please contact [DoubleStyx](https://t.me/DoubleStyx) privately on Telegram or report a vulnerability through the [Security and quality](https://github.com/DoubleStyx/Renderide/security) tab of the repo.
+Report security concerns about this fork privately to the maintainer of [Bok-o/Renderide](https://github.com/Bok-o/Renderide). Keep sensitive details out of public issues. Do not forward reports from this fork to the parent project.

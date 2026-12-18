@@ -14,7 +14,7 @@ use crate::config::RendererSettingsHandle;
 pub enum DebugWindow {
     /// **Frame timing** overlay: FPS, CPU/GPU per-frame ms, RAM/VRAM, frametime sparkline.
     FrameTiming,
-    /// **Feedback / Bug Report** overlay: quick links for reporting and discussion.
+    /// **Renderide fork** overlay links to the maintained repository.
     Feedback,
     /// **Renderide debug** main panel (Stats / Shader routes / Draw state / GPU memory / GPU passes).
     Main,
@@ -72,7 +72,7 @@ pub struct OverlayFeatureFlags {
     pub scene_transforms: bool,
     /// **Textures** window enabled, before master visibility gating.
     pub textures: bool,
-    /// **Feedback / Bug Report** links panel enabled, before master visibility gating.
+    /// **Renderide fork** panel enabled, before master visibility gating.
     pub links: bool,
 }
 

@@ -1,4 +1,4 @@
-//! Compact feedback panel with links to issue reporting and discussion channels.
+//! Compact feedback panel with a link to the maintained fork.
 
 use std::io;
 use std::process::Command;
@@ -10,10 +10,7 @@ use super::super::state::HudUiState;
 use super::super::view::HudWindow;
 
 const CONTENT_WIDTH: f32 = 268.0;
-const GITHUB_ISSUES_URL: &str = "https://github.com/DoubleStyx/Renderide/issues";
-const TELEGRAM_URL: &str = "https://t.me/DoubleStyx";
-const DISCORD_RENDERING_DISCUSSION_URL: &str =
-    "https://discord.com/channels/1040316820650991766/1156348246973751487";
+const FORK_URL: &str = "https://github.com/Bok-o/Renderide";
 
 /// Tiny always-visible feedback panel anchored in the upper-right corner.
 pub struct FeedbackWindow;
@@ -23,7 +20,7 @@ impl HudWindow for FeedbackWindow {
     type State = HudUiState;
 
     fn title(&self) -> &str {
-        "Feedback / Bug Report"
+        "Renderide fork"
     }
 
     fn anchor(&self, viewport: Viewport) -> WindowSlot {
@@ -40,11 +37,7 @@ impl HudWindow for FeedbackWindow {
 
     fn body(&self, ui: &imgui::Ui, _data: Self::Data<'_>, _state: &mut Self::State) {
         ui.dummy([CONTENT_WIDTH, 0.0]);
-        link_button(ui, "Issues", GITHUB_ISSUES_URL);
-        ui.same_line();
-        link_button(ui, "Telegram", TELEGRAM_URL);
-        ui.same_line();
-        link_button(ui, "Discord", DISCORD_RENDERING_DISCUSSION_URL);
+        link_button(ui, "Bok-o/Renderide", FORK_URL);
     }
 }
 
@@ -116,26 +109,16 @@ fn open_feedback_url(url: &'static str) -> Result<(), OpenFeedbackUrlError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DISCORD_RENDERING_DISCUSSION_URL, GITHUB_ISSUES_URL, TELEGRAM_URL, url_open_command,
-    };
+    use super::{FORK_URL, url_open_command};
 
     #[test]
-    fn feedback_links_match_readme_targets() {
-        assert_eq!(
-            GITHUB_ISSUES_URL,
-            "https://github.com/DoubleStyx/Renderide/issues"
-        );
-        assert_eq!(TELEGRAM_URL, "https://t.me/DoubleStyx");
-        assert_eq!(
-            DISCORD_RENDERING_DISCUSSION_URL,
-            "https://discord.com/channels/1040316820650991766/1156348246973751487"
-        );
+    fn feedback_targets_the_fork() {
+        assert_eq!(FORK_URL, "https://github.com/Bok-o/Renderide");
     }
 
     #[test]
     fn url_open_command_matches_platform() {
-        let spec = url_open_command(GITHUB_ISSUES_URL);
+        let spec = url_open_command(FORK_URL);
         let expected_program = if cfg!(target_os = "windows") {
             "cmd"
         } else if cfg!(target_os = "macos") {
@@ -151,6 +134,6 @@ mod tests {
 
         assert_eq!(spec.program, expected_program);
         assert_eq!(spec.leading_args, expected_args);
-        assert_eq!(spec.url, GITHUB_ISSUES_URL);
+        assert_eq!(spec.url, FORK_URL);
     }
 }

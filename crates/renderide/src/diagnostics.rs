@@ -1,5 +1,5 @@
 //! Dear ImGui diagnostics: **Frame timing** ([`crate::config::DebugSettings::debug_hud_frame_timing`]),
-//! **Feedback / Bug Report** ([`crate::config::DebugSettings::debug_hud_links`]),
+//! **Renderide fork** ([`crate::config::DebugSettings::debug_hud_links`]),
 //! **Renderide debug** ([`crate::config::DebugSettings::debug_hud_enabled`]: Stats / Visibility / Graph / Assets / Shader routes / Draw state / GPU memory / GPU passes),
 //! **Scene transforms** ([`crate::config::DebugSettings::debug_hud_transforms`]),
 //! and **Textures** ([`crate::config::DebugSettings::debug_hud_textures`]).

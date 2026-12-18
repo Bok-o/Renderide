@@ -25,7 +25,7 @@ public class RenderideMod : ResoniteMod
     public override string Version => VERSION_CONSTANT;
 
     /// <inheritdoc />
-    public override string Link => "https://github.com/DoubleStyx/Renderide";
+    public override string Link => "https://github.com/Bok-o/Renderide";
 
     /// <summary>
     /// Called by ResoniteModLoader once FrooxEngine has finished initialising.

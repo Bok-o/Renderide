@@ -1,22 +1,12 @@
-# Renderide
+# Renderide (Bok-o fork)
 
-A modern Rust + wgpu renderer for [Resonite](https://store.steampowered.com/app/2519830/Resonite/). Unofficial Renderide thread discussion [here](https://discord.com/channels/1040316820650991766/1156348246973751487) (in the Resonite Discord).
+[Bok-o/Renderide](https://github.com/Bok-o/Renderide) is an independent, AI-assisted fork of DoubleStyx's Rust and wgpu renderer for [Resonite](https://store.steampowered.com/app/2519830/Resonite/). The original MIT license and copyright notice are preserved in [LICENSE](LICENSE).
 
-Also available as an [AUR package](https://aur.archlinux.org/packages/renderide-git).
-
-If you're interested in supporting my work, please consider donating on [Ko-Fi](https://ko-fi.com/DoubleStyx) or [GitHub Sponsors](https://github.com/sponsors/DoubleStyx).
+Keep all development and feedback in this fork. The original project prohibits AI-generated and AI-assisted contributions.
 
 ## Photosensitivity Warning
 
 Renderide is experimental and may have visual bugs that are more severe or unexpected than Resonite's default Unity renderer, including flicker, flashing frames, incorrect brightness or contrast, broken post-processing, and rapidly changing patterns. These renderer artifacts, as well as user-created content, can trigger seizures or other symptoms in people with photosensitive epilepsy or related sensitivities. Stop using Renderide immediately and move away from the display if you feel dizzy, disoriented, nauseated, experience eye discomfort, or notice involuntary movement or vision changes.
-
-## Feedback
-
-Please report crashes, bugs, missing features, performance problems, and other feedback through whichever channel fits best:
-
-- [GitHub Issues](https://github.com/DoubleStyx/Renderide/issues) for tracked bugs, crashes, feature requests, and reproducible performance issues.
-- [Resonite Rendering Discussion Discord](https://discord.com/channels/1040316820650991766/1156348246973751487) for discussion and quick triage.
-- [Telegram](https://t.me/DoubleStyx) for direct contact.
 
 ## Status
 
@@ -36,7 +26,7 @@ Prerequisites: a GPU with a wgpu-supported desktop backend (Vulkan, Metal, Direc
 1. Clone this repository and switch to the `Renderide/` directory:
 
    ```bash
-   git clone https://github.com/DoubleStyx/Renderide.git
+   git clone https://github.com/Bok-o/Renderide.git
    cd Renderide
    ```
 
@@ -245,9 +235,7 @@ For a longer overview of the renderer architecture and motivation, see the [Rend
 
 ## AI Policy
 
-Renderide does not accept AI-generated or AI-assisted contributions. Source code, shaders, documentation, tests, issues, pull requests, and review comments submitted to this repository must be authored by the human contributor without generative AI tools. Contributors found submitting AI-generated material or using AI to participate in the project may be blocked from future contribution.
-
-Renderide depends on upstream projects with their own contribution rules. For example, [`wgpu` explicitly allows LLM/AI-generated code](https://github.com/gfx-rs/wgpu/blob/trunk/CONTRIBUTING.md#llms-ai) when the pull request author accepts full ownership of the change. Renderide cannot impose this policy on upstream projects or dependencies; using those dependencies does not change the policy for contributions to this repository.
+This fork contains AI-assisted changes. The original project's policy prohibits AI-assisted submissions, including code, documentation, tests, issues, pull requests and review comments. Never submit work from this fork to the original repository. Check that the base repository is `Bok-o/Renderide` before any GitHub action.
 
 ## License
 

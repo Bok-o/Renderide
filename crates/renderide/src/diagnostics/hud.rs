@@ -1,9 +1,9 @@
 //! Dear ImGui overlay for developer diagnostics.
 //!
 //! The **Frame timing** window shows FPS, CPU/GPU frame intervals, RAM/VRAM, and a frametime graph.
-//! **Feedback / Bug Report** shows quick links for reporting issues and joining discussion.
+//! **Renderide fork** links to the maintained repository.
 //! **[`crate::config::DebugSettings::debug_hud_frame_timing`]** toggles the **Frame timing** window (default on).
-//! **[`crate::config::DebugSettings::debug_hud_links`]** toggles the **Feedback / Bug Report** links panel.
+//! **[`crate::config::DebugSettings::debug_hud_links`]** toggles the **Renderide fork** panel.
 //! **[`crate::config::DebugSettings::debug_hud_enabled`]** toggles **Renderide debug** (Stats / Shader routes / Draw state / GPU memory / GPU passes).
 //! **[`crate::config::DebugSettings::debug_hud_transforms`]** toggles the **Scene transforms** window.
 //! **[`crate::config::DebugSettings::debug_hud_textures`]** toggles the **Textures** window.

@@ -44,7 +44,7 @@ pub struct DebugSettings {
     /// diagnosing mip / sampler issues. Default false.
     #[serde(default)]
     pub debug_hud_textures: bool,
-    /// When true, show the **Feedback / Bug Report** links panel. Default true.
+    /// When true, show the **Renderide fork** panel. Default true.
     #[serde(default = "default_debug_hud_links")]
     pub debug_hud_links: bool,
     /// Semantic ImGui HUD state persisted through the renderer config.
