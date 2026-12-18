@@ -2,6 +2,14 @@ name: Unix desktop packages
 
 "on":
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Optional fork commit or tag to package
+        type: string
+      macos_cross:
+        description: Only cross-build Apple silicon on Intel
+        type: boolean
+        default: false
   push:
     branches: ["build/desktop/**"]
 
@@ -17,6 +25,7 @@ jobs:
       matrix:
         runner: >-
           ${{ fromJSON(
+            inputs.macos_cross && '["macos-15-intel"]' ||
             github.ref_name == 'build/desktop/linux' && '["ubuntu-24.04","ubuntu-24.04-arm"]' ||
             github.ref_name == 'build/desktop/macos-arm64' && '["macos-26"]' ||
             github.ref_name == 'build/desktop/macos-cross' && '["macos-15-intel"]' ||
@@ -24,14 +33,16 @@ jobs:
             github.ref_name == 'build/desktop/macos' && '["macos-26","macos-15-intel"]' ||
             '["ubuntu-24.04","ubuntu-24.04-arm","macos-26","macos-15-intel"]') }}
     env:
-      RENDERIDE_BUILD_ID: ${{ github.sha }}
+      MACOS_CROSS: ${{ inputs.macos_cross || github.ref_name == 'build/desktop/macos-cross' }}
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
+      - run: echo "RENDERIDE_BUILD_ID=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - run: rustup default stable
       - name: Install Linux test dependencies
         if: runner.os == 'Linux'
@@ -56,7 +67,7 @@ jobs:
           cache-on-failure: true
       - name: Build and package
         run: |
-          if [[ $GITHUB_REF_NAME == build/desktop/macos-cross ]]; then
+          if [[ $MACOS_CROSS == true ]]; then
             export CARGO_BUILD_TARGET=aarch64-apple-darwin
             rustup target add "$CARGO_BUILD_TARGET"
           fi
@@ -68,19 +79,19 @@ jobs:
           test -x renderide
           test -x renderide-renderer
           file renderide renderide-renderer
-          if [[ $GITHUB_REF_NAME == build/desktop/macos-cross ]]; then
+          if [[ $MACOS_CROSS == true ]]; then
             for binary in renderide renderide-renderer libRenderideIPC.dylib libopenxr_loader.dylib; do
-              lipo -verify_arch arm64 "$binary"
+              lipo "$binary" -verify_arch arm64
             done
           else
             python3 "$GITHUB_WORKSPACE/scripts/ci/check-unix-launch.py" ./renderide
           fi
       - name: Test launcher and IPC
-        if: github.ref_name != 'build/desktop/macos-cross'
+        if: env.MACOS_CROSS != 'true'
         run: cargo test --release --locked -p bootstrapper -p interprocess -p renderide-shared
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: renderide-${{ github.ref_name == 'build/desktop/macos-cross' && 'macos-arm64-cross' || matrix.runner }}
+          name: renderide-${{ env.MACOS_CROSS == 'true' && 'macos-arm64-cross' || matrix.runner }}
           path: target/packages/*.tar.gz
           if-no-files-found: error
           compression-level: 0
