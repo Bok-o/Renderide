@@ -1,5 +1,7 @@
 //! Reflection-probe renderable state mirrored from host updates.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::color_space::srgb_vec4_rgb_to_linear;
 use crate::ipc::SharedMemoryAccessor;
 use crate::shared::{
@@ -17,6 +19,8 @@ use super::world::fixup_transform_id;
 /// One dense reflection-probe renderable entry inside a render space.
 #[derive(Debug, Clone)]
 pub struct ReflectionProbeEntry {
+    /// Renderer-local identity retained through dense swaps and transform reindexing.
+    pub instance_id: u64,
     /// Dense renderable index assigned by the host.
     pub renderable_index: i32,
     /// Dense transform index that owns the probe component.
@@ -52,6 +56,8 @@ pub struct DrainedReflectionProbeRenderChanges {
 pub struct ReflectionProbeOnChangesRenderRequest {
     /// Host render-space id that owns the probe.
     pub render_space_id: i32,
+    /// Probe that occupied the dense slot when this request was received.
+    pub instance_id: u64,
     /// Dense reflection-probe renderable index.
     pub renderable_index: i32,
     /// Host unique id echoed in the eventual completion row.
@@ -129,13 +135,20 @@ pub(crate) fn extract_reflection_probe_renderables_update(
 
 fn update_moved_reflection_probe(probe: &mut ReflectionProbeEntry, index: i32) {
     probe.renderable_index = index;
+    probe.state.renderable_index = index;
 }
 
 fn build_added_reflection_probe(transform_id: i32, renderable_index: i32) -> ReflectionProbeEntry {
+    // A space can be closed and recreated with the same host id between GPU drains.
+    static NEXT_PROBE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
     ReflectionProbeEntry {
+        instance_id: NEXT_PROBE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         renderable_index,
         transform_id,
-        state: ReflectionProbeState::default(),
+        state: ReflectionProbeState {
+            renderable_index,
+            ..Default::default()
+        },
     }
 }
 
@@ -196,9 +209,8 @@ pub(crate) fn fixup_reflection_probes_for_transform_removals(
             );
         }
     }
-    space
-        .reflection_probes
-        .retain(|probe| probe.transform_id >= 0);
+    // Keep the dense slots until the host's renderable removals are applied. Removing
+    // one here would shift indices and could remove a second probe in the same submit.
 }
 
 /// Drains changed-probe render requests into immediate completions or OnChanges capture requests.
@@ -225,6 +237,7 @@ pub(crate) fn drain_reflection_probe_render_changes(
             out.scene_captures
                 .push(ReflectionProbeOnChangesRenderRequest {
                     render_space_id: space.id.0,
+                    instance_id: entry.instance_id,
                     renderable_index: task.renderable_index,
                     unique_id: task.unique_id,
                 });
@@ -299,9 +312,88 @@ mod tests {
     }
 
     #[test]
+    fn swap_removal_moves_the_instance_and_reusing_a_slot_creates_a_new_one() {
+        let mut space = RenderSpaceState::default();
+        let state = ReflectionProbeState {
+            r#type: ReflectionProbeType::OnChanges,
+            resolution: 256,
+            ..Default::default()
+        };
+        apply_reflection_probe_renderables_update_extracted(
+            &mut space,
+            &ExtractedReflectionProbeRenderablesUpdate {
+                additions: vec![2, 2],
+                states: vec![
+                    state,
+                    ReflectionProbeState {
+                        renderable_index: 1,
+                        ..state
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let removed_id = space.reflection_probes[0].instance_id;
+        let moved_id = space.reflection_probes[1].instance_id;
+        assert_ne!(removed_id, moved_id);
+        apply_reflection_probe_renderables_update_extracted(
+            &mut space,
+            &ExtractedReflectionProbeRenderablesUpdate {
+                removals: vec![0],
+                additions: vec![2],
+                changed_probes_to_render: vec![ReflectionProbeChangeRenderTask {
+                    renderable_index: 0,
+                    unique_id: 5,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(space.reflection_probes[0].instance_id, moved_id);
+        assert_eq!(space.reflection_probes[0].renderable_index, 0);
+        assert_eq!(space.reflection_probes[0].state.renderable_index, 0);
+        assert_ne!(space.reflection_probes[1].instance_id, removed_id);
+        assert_ne!(space.reflection_probes[1].instance_id, moved_id);
+        assert_eq!(
+            drain_reflection_probe_render_changes(&mut space).scene_captures[0].instance_id,
+            moved_id
+        );
+    }
+
+    #[test]
+    fn transform_fixup_does_not_consume_the_host_probe_removal() {
+        let mut space = RenderSpaceState::default();
+        apply_reflection_probe_renderables_update_extracted(
+            &mut space,
+            &ExtractedReflectionProbeRenderablesUpdate {
+                additions: vec![0, 1],
+                ..Default::default()
+            },
+        );
+        let survivor = space.reflection_probes[1].instance_id;
+        fixup_reflection_probes_for_transform_removals(
+            &mut space,
+            &[TransformRemovalEvent {
+                removed_index: 0,
+                last_index_before_swap: 1,
+            }],
+        );
+        apply_reflection_probe_renderables_update_extracted(
+            &mut space,
+            &ExtractedReflectionProbeRenderablesUpdate {
+                removals: vec![0],
+                ..Default::default()
+            },
+        );
+        assert_eq!(space.reflection_probes.len(), 1);
+        assert_eq!(space.reflection_probes[0].instance_id, survivor);
+        assert_eq!(space.reflection_probes[0].transform_id, 0);
+    }
+
+    #[test]
     fn reflection_probe_update_linearizes_background_color() {
         let mut space = RenderSpaceState::default();
         space.reflection_probes.push(ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id: 1,
             state: ReflectionProbeState::default(),
@@ -331,6 +423,7 @@ mod tests {
             ..RenderSpaceState::default()
         };
         space.reflection_probes.push(ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id: 1,
             state: ReflectionProbeState {
@@ -354,6 +447,7 @@ mod tests {
             results.scene_captures,
             vec![ReflectionProbeOnChangesRenderRequest {
                 render_space_id: 12,
+                instance_id: 1,
                 renderable_index: 0,
                 unique_id: 77,
             }]
@@ -368,6 +462,7 @@ mod tests {
             ..RenderSpaceState::default()
         };
         space.reflection_probes.push(ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id: 1,
             state: ReflectionProbeState {
@@ -390,6 +485,7 @@ mod tests {
             results.scene_captures,
             vec![ReflectionProbeOnChangesRenderRequest {
                 render_space_id: 12,
+                instance_id: 1,
                 renderable_index: 0,
                 unique_id: 88,
             }]
@@ -403,6 +499,7 @@ mod tests {
             ..RenderSpaceState::default()
         };
         space.reflection_probes.push(ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id: 1,
             state: ReflectionProbeState {
@@ -436,6 +533,7 @@ mod tests {
             ..RenderSpaceState::default()
         };
         space.reflection_probes.push(ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id: 1,
             state: ReflectionProbeState {

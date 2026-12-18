@@ -300,7 +300,7 @@ pub(super) fn encode_downsample_mip(
     let params_buffer = make_uniform_buffer(ctx.device, "skybox_ibl downsample params", &params);
     crate::profiling::note_resource_churn!(Buffer, "skybox::ibl_downsample_params_buffer");
     let src_view = create_mip_array_sample_view(ctx.texture, ctx.mip - 1);
-    let scratch_view = create_mip_storage_view(ctx.scratch_texture, ctx.mip);
+    let scratch_view = create_mip_storage_view(ctx.scratch_texture, 0);
     let bind_group = build_input_output_bind_group(
         ctx.device,
         &ctx.pipeline.layout,
@@ -330,7 +330,7 @@ pub(super) fn encode_downsample_mip(
             pipeline: ctx.stitch_pipeline,
             src_texture: ctx.scratch_texture,
             dst_texture: ctx.texture,
-            mip: ctx.mip,
+            dst_mip: ctx.mip,
             dst_size,
             profiler: ctx.profiler,
             label: "skybox_ibl stitch source mip",
@@ -450,7 +450,7 @@ pub(super) fn encode_convolve_mip(
     };
     let params_buffer = make_uniform_buffer(ctx.device, "skybox_ibl convolve params", &params);
     crate::profiling::note_resource_churn!(Buffer, "skybox::ibl_convolve_params_buffer");
-    let scratch_view = create_mip_storage_view(ctx.scratch_texture, ctx.mip);
+    let scratch_view = create_mip_storage_view(ctx.scratch_texture, 0);
     let bind_group = build_sampled_bind_group(
         ctx.device,
         &ctx.pipeline.layout,
@@ -480,7 +480,7 @@ pub(super) fn encode_convolve_mip(
             pipeline: ctx.stitch_pipeline,
             src_texture: ctx.scratch_texture,
             dst_texture: ctx.texture,
-            mip: ctx.mip,
+            dst_mip: ctx.mip,
             dst_size,
             profiler: ctx.profiler,
             label: "skybox_ibl stitch filtered mip",
@@ -497,14 +497,15 @@ pub(super) struct StitchEncodeContext<'a> {
     pub(super) pipeline: &'a ComputePipeline,
     pub(super) src_texture: &'a wgpu::Texture,
     pub(super) dst_texture: &'a wgpu::Texture,
-    pub(super) mip: u32,
+    pub(super) dst_mip: u32,
     pub(super) dst_size: u32,
     pub(super) profiler: Option<&'a GpuProfilerHandle>,
     pub(super) label: &'static str,
     pub(super) profiler_label: String,
 }
 
-/// Encodes one seam stitch pass from a scratch mip into a final mip.
+/// Stitch all six faces before reusing the same scratch level. The shaders address
+/// only the `dst_size` square at the origin, including when loading adjacent faces.
 pub(super) fn encode_stitch_mip(
     ctx: StitchEncodeContext<'_>,
     resources: &mut PendingBakeResources,
@@ -518,8 +519,9 @@ pub(super) fn encode_stitch_mip(
     };
     let params_buffer = make_uniform_buffer(ctx.device, "skybox_ibl stitch params", &params);
     crate::profiling::note_resource_churn!(Buffer, "skybox::ibl_stitch_params_buffer");
-    let src_view = create_mip_array_sample_view(ctx.src_texture, ctx.mip);
-    let dst_view = create_mip_storage_view(ctx.dst_texture, ctx.mip);
+    debug_assert!(ctx.src_texture.width() >= ctx.dst_size);
+    let src_view = create_mip_array_sample_view(ctx.src_texture, 0);
+    let dst_view = create_mip_storage_view(ctx.dst_texture, ctx.dst_mip);
     let bind_group = build_input_output_bind_group(
         ctx.device,
         &ctx.pipeline.layout,

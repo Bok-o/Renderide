@@ -4,9 +4,9 @@ use glam::{IVec2, Vec3};
 
 use crate::scene::{RenderSpaceId, SceneCoordinator};
 
-use super::super::MAX_CAPTURE_RESULT_BYTES;
 use super::super::cube_capture::{CubeCaptureBasisMode, CubeCaptureExtent, CubeCaptureFace};
 use super::super::readback::LinearTextureReadbackPlan;
+use super::super::{CaptureBudget, MAX_CAPTURE_RESULT_BYTES};
 use super::result_write::{output_byte_count, pack_rgba8_to_host_buffer};
 use super::*;
 
@@ -181,7 +181,8 @@ fn camera360_budget_includes_all_faces_and_projection_even_for_rgb24() {
         let face = camera360::camera360_face_size_for_extent(output.extent).unwrap();
         let cube = CubeCaptureExtent::new(face, 1);
         assert_eq!(
-            cube.check_budget(CAMERA_TASK_COLOR_FORMAT, output.allocation_bytes)
+            CaptureBudget::standard(output.allocation_bytes)
+                .check(cube.target_bytes(CAMERA_TASK_COLOR_FORMAT))
                 .is_ok(),
             fits
         );

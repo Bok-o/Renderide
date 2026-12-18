@@ -2,17 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use hashbrown::HashMap;
-
 use crate::frontend::{HostWaitReason, LockstepPipelineAction, OneCreditBlockReason};
-use crate::reflection_probes::specular::RuntimeReflectionProbeCaptureKey;
-use crate::scene::{ReflectionProbeOnChangesRenderRequest, RenderSpaceId};
+use crate::scene::RenderSpaceId;
 use crate::shared::ReflectionProbeRenderResult;
 
-use crate::runtime::offscreen_tasks::reflection_probe::{
-    ActiveOnChangesReflectionProbeCapture, ActiveRealtimeReflectionProbeCapture,
-    PendingOnChangesReflectionProbeCompletion,
-};
+use crate::runtime::offscreen_tasks::reflection_probe::RuntimeProbeCaptures;
 use crate::runtime::offscreen_tasks::submit_completion::SubmitCompletionWorkQueue;
 
 /// Per-tick gates and reusable view-planning scratch.
@@ -40,25 +34,8 @@ pub(in crate::runtime) struct RuntimeTickState {
     /// Reflection-probe bake results waiting for the background IPC queue to accept them.
     pub(in crate::runtime) pending_reflection_probe_render_results:
         Vec<ReflectionProbeRenderResult>,
-    /// OnChanges reflection-probe capture requests waiting for GPU processing.
-    pub(in crate::runtime) pending_onchanges_reflection_probe_requests:
-        Vec<ReflectionProbeOnChangesRenderRequest>,
-    /// OnChanges reflection-probe captures that may span multiple ticks.
-    pub(in crate::runtime) active_onchanges_reflection_probe_captures:
-        Vec<ActiveOnChangesReflectionProbeCapture>,
-    /// OnChanges completions waiting for final specular IBL readiness.
-    pub(in crate::runtime) pending_onchanges_reflection_probe_completions:
-        Vec<PendingOnChangesReflectionProbeCompletion>,
-    /// Next renderer-side OnChanges cubemap capture generation.
-    pub(in crate::runtime) next_onchanges_reflection_probe_generation: u64,
-    /// Realtime reflection-probe captures that may span multiple ticks.
-    pub(in crate::runtime) active_realtime_reflection_probe_captures:
-        Vec<ActiveRealtimeReflectionProbeCapture>,
-    /// Realtime capture generations waiting for final specular IBL readiness before recapture.
-    pub(in crate::runtime) realtime_reflection_probe_pending_generations:
-        HashMap<RuntimeReflectionProbeCaptureKey, u64>,
-    /// Next renderer-side realtime cubemap capture generation.
-    pub(in crate::runtime) next_realtime_reflection_probe_generation: u64,
+    /// Realtime and OnChanges captures share admission, face work and generation numbers.
+    pub(in crate::runtime) runtime_probe_captures: RuntimeProbeCaptures,
 }
 
 impl RuntimeTickState {
@@ -77,19 +54,14 @@ impl RuntimeTickState {
             camera_portal_view_tasks_scratch: Vec::new(),
             submit_completion_work: SubmitCompletionWorkQueue::new(),
             pending_reflection_probe_render_results: Vec::new(),
-            pending_onchanges_reflection_probe_requests: Vec::new(),
-            active_onchanges_reflection_probe_captures: Vec::new(),
-            pending_onchanges_reflection_probe_completions: Vec::new(),
-            next_onchanges_reflection_probe_generation: 1,
-            active_realtime_reflection_probe_captures: Vec::new(),
-            realtime_reflection_probe_pending_generations: HashMap::new(),
-            next_realtime_reflection_probe_generation: 1,
+            runtime_probe_captures: RuntimeProbeCaptures::new(),
         }
     }
 
     /// Clears once-per-tick gates at the start of a new winit tick.
     pub(in crate::runtime) fn reset_for_tick(&mut self) {
         self.did_integrate_this_tick = false;
+        self.runtime_probe_captures.begin_tick();
         self.frame_timing_excluded_wait = Duration::ZERO;
         self.lockstep_pipeline_action = LockstepPipelineAction::None;
         self.lockstep_one_credit_block = OneCreditBlockReason::None;

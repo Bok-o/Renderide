@@ -13,23 +13,54 @@ pub(in crate::runtime) mod submit_completion;
 /// Maximum shared-memory result window for one camera or probe task.
 const MAX_CAPTURE_RESULT_BYTES: i32 = 256 * 1024 * 1024;
 
-/// Bound the combined targets and readback copies owned by one capture. This allows
-/// a 4K panorama or a 2048-pixel HDR probe with its full mip chain.
+/// Per-camera limit, also shared across in-flight runtime probe captures.
 const MAX_CAPTURE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Host probe bakes run serially. wgpu 29 reports allocator usage but does not
+/// expose adapter memory capacity, so use the 2 GiB fallback for each bake.
+const MAX_PROBE_BAKE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Budget for the larger depth/stencil storage layout, including padding. Combined
 /// depth/stencil formats have no portable `block_copy_size(None)`.
 const DEPTH_STENCIL_BYTES_PER_TEXEL: u64 = 8;
 
 #[derive(Debug, thiserror::Error)]
-#[error("capture requires {bytes} bytes, over the per-task budget of {MAX_CAPTURE_BYTES}")]
+#[error("capture requires {bytes} bytes, over the per-task budget of {limit}")]
 pub(in crate::runtime) struct CaptureBudgetError {
     bytes: u64,
+    limit: u64,
 }
 
-fn check_capture_budget(bytes: u64) -> Result<(), CaptureBudgetError> {
-    if bytes > MAX_CAPTURE_BYTES {
-        return Err(CaptureBudgetError { bytes });
+/// Keep the additional working storage and its applicable limit together through allocation.
+#[derive(Clone, Copy)]
+struct CaptureBudget {
+    additional_bytes: u64,
+    limit: u64,
+}
+
+impl CaptureBudget {
+    fn standard(additional_bytes: u64) -> Self {
+        Self {
+            additional_bytes,
+            limit: MAX_CAPTURE_BYTES,
+        }
     }
-    Ok(())
+
+    fn probe_bake(additional_bytes: u64) -> Self {
+        Self {
+            additional_bytes,
+            limit: MAX_PROBE_BAKE_BYTES,
+        }
+    }
+
+    fn check(self, target_bytes: u64) -> Result<(), CaptureBudgetError> {
+        let bytes = target_bytes.saturating_add(self.additional_bytes);
+        if bytes > self.limit {
+            return Err(CaptureBudgetError {
+                bytes,
+                limit: self.limit,
+            });
+        }
+        Ok(())
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::gpu::GpuContext;
+use crate::assets::texture::estimate_gpu_cubemap_bytes;
 use crate::profiling::GpuProfilerHandle;
 
 use super::encode::{
@@ -10,16 +10,15 @@ use super::encode::{
     encode_downsample_mips, encode_stitch_mip,
 };
 use super::errors::SkyboxIblConvolveError;
-use super::key::source_max_lod;
+use super::key::{mip_extent, source_max_lod};
 use super::pipeline_store::{PipelineSlot, PipelineStore};
 use super::resources::{
-    PendingBakeResources, copy_cube_mip0, create_full_array_sample_view, create_ibl_cube,
+    IBL_CUBE_FORMAT, PendingBakeResources, create_full_array_sample_view, create_ibl_cube,
 };
 
 /// Resources produced while encoding convolve passes and retained until submit completion.
 pub(crate) struct SkyboxIblConvolveResources {
     _resources: PendingBakeResources,
-    _source_sample_view: Arc<wgpu::TextureView>,
     _sampler: Arc<wgpu::Sampler>,
 }
 
@@ -27,16 +26,14 @@ pub(crate) struct SkyboxIblConvolveResources {
 struct ConvolverTextures {
     /// Stitched source radiance mip pyramid.
     source_cube: super::resources::IblCubeTexture,
-    /// Scratch target for source mip generation before stitching.
-    source_scratch_cube: super::resources::IblCubeTexture,
-    /// Scratch target for filtered mip generation before stitching.
-    filtered_scratch_cube: super::resources::IblCubeTexture,
+    /// One six-face level shared by all downsample and filter passes.
+    scratch_cube: super::resources::IblCubeTexture,
     /// Full-mip 2D-array view of [`Self::source_cube`].
     source_sample_view: Arc<wgpu::TextureView>,
 }
 
 impl ConvolverTextures {
-    /// Allocates transient textures and a sample view for one convolve operation.
+    /// Allocates the transient textures and sample view for one cube size.
     fn create(device: &wgpu::Device, face_size: u32, mip_levels: u32) -> Self {
         let source_cube = create_ibl_cube(
             device,
@@ -44,17 +41,11 @@ impl ConvolverTextures {
             face_size,
             mip_levels,
         );
-        let source_scratch_cube = create_ibl_cube(
+        let scratch_cube = create_ibl_cube(
             device,
-            "skybox_ibl_existing_source_scratch_cube",
-            face_size,
-            mip_levels,
-        );
-        let filtered_scratch_cube = create_ibl_cube(
-            device,
-            "skybox_ibl_existing_filtered_scratch_cube",
-            face_size,
-            mip_levels,
+            "skybox_ibl_existing_scratch_cube",
+            mip_extent(face_size, 1),
+            1,
         );
         let source_sample_view = Arc::new(create_full_array_sample_view(
             source_cube.texture.as_ref(),
@@ -62,8 +53,7 @@ impl ConvolverTextures {
         ));
         Self {
             source_cube,
-            source_scratch_cube,
-            filtered_scratch_cube,
+            scratch_cube,
             source_sample_view,
         }
     }
@@ -71,12 +61,7 @@ impl ConvolverTextures {
     /// Retains transient textures and views until the caller's submit completes.
     fn retain_transient(&self, resources: &mut PendingBakeResources) {
         resources.textures.push(self.source_cube.texture.clone());
-        resources
-            .textures
-            .push(self.source_scratch_cube.texture.clone());
-        resources
-            .textures
-            .push(self.filtered_scratch_cube.texture.clone());
+        resources.textures.push(self.scratch_cube.texture.clone());
         resources.source_sample_view = Some(self.source_sample_view.clone());
     }
 }
@@ -85,6 +70,8 @@ impl ConvolverTextures {
 #[derive(Default)]
 pub(crate) struct SkyboxIblConvolver {
     pipelines: PipelineStore,
+    /// One working set for successive, serial readbacks in the current task drain.
+    textures: Option<ConvolverTextures>,
 }
 
 impl SkyboxIblConvolver {
@@ -93,10 +80,17 @@ impl SkyboxIblConvolver {
         Self::default()
     }
 
+    /// Mip zero is stitched directly. The largest unstitched output is mip one.
+    pub(crate) fn scratch_bytes(face_size: u32, mip_levels: u32) -> u64 {
+        estimate_gpu_cubemap_bytes(IBL_CUBE_FORMAT, face_size, mip_levels).saturating_add(
+            estimate_gpu_cubemap_bytes(IBL_CUBE_FORMAT, mip_extent(face_size, 1), 1),
+        )
+    }
+
     /// Encodes GGX convolve passes for mips `1..mip_levels` of `texture`.
     pub(crate) fn encode_existing_cube_mips(
         &mut self,
-        gpu: &GpuContext,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
         face_size: u32,
@@ -104,15 +98,15 @@ impl SkyboxIblConvolver {
         profiler: Option<&GpuProfilerHandle>,
     ) -> Result<SkyboxIblConvolveResources, SkyboxIblConvolveError> {
         profiling::scope!("skybox_ibl::encode_existing_cube_mips");
-        let sampler = self.pipelines.ensure_sampler(gpu.device());
+        let sampler = self.pipelines.ensure_sampler(device);
         self.pipelines
-            .ensure(PipelineSlot::Convolve, gpu.device())
+            .ensure(PipelineSlot::Convolve, device)
             .map_err(|_err| SkyboxIblConvolveError::MissingShader("skybox_ibl_convolve_params"))?;
         self.pipelines
-            .ensure(PipelineSlot::Downsample, gpu.device())
+            .ensure(PipelineSlot::Downsample, device)
             .map_err(|_err| SkyboxIblConvolveError::MissingShader("skybox_ibl_downsample"))?;
         self.pipelines
-            .ensure(PipelineSlot::Stitch, gpu.device())
+            .ensure(PipelineSlot::Stitch, device)
             .map_err(|_err| SkyboxIblConvolveError::MissingShader("skybox_ibl_stitch"))?;
         let convolve_pipeline = self
             .pipelines
@@ -127,24 +121,27 @@ impl SkyboxIblConvolver {
             .get(PipelineSlot::Stitch)
             .map_err(|_err| SkyboxIblConvolveError::MissingShader("skybox_ibl_stitch"))?;
 
-        let textures = ConvolverTextures::create(gpu.device(), face_size, mip_levels);
+        // The caller submits and maps each bake before encoding the next. Drop a
+        // mismatched set before allocating so different sizes cannot accumulate.
+        if self.textures.as_ref().is_some_and(|set| {
+            set.source_cube.texture.width() != face_size
+                || set.source_cube.texture.mip_level_count() != mip_levels
+        }) {
+            self.textures = None;
+        }
+        let textures = self
+            .textures
+            .get_or_insert_with(|| ConvolverTextures::create(device, face_size, mip_levels));
         let mut resources = PendingBakeResources::default();
         textures.retain_transient(&mut resources);
-        copy_cube_mip0(
-            encoder,
-            texture,
-            textures.source_scratch_cube.texture.as_ref(),
-            face_size,
-            profiler,
-        );
         encode_stitch_mip(
             StitchEncodeContext {
-                device: gpu.device(),
+                device,
                 encoder,
                 pipeline: stitch_pipeline,
-                src_texture: textures.source_scratch_cube.texture.as_ref(),
+                src_texture: texture,
                 dst_texture: textures.source_cube.texture.as_ref(),
-                mip: 0,
+                dst_mip: 0,
                 dst_size: face_size,
                 profiler,
                 label: "skybox_ibl stitch existing source mip0",
@@ -154,12 +151,12 @@ impl SkyboxIblConvolver {
         );
         encode_stitch_mip(
             StitchEncodeContext {
-                device: gpu.device(),
+                device,
                 encoder,
                 pipeline: stitch_pipeline,
                 src_texture: textures.source_cube.texture.as_ref(),
                 dst_texture: texture,
-                mip: 0,
+                dst_mip: 0,
                 dst_size: face_size,
                 profiler,
                 label: "skybox_ibl stitch existing output mip0",
@@ -169,12 +166,12 @@ impl SkyboxIblConvolver {
         );
         encode_downsample_mips(
             DownsampleEncodeContext {
-                device: gpu.device(),
+                device,
                 encoder,
                 pipeline: downsample_pipeline,
                 stitch_pipeline,
                 texture: textures.source_cube.texture.as_ref(),
-                scratch_texture: textures.source_scratch_cube.texture.as_ref(),
+                scratch_texture: textures.scratch_cube.texture.as_ref(),
                 face_size,
                 mip_levels,
                 profiler,
@@ -183,12 +180,12 @@ impl SkyboxIblConvolver {
         );
         encode_convolve_mips(
             ConvolveEncodeContext {
-                device: gpu.device(),
+                device,
                 encoder,
                 pipeline: convolve_pipeline,
                 stitch_pipeline,
                 texture,
-                scratch_texture: textures.filtered_scratch_cube.texture.as_ref(),
+                scratch_texture: textures.scratch_cube.texture.as_ref(),
                 src_view: textures.source_sample_view.as_ref(),
                 sampler: sampler.as_ref(),
                 face_size,
@@ -200,8 +197,46 @@ impl SkyboxIblConvolver {
         );
         Ok(SkyboxIblConvolveResources {
             _resources: resources,
-            _source_sample_view: textures.source_sample_view,
             _sampler: sampler,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skybox::ibl_cache::mip_levels_for_edge;
+
+    #[test]
+    fn convolver_reuses_one_scratch_level_for_all_faces_and_mips() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let mut convolver = SkyboxIblConvolver::new();
+        for edge in [1, 33, 64] {
+            let mips = mip_levels_for_edge(edge);
+            let cube = create_ibl_cube(&device, "test_probe", edge, mips);
+            let mut previous = None;
+            for _ in 0..2 {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let _resources = convolver
+                    .encode_existing_cube_mips(
+                        &device,
+                        &mut encoder,
+                        &cube.texture,
+                        edge,
+                        mips,
+                        None,
+                    )
+                    .unwrap();
+                queue.submit([encoder.finish()]);
+                let set = convolver.textures.as_ref().unwrap();
+                let scratch = &set.scratch_cube.texture;
+                assert_eq!(scratch.width(), (edge / 2).max(1));
+                assert_eq!(scratch.depth_or_array_layers(), 6);
+                assert_eq!(scratch.mip_level_count(), 1);
+                if let Some(previous) = previous.replace(Arc::clone(scratch)) {
+                    assert!(Arc::ptr_eq(&previous, scratch));
+                }
+            }
+        }
     }
 }

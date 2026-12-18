@@ -6,7 +6,8 @@ use crate::ipc::SharedMemoryAccessor;
 use crate::reflection_probes::ReflectionProbeSh2System;
 use crate::reflection_probes::specular::{
     ReflectionProbeFrameSelection, ReflectionProbeSpecularMaintainParams,
-    ReflectionProbeSpecularResources, ReflectionProbeSpecularSystem, RuntimeReflectionProbeCapture,
+    ReflectionProbeSpecularResources, ReflectionProbeSpecularSystem, RuntimeCaptureStatus,
+    RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
 };
 use crate::scene::{RenderSpaceId, SceneApplyReport, SceneCacheFlushReport, SceneCoordinator};
 use crate::shared::{FrameSubmitData, RenderingContext};
@@ -82,14 +83,18 @@ impl ReflectionProbeServices {
         self.specular.resources()
     }
 
-    /// Highest runtime reflection-probe generation whose final specular IBL is ready.
-    pub(super) fn final_ready_generation(
+    /// A host SH2 request can need raw radiance even when specular intensity is zero.
+    pub(super) fn sh2_needs_capture(&self, key: RuntimeReflectionProbeCaptureKey) -> bool {
+        self.sh2.awaiting_capture(key) && self.specular.capture_store().get(key).is_none()
+    }
+
+    /// Checks whether the requested generation still has a source and has finished filtering.
+    pub(super) fn runtime_capture_status(
         &self,
-        space_id: i32,
-        renderable_index: i32,
-    ) -> Option<u64> {
-        self.specular
-            .final_ready_generation(space_id, renderable_index)
+        key: RuntimeReflectionProbeCaptureKey,
+        generation: u64,
+    ) -> RuntimeCaptureStatus {
+        self.specular.runtime_capture_status(key, generation)
     }
 
     /// Applies scene mutation reports to reflection-probe caches.

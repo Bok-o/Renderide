@@ -57,8 +57,8 @@ pub(in crate::reflection_probes) enum Sh2SourceKey {
     RuntimeCubemap {
         /// Render space that owns the probe.
         render_space_id: i32,
-        /// Dense reflection-probe renderable index.
-        renderable_index: i32,
+        /// Stable probe identity across dense renderable swaps.
+        instance_id: u64,
         /// Renderer-side capture generation.
         generation: u64,
         /// Face size.
@@ -69,6 +69,20 @@ pub(in crate::reflection_probes) enum Sh2SourceKey {
 }
 
 impl Sh2SourceKey {
+    /// Generation zero represents a host projection waiting for its first raw capture.
+    pub(in crate::reflection_probes) fn missing_runtime_capture(
+        render_space_id: i32,
+        instance_id: u64,
+    ) -> Self {
+        Self::RuntimeCubemap {
+            render_space_id,
+            instance_id,
+            generation: 0,
+            size: 0,
+            sample_size: DEFAULT_SAMPLE_SIZE,
+        }
+    }
+
     /// Builds a cubemap source key from the source's material identity and residency snapshot.
     pub(in crate::reflection_probes) fn cubemap(
         render_space_id: i32,
