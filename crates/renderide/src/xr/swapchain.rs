@@ -16,7 +16,7 @@ use wgpu::hal::api::Vulkan as HalVulkan;
 use wgpu::hal::{self, MemoryFlags};
 
 use super::XrWgpuHandles;
-use crate::gpu::driver_thread::XrSwapchain;
+use crate::gpu::driver_thread::{XrSwapchain, is_xr_loss_error};
 
 /// Two array layers (left / right) for `PRIMARY_STEREO`.
 pub const XR_VIEW_COUNT: u32 = 2;
@@ -179,7 +179,7 @@ impl XrStereoDepthSwapchain {
                 mip_count: 1,
             }) {
                 Ok(handle) => handle,
-                Err(error) if super::XrSessionState::is_loss_error(error) => {
+                Err(error) if is_xr_loss_error(error) => {
                     return Err(error.into());
                 }
                 Err(error) => {

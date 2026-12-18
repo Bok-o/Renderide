@@ -23,13 +23,15 @@ enum ImageState {
     Idle,
     Acquired(u32),
     Waited,
+    /// Image ownership is uncertain after a failed release. Retire this handle.
+    ReleaseFailed,
 }
 
 impl ImageState {
     fn acquire_or_resume(&mut self, acquire: impl FnOnce() -> xr::Result<u32>) -> xr::Result<u32> {
         match *self {
             Self::Acquired(index) => Ok(index),
-            Self::Waited => Err(xr::sys::Result::ERROR_CALL_ORDER_INVALID),
+            Self::Waited | Self::ReleaseFailed => Err(xr::sys::Result::ERROR_CALL_ORDER_INVALID),
             Self::Idle => {
                 let index = acquire()?;
                 *self = Self::Acquired(index);
@@ -64,10 +66,17 @@ impl ImageState {
         }
         let result = release();
         if result.into_raw() < 0 {
+            *self = Self::ReleaseFailed;
             return Err(result);
         }
         *self = Self::Idle;
         Ok(())
+    }
+
+    /// Once the prior frame has drained, a waited image can only remain if
+    /// import cleanup could not take the queue gate to call release.
+    fn needs_recreation_after_finalize(self) -> bool {
+        matches!(self, Self::ReleaseFailed | Self::Waited)
     }
 }
 
@@ -86,6 +95,10 @@ impl XrSwapchain {
 
     pub(crate) fn acquire_or_resume(&mut self) -> xr::Result<u32> {
         self.image.acquire_or_resume(|| self.handle.acquire_image())
+    }
+
+    pub(crate) fn needs_recreation_after_finalize(&self) -> bool {
+        self.image.needs_recreation_after_finalize()
     }
 
     pub(crate) fn wait_image(&mut self) -> xr::Result<()> {
@@ -115,6 +128,28 @@ mod tests {
     use openxr::sys::Result as XrResult;
 
     #[test]
+    fn failed_release_retires_the_handle_without_retrying_an_uncertain_image() {
+        let mut image = ImageState::Waited;
+        assert_eq!(
+            image.release(|| XrResult::ERROR_RUNTIME_FAILURE),
+            Err(XrResult::ERROR_RUNTIME_FAILURE)
+        );
+        assert_eq!(image, ImageState::ReleaseFailed);
+        assert!(image.needs_recreation_after_finalize());
+        assert_eq!(
+            image.release(|| panic!("double release")),
+            Err(XrResult::ERROR_CALL_ORDER_INVALID)
+        );
+        assert_eq!(
+            image.acquire_or_resume(|| panic!("reused retired swapchain")),
+            Err(XrResult::ERROR_CALL_ORDER_INVALID)
+        );
+        let mut replacement = ImageState::default();
+        assert!(!replacement.needs_recreation_after_finalize());
+        assert_eq!(replacement.acquire_or_resume(|| Ok(0)), Ok(0));
+    }
+
+    #[test]
     fn repeated_timeouts_retry_one_acquisition_and_release_only_after_success() {
         let mut image = ImageState::default();
         assert_eq!(image.acquire_or_resume(|| Ok(7)), Ok(7));
@@ -130,6 +165,7 @@ mod tests {
                 image.release(|| panic!("must not release before a successful wait")),
                 Err(XrResult::ERROR_CALL_ORDER_INVALID)
             );
+            assert!(!image.needs_recreation_after_finalize());
             assert_eq!(image.acquire_or_resume(|| panic!("double acquire")), Ok(7));
         }
         image.wait(|_| XrResult::SUCCESS).unwrap();

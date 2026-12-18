@@ -277,7 +277,7 @@ fn ensure_hmd_submit_resources(
         log_hmd_submit_skip(reason);
         return None;
     }
-    if !ensure_stereo_swapchain(bundle) {
+    if !ensure_stereo_swapchain(gpu, bundle) {
         log_hmd_submit_failure(HmdSubmitSkipReason::StereoSwapchainUnavailable);
         return None;
     }

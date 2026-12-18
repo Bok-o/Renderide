@@ -27,3 +27,19 @@ pub use view_math::{
     eye_view_from_xr_view_aligned, headset_center_pose_from_stereo_views,
     tracking_space_to_world_matrix,
 };
+
+/// Rendering can keep rotating during position loss. Only a fully valid pose
+/// should make the host report that the headset is tracking.
+#[derive(Default)]
+pub(in crate::xr) struct LocatedViews {
+    pub(in crate::xr) center_pose: Option<(glam::Vec3, glam::Quat)>,
+    pub(in crate::xr) views: Vec<openxr::View>,
+    position_valid: bool,
+}
+
+impl LocatedViews {
+    /// Host IPC treats any supplied head pose as tracked.
+    pub(in crate::xr) fn tracked_head_pose(&self) -> Option<(glam::Vec3, glam::Quat)> {
+        self.center_pose.filter(|_| self.position_valid)
+    }
+}

@@ -78,8 +78,7 @@ impl AppDriver {
     fn update_xr_input_cache(&mut self, tick: &OpenxrFrameTick) {
         crate::xr::OpenxrInput::log_stereo_view_order_once(&tick.views);
         self.sample_openxr_input(tick);
-        self.xr_input_cache.head_pose =
-            crate::xr::headset_center_pose_from_stereo_views(tick.views.as_slice());
+        self.xr_input_cache.head_pose = tick.tracked_head_pose;
         if let Some(head_pose) = self.xr_input_cache.head_pose {
             trace_head_pose(tick, head_pose);
         }

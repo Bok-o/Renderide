@@ -16,6 +16,8 @@ use crate::gpu::driver_thread::{
     DRIVER_WAIT_TIMEOUT, wait_for_finalize, wait_for_previous_finalize,
 };
 use crate::gpu::flight_recorder::{GpuFlightCallResult, GpuFlightOpenXrCall, GpuFlightRecorder};
+use crate::xr::headset_center_pose_from_stereo_views;
+use crate::xr::session::LocatedViews;
 
 impl XrSessionState {
     /// Blocks until the next frame, begins the frame stream. Returns `None` if not ready or idle.
@@ -27,8 +29,8 @@ impl XrSessionState {
     ///    elapsed since the finalize was queued), so the wait costs nothing.
     /// 2. If the driver recorded a finalize error, surface it instead of beginning a new
     ///    frame. The existing recovery paths handle the failure one tick later.
-    /// 3. Run the regular `xrWaitFrame` + `xrBeginFrame` sequence under the queue access
-    ///    gate.
+    /// 3. Finish a deferred STOPPING transition before any new frame can start.
+    /// 4. For a running session, call `xrWaitFrame` and take the queue gate for `xrBeginFrame`.
     ///
     /// On a successful `frame_stream.begin()` sets [`Self::frame_open`] (atomic, mirrored
     /// to the driver thread for the deferred end-frame to clear) so the outer loop knows
@@ -52,7 +54,7 @@ impl XrSessionState {
             );
             return Err(err);
         }
-        if !self.session_running {
+        if !self.finish_stop_if_ready()? || !self.session_running {
             std::thread::sleep(Duration::from_millis(10));
             return Ok(None);
         }
@@ -177,17 +179,17 @@ impl XrSessionState {
         begin_result
     }
 
-    /// Locates stereo views for the predicted display time.
-    pub fn locate_views(
-        &self,
+    /// Locates stereo views, retaining the latest valid position of each eye.
+    pub(in crate::xr) fn locate_views(
+        &mut self,
         predicted_display_time: xr::Time,
-    ) -> Result<Vec<xr::View>, xr::sys::Result> {
-        let (_, views) = self.session.locate_views(
+    ) -> xr::Result<LocatedViews> {
+        let (flags, views) = self.session.locate_views(
             xr::ViewConfigurationType::PRIMARY_STEREO,
             predicted_display_time,
             self.stage.as_ref(),
         )?;
-        Ok(views)
+        Ok(resolve_views(&mut self.last_eye_positions, flags, views))
     }
 
     /// Drains a pending finalize signal without beginning a new frame. Called from the
@@ -209,8 +211,122 @@ impl XrSessionState {
     }
 }
 
+/// OpenXR reports one set of validity flags for the entire stereo pair.
+/// Preserve the current orientations and FOVs when only position is lost.
+fn resolve_views(
+    last_positions: &mut [xr::Vector3f; 2],
+    flags: xr::ViewStateFlags,
+    mut views: Vec<xr::View>,
+) -> LocatedViews {
+    let position_valid = flags.contains(xr::ViewStateFlags::POSITION_VALID);
+    views.truncate(last_positions.len());
+    for (view, last) in views.iter_mut().zip(last_positions) {
+        if position_valid {
+            *last = view.pose.position;
+        } else {
+            view.pose.position = *last;
+        }
+    }
+    if !flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+        // Keep the begun frame on the zero-layer end-frame path.
+        return LocatedViews::default();
+    }
+    LocatedViews {
+        center_pose: headset_center_pose_from_stereo_views(&views),
+        views,
+        position_valid,
+    }
+}
+
 /// Upper bound on how long [`XrSessionState::await_finalize_pending`] will block during
 /// shutdown. The cooperative graceful-shutdown drain already bounds the polling loop at
 /// `GRACEFUL_SHUTDOWN_TIMEOUT`; this guards the unconditional wait inside Drop so the
 /// main thread cannot park here past the watchdog's hang threshold.
 const AWAIT_FINALIZE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+    use xr::ViewStateFlags as Flags;
+
+    fn stereo_views(center_x: f32) -> Vec<xr::View> {
+        [-0.032, 0.032]
+            .map(|offset| xr::View {
+                pose: xr::Posef {
+                    position: xr::Vector3f {
+                        x: center_x + offset,
+                        y: 1.6,
+                        z: -0.5,
+                    },
+                    ..xr::Posef::IDENTITY
+                },
+                ..Default::default()
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn missing_orientation_always_skips_rendering_and_host_tracking() {
+        let mut positions = Default::default();
+        for flags in [
+            Flags::EMPTY,
+            Flags::POSITION_VALID,
+            Flags::ORIENTATION_TRACKED | Flags::POSITION_TRACKED,
+        ] {
+            let located = resolve_views(&mut positions, flags, stereo_views(1.0));
+            assert!(located.views.is_empty(), "{flags:?}");
+            assert!(located.center_pose.is_none());
+            assert!(located.tracked_head_pose().is_none());
+        }
+    }
+
+    #[test]
+    fn orientation_only_uses_zero_until_the_first_valid_position() {
+        let mut positions = Default::default();
+        let located = resolve_views(
+            &mut positions,
+            Flags::ORIENTATION_VALID,
+            stereo_views(f32::NAN),
+        );
+        assert_eq!(located.views.len(), 2);
+        assert_eq!(located.center_pose.unwrap().0, Vec3::ZERO);
+        assert!(located.tracked_head_pose().is_none());
+        for view in located.views {
+            assert_eq!(view.pose.position, xr::Posef::IDENTITY.position);
+        }
+    }
+
+    #[test]
+    fn position_loss_preserves_each_eye_and_live_rotation_until_tracking_resumes() {
+        let mut positions = Default::default();
+        let valid = Flags::ORIENTATION_VALID | Flags::POSITION_VALID;
+        for center_x in [1.0, 2.0] {
+            let tracked = resolve_views(&mut positions, valid, stereo_views(center_x));
+            let expected_center = Vec3::new(center_x, 1.6, 0.5);
+            let (position, _) = tracked.tracked_head_pose().expect("tracking resumed");
+            assert!(position.abs_diff_eq(expected_center, 1e-5));
+
+            for turn in [-1.0, 1.0] {
+                let mut current = stereo_views(f32::NAN);
+                for view in &mut current {
+                    view.pose.orientation.y = turn * 0.6;
+                    view.pose.orientation.w = 0.8;
+                    view.fov.angle_right = 0.75;
+                }
+                let located = resolve_views(&mut positions, Flags::ORIENTATION_VALID, current);
+                assert_eq!(located.views.len(), 2);
+                assert!(located.tracked_head_pose().is_none());
+                let (center, rotation) = located.center_pose.expect("camera still renders");
+                assert!(center.abs_diff_eq(expected_center, 1e-5));
+                // The host-space conversion mirrors the OpenXR rotation's Y component.
+                assert!((rotation.y + turn * 0.6).abs() < 1e-5);
+                for (view, last) in located.views.iter().zip(&tracked.views) {
+                    assert_eq!(view.pose.position, last.pose.position);
+                    assert_eq!(view.pose.orientation.y, turn * 0.6);
+                    assert_eq!(view.fov.angle_right, 0.75);
+                }
+            }
+        }
+    }
+}

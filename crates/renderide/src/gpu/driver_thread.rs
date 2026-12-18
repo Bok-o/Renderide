@@ -44,12 +44,12 @@ pub use error::DriverError;
 pub use submit_batch::{DriverSubmitKind, SubmitBatch, SubmitWait};
 pub use submit_counters::SubmitToken;
 pub(crate) use watchdog::BlockingCallWatchdog;
-pub(crate) use xr_finalize::wait_for_previous_finalize;
 pub use xr_finalize::{
     XrCompositionDepthInfo, XrFinalizeErrorSlot, XrFinalizeKind, XrFinalizeReceiver,
     XrFinalizeSignal, XrFinalizeWork, XrProjectionDepthFinalize, XrProjectionFinalize,
     wait_for_finalize,
 };
+pub(crate) use xr_finalize::{is_xr_loss_error, wait_for_previous_finalize};
 pub(crate) use xr_swapchain::XrSwapchain;
 
 use error::DriverErrorState;

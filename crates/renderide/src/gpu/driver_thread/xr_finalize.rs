@@ -12,6 +12,8 @@
 //! Errors observed on the driver thread are stored in a shared slot and surfaced to the
 //! main thread on the next finalize wait so existing recovery paths react one tick later.
 
+mod cleanup;
+
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
@@ -61,6 +63,22 @@ impl XrFinalizeSignal {
     pub fn new() -> (Self, XrFinalizeReceiver) {
         let (tx, rx) = sync_channel::<()>(1);
         (Self { sender: tx }, rx)
+    }
+
+    /// Publish all frame state before the app can proceed to xrEndSession or
+    /// the next xrWaitFrame, including when cleanup itself failed.
+    fn complete(
+        self,
+        frame_open: &AtomicBool,
+        error_slot: &XrFinalizeErrorSlot,
+        result: xr::Result<()>,
+    ) {
+        frame_open.store(false, Ordering::Release);
+        if let Err(err) = result {
+            logger::warn!("driver: xr finalize failed: {err:?}");
+            error_slot.lock().get_or_insert(err);
+        }
+        self.signal();
     }
 
     /// Fires the oneshot; ignores send errors because the main thread may have already
@@ -132,8 +150,6 @@ struct XrEmptyFinalizePayload {
     env_blend_mode: xr::EnvironmentBlendMode,
     /// Predicted display time of the frame being closed.
     predicted_display_time: xr::Time,
-    /// Atomic mirror of `XrSessionState::frame_open`; cleared after `xrEndFrame`.
-    frame_open: Arc<AtomicBool>,
     /// Shared shutdown flag used to lower expected compositor-stall log severity.
     shutdown_requested: Arc<AtomicBool>,
 }
@@ -251,11 +267,9 @@ pub(crate) fn wait_for_previous_finalize(
 /// Runs deferred OpenXR finalize work on the driver thread after the trailing batch's
 /// `Queue::submit` returns.
 ///
-/// For [`XrFinalizeKind::Projection`]: drops the per-frame wgpu image wrapper, takes the queue
-/// access gate, releases the swapchain image, drops the gate, takes the gate again, calls
-/// `xrEndFrame` with a stereo projection layer, drops the gate, clears the `frame_open` flag, and
-/// signals. For [`XrFinalizeKind::Empty`]: takes the gate, calls `xrEndFrame` with no layers,
-/// drops the gate, clears the flag, and signals.
+/// Projection finalizes release each image under the queue gate before ending
+/// the frame. A failed release falls back to an empty frame. Both paths clear
+/// `frame_open` before notifying the main thread.
 ///
 /// Errors are logged with [`logger::warn!`] and recorded in
 /// [`XrFinalizeWork::error_slot`] for the next `wait_frame` to surface.
@@ -272,9 +286,11 @@ pub(super) fn run_xr_finalize(
         error_slot,
     } = work;
 
-    let result = match kind {
-        XrFinalizeKind::Projection(payload) => {
-            run_projection_finalize(gate, payload, submit_context, &flight_recorder)
+    let (result, frame_open) = match kind {
+        XrFinalizeKind::Projection(mut payload) => {
+            let result =
+                run_projection_finalize(gate, &mut payload, submit_context, &flight_recorder);
+            (result, payload.frame_open)
         }
         XrFinalizeKind::Empty {
             frame_stream,
@@ -282,29 +298,22 @@ pub(super) fn run_xr_finalize(
             predicted_display_time,
             frame_open,
             shutdown_requested,
-        } => run_empty_finalize(
-            gate,
-            XrEmptyFinalizePayload {
-                frame_stream,
-                env_blend_mode,
-                predicted_display_time,
-                frame_open,
-                shutdown_requested,
-            },
-            submit_context,
-            &flight_recorder,
+        } => (
+            run_empty_finalize(
+                gate,
+                XrEmptyFinalizePayload {
+                    frame_stream,
+                    env_blend_mode,
+                    predicted_display_time,
+                    shutdown_requested,
+                },
+                submit_context,
+                &flight_recorder,
+            ),
+            frame_open,
         ),
     };
-
-    if let Err(err) = result {
-        logger::warn!("driver: xr finalize failed: {err:?}");
-        let mut slot = error_slot.lock();
-        if slot.is_none() {
-            *slot = Some(err);
-        }
-    }
-
-    signal.signal();
+    signal.complete(&frame_open, &error_slot, result);
     crash_context::clear_xr_finalize_state();
     result
 }
@@ -312,36 +321,64 @@ pub(super) fn run_xr_finalize(
 /// Runs stereo projection finalize work.
 fn run_projection_finalize(
     gate: &GpuQueueAccessGate,
-    mut payload: Box<XrProjectionFinalize>,
+    payload: &mut XrProjectionFinalize,
     submit_context: XrFinalizeSubmitContext,
     flight_recorder: &Arc<GpuFlightRecorder>,
 ) -> Result<(), xr::sys::Result> {
-    set_projection_crash_context(&payload, submit_context);
+    set_projection_crash_context(payload, submit_context);
     drop(payload.imported_color_texture.take());
     if let Some(depth) = payload.depth.as_mut() {
         drop(depth.imported_depth_texture.take());
     }
-    record_release_image_started(&payload, flight_recorder);
-    let release_res = release_image_with_watchdog(gate, &payload, submit_context, flight_recorder);
-    record_release_image_result(&payload, flight_recorder, release_res);
-    release_res?;
-    if let Some(depth) = payload.depth.as_ref() {
-        record_release_depth_image_started(&payload, depth, flight_recorder);
-        let release_depth_res = release_depth_image_with_watchdog(
-            gate,
-            &payload,
-            depth,
-            submit_context,
-            flight_recorder,
-        );
-        record_release_depth_image_result(&payload, depth, flight_recorder, release_depth_res);
-        release_depth_res?;
-    }
-    record_end_frame_projection_started(&payload, flight_recorder);
-    let res = end_frame_projection(gate, &payload, submit_context, Arc::clone(flight_recorder));
-    record_end_frame_projection_result(&payload, flight_recorder, res);
-    payload.frame_open.store(false, Ordering::Release);
-    res
+    record_release_image_started(payload, flight_recorder);
+    let color = release_image_with_watchdog(gate, payload, submit_context, flight_recorder);
+    record_release_image_result(payload, flight_recorder, color);
+    cleanup::finish_projection(
+        color,
+        || {
+            let Some(depth) = payload.depth.as_ref() else {
+                return Ok(());
+            };
+            record_release_depth_image_started(payload, depth, flight_recorder);
+            let result = release_depth_image_with_watchdog(
+                gate,
+                payload,
+                depth,
+                submit_context,
+                flight_recorder,
+            );
+            record_release_depth_image_result(payload, depth, flight_recorder, result);
+            result
+        },
+        || {
+            record_end_frame_projection_started(payload, flight_recorder);
+            let result =
+                end_frame_projection(gate, payload, submit_context, Arc::clone(flight_recorder));
+            record_end_frame_projection_result(payload, flight_recorder, result);
+            result
+        },
+        || {
+            run_empty_finalize(
+                gate,
+                XrEmptyFinalizePayload {
+                    frame_stream: Arc::clone(&payload.frame_stream),
+                    env_blend_mode: payload.env_blend_mode,
+                    predicted_display_time: payload.predicted_display_time,
+                    shutdown_requested: Arc::clone(&payload.shutdown_requested),
+                },
+                submit_context,
+                flight_recorder,
+            )
+        },
+    )
+}
+
+/// API calls can report loss before a lifecycle event is available.
+pub(crate) fn is_xr_loss_error(error: xr::sys::Result) -> bool {
+    matches!(
+        error,
+        xr::sys::Result::ERROR_SESSION_LOST | xr::sys::Result::ERROR_INSTANCE_LOST
+    )
 }
 
 /// Runs empty-frame finalize work.
@@ -379,7 +416,6 @@ fn run_empty_finalize(
         None,
         Some(payload.predicted_display_time.as_nanos()),
     );
-    payload.frame_open.store(false, Ordering::Release);
     res
 }
 
@@ -878,6 +914,18 @@ mod tests {
     use super::*;
     use std::thread;
     use std::time::Instant;
+
+    #[test]
+    fn failed_finalize_closes_the_frame_and_reports_the_error_to_the_waiter() {
+        let (signal, rx) = XrFinalizeSignal::new();
+        let frame_open = AtomicBool::new(true);
+        let slot = XrFinalizeErrorSlot::default();
+        let error = xr::sys::Result::ERROR_RUNTIME_FAILURE;
+        signal.complete(&frame_open, &slot, Err(error));
+        wait_for_finalize(&mut Some(rx), Duration::ZERO).unwrap();
+        assert!(!frame_open.load(Ordering::Acquire));
+        assert_eq!(slot.lock().take(), Some(error));
+    }
 
     #[test]
     fn signal_unblocks_receiver() {

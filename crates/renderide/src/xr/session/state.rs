@@ -80,6 +80,8 @@ pub struct XrSessionState {
     /// so the projection-layer finalize on the driver thread can hold a reference
     /// independent of the main-thread session borrow.
     pub(super) stage: Arc<xr::Space>,
+    /// Last valid stage-space position per eye, zero until the first sample.
+    last_eye_positions: [xr::Vector3f; 2],
     /// Scratch buffer for `xrPollEvent`.
     pub(super) event_storage: xr::EventDataBuffer,
     /// Receiver for the in-flight finalize signal queued by the previous tick. The next
@@ -147,6 +149,7 @@ impl XrSessionState {
             pending_begin: None,
             frame_stream: Arc::new(Mutex::new(desc.frame_stream)),
             stage: Arc::new(desc.stage),
+            last_eye_positions: Default::default(),
             event_storage: xr::EventDataBuffer::new(),
             pending_finalize: None,
             finalize_error_slot: Arc::new(Mutex::new(None)),

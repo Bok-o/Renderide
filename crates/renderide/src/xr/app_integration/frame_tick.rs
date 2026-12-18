@@ -11,6 +11,7 @@ use crate::gpu::flight_recorder::{
     GpuFlightCallResult, GpuFlightEventKind, GpuFlightOpenXrCall, GpuFlightRecorder,
 };
 use crate::log_throttle::LogThrottle;
+use crate::xr::session::LocatedViews;
 use crate::xr::{XrHostCameraSync, XrWgpuHandles};
 
 use super::types::{OpenxrClipPlanes, OpenxrFrameTick};
@@ -126,9 +127,9 @@ fn locate_openxr_views(
     should_render: bool,
     predicted_display_time: xr::Time,
     flight_recorder: &GpuFlightRecorder,
-) -> Vec<xr::View> {
+) -> LocatedViews {
     if !should_render {
-        return Vec::new();
+        return LocatedViews::default();
     }
     profiling::scope!("xr::locate_views");
     match handles.xr_session.locate_views(predicted_display_time) {
@@ -157,7 +158,7 @@ fn locate_openxr_views(
                 );
             }
             runtime.note_openxr_locate_views_failed();
-            Vec::new()
+            LocatedViews::default()
         }
     }
 }
@@ -167,16 +168,17 @@ fn build_openxr_frame_tick(
     runtime: &mut impl XrHostCameraSync,
     predicted_display_time: xr::Time,
     should_render: bool,
-    views: Vec<xr::View>,
+    located: LocatedViews,
 ) -> OpenxrFrameTick {
     let clip_planes = effective_openxr_clip_planes(runtime);
-    if views.len() >= 2 && runtime.vr_active() {
-        apply_stereo_views_to_runtime(runtime, &views, clip_planes);
+    if located.views.len() >= 2 && runtime.vr_active() {
+        apply_stereo_views_to_runtime(runtime, &located, clip_planes);
     }
     OpenxrFrameTick {
         predicted_display_time,
         should_render,
-        views,
+        tracked_head_pose: located.tracked_head_pose(),
+        views: located.views,
         clip_planes,
     }
 }
@@ -195,11 +197,11 @@ fn effective_openxr_clip_planes(runtime: &impl XrHostCameraSync) -> OpenxrClipPl
 /// Updates runtime head and eye transforms from the first two located OpenXR views.
 fn apply_stereo_views_to_runtime(
     runtime: &mut impl XrHostCameraSync,
-    views: &[xr::View],
+    located: &LocatedViews,
     clip_planes: OpenxrClipPlanes,
 ) {
-    let center_pose = crate::xr::headset_center_pose_from_stereo_views(views);
-    let world_from_tracking = runtime.world_from_tracking(center_pose);
+    let views = &located.views;
+    let world_from_tracking = runtime.world_from_tracking(located.center_pose);
     runtime.set_head_output_transform(world_from_tracking);
     let left = crate::xr::eye_view_from_xr_view_aligned(
         &views[0],
