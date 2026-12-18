@@ -138,6 +138,7 @@ jobserver = "0.1"
 logger = { path = "../logger" }
 naga_oil = { version = "0.22", default-features = false }
 tempfile = "3.27"
+wgpu = { version = "29.0", features = ["noop"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -30,7 +30,9 @@ use crate::passes::{
 use crate::render_graph::blackboard::{
     Blackboard, GraphCommandStats, GraphCommandStatsSlot, blackboard_slot,
 };
-use crate::world_mesh::{PrefetchedWorldMeshViewDraws, WorldMeshDrawPlan};
+use crate::world_mesh::{PrefetchedWorldMeshViewDraws, WorldMeshDrawPlan, WorldMeshHelperNeeds};
+
+use super::per_draw_resources::warn_per_draw_slab_overflow;
 
 blackboard_slot! {
     /// Blackboard slot carrying the world-mesh draw plan into backend graph preparation.
@@ -102,10 +104,7 @@ impl BackendWorldMeshFramePlanner {
             frame_uniform_buffer: frame_plan.frame_uniform_buffer.clone(),
             view_idx: frame_plan.view_idx,
         };
-        let prefetched = match draw_plan {
-            WorldMeshDrawPlan::Prefetched(draws) => *draws,
-            WorldMeshDrawPlan::Empty => PrefetchedWorldMeshViewDraws::empty(),
-        };
+        let prefetched = forward_draws_for_slab(draw_plan, gpu_limits.max_per_draw_slab_slots);
         let scratch_slot = self.prepare_scratch_for_view(frame.view.view_id);
         let prepared = {
             let mut scratch = scratch_slot.lock();
@@ -294,6 +293,22 @@ fn take_world_mesh_draw_plan(blackboard: &mut Blackboard) -> WorldMeshDrawPlan {
         .unwrap_or(WorldMeshDrawPlan::Empty)
 }
 
+/// Limit the sorted list before material packets, instance groups and slab rows are derived.
+fn forward_draws_for_slab(
+    plan: WorldMeshDrawPlan,
+    capacity: usize,
+) -> PrefetchedWorldMeshViewDraws {
+    let WorldMeshDrawPlan::Prefetched(mut draws) = plan else {
+        return PrefetchedWorldMeshViewDraws::empty();
+    };
+    if draws.collection.items.len() > capacity {
+        warn_per_draw_slab_overflow("forward", capacity);
+        draws.collection.items.truncate(capacity);
+        draws.helper_needs = WorldMeshHelperNeeds::from_collection(&draws.collection);
+    }
+    *draws
+}
+
 fn command_stats_from_prepared(prepared: &PreparedWorldMeshForwardFrame) -> GraphCommandStats {
     let group_pipeline_passes = |group: &crate::world_mesh::DrawGroup| {
         prepared
@@ -317,11 +332,48 @@ fn command_stats_from_prepared(prepared: &PreparedWorldMeshForwardFrame) -> Grap
 
 #[cfg(test)]
 mod tests {
-    use super::{WorldMeshDrawPlanSlot, take_world_mesh_draw_plan};
+    use super::{WorldMeshDrawPlanSlot, forward_draws_for_slab, take_world_mesh_draw_plan};
     use crate::render_graph::blackboard::Blackboard;
+    use crate::world_mesh::test_fixtures::{DummyDrawItemSpec, dummy_world_mesh_draw_item};
     use crate::world_mesh::{
         PrefetchedWorldMeshViewDraws, WorldMeshDrawCollection, WorldMeshDrawPlan,
     };
+
+    #[test]
+    fn forward_plan_and_slab_keep_the_same_sorted_prefix() {
+        let draw = dummy_world_mesh_draw_item(DummyDrawItemSpec {
+            material_asset_id: 1,
+            property_block: None,
+            skinned: false,
+            sorting_order: 0,
+            mesh_asset_id: 1,
+            node_id: 1,
+            slot_index: 0,
+            collect_order: 0,
+            alpha_blended: false,
+        });
+        let mut collection = WorldMeshDrawCollection::empty();
+        collection.items = vec![draw; 3];
+        collection.items[1].node_id = 2;
+        collection.items[2]
+            .batch_key
+            .embedded_uses_scene_depth_snapshot = true;
+        let prefetched = PrefetchedWorldMeshViewDraws::new(collection, None);
+        assert!(prefetched.helper_needs.depth_snapshot);
+        let kept = forward_draws_for_slab(WorldMeshDrawPlan::Prefetched(Box::new(prefetched)), 2);
+        assert!(!kept.helper_needs.depth_snapshot);
+        let draws = &kept.collection.items;
+        assert_eq!(draws.len(), 2);
+        assert_eq!([draws[0].node_id, draws[1].node_id], [1, 2]);
+        for base_instance in [true, false] {
+            let plan = crate::world_mesh::instances::build_plan(draws, base_instance);
+            assert_eq!(plan.slab_layout, [0, 1]);
+            assert!(
+                plan.primary_forward_groups()
+                    .all(|group| group.instance_range.end <= 2)
+            );
+        }
+    }
 
     #[test]
     fn take_world_mesh_draw_plan_defaults_absent_slot_to_empty() {

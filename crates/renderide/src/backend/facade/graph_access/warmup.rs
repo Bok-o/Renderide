@@ -450,7 +450,7 @@ impl<'a> BackendGraphAccess<'a> {
                 let warmup_key = MaterialPipelineWarmupKey {
                     kind: item.batch_key.pipeline.clone(),
                     desc: target.pass_desc,
-                    variant,
+                    variant: variant.canonical_for(&item.batch_key.pipeline),
                 };
                 if warmed_pipelines.insert(warmup_key.clone()) {
                     self.materials.queue_material_pipeline_warmup(
