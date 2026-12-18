@@ -244,7 +244,7 @@ fn plan_camera_output(
     let allocation_bytes = pixels
         .saturating_mul(2 * RGBA8_BYTES_PER_PIXEL as u64 + super::DEPTH_STENCIL_BYTES_PER_TEXEL)
         .saturating_add(readback.buffer_size());
-    super::check_capture_budget(allocation_bytes)?;
+    super::CaptureBudget::standard(0).check(allocation_bytes)?;
     Ok(CameraOutputPlan {
         extent,
         format,

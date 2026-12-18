@@ -22,6 +22,8 @@ use crate::runtime::frame::view_plan::{FrameViewPlan, OffscreenTargetHandles};
 use crate::scene::SceneCoordinator;
 use crate::world_mesh::WorldMeshDrawCollectParallelism;
 
+use super::CaptureBudget;
+
 /// Number of faces in a cubemap.
 pub(in crate::runtime) const CUBE_FACE_COUNT: usize = CUBEMAP_ARRAY_LAYERS as usize;
 
@@ -236,13 +238,8 @@ impl CubeCaptureExtent {
         (self.face_size, self.face_size)
     }
 
-    /// Include all color mips, one depth attachment per face, and the caller's
-    /// projection targets or readback buffers before creating any GPU resource.
-    pub(super) fn check_budget(
-        self,
-        color_format: wgpu::TextureFormat,
-        additional_bytes: u64,
-    ) -> Result<(), super::CaptureBudgetError> {
+    /// All color mips and one full-size depth attachment per face.
+    pub(super) fn target_bytes(self, color_format: wgpu::TextureFormat) -> u64 {
         let color = crate::assets::texture::estimate_gpu_cubemap_bytes(
             color_format,
             self.face_size,
@@ -252,7 +249,7 @@ impl CubeCaptureExtent {
         let depth = (edge * edge)
             .saturating_mul(u64::from(CUBEMAP_ARRAY_LAYERS))
             .saturating_mul(super::DEPTH_STENCIL_BYTES_PER_TEXEL);
-        super::check_capture_budget(color.saturating_add(depth).saturating_add(additional_bytes))
+        color.saturating_add(depth)
     }
 }
 
@@ -296,12 +293,12 @@ pub(in crate::runtime) struct CubeCaptureTargets {
 
 impl CubeCaptureTargets {
     /// Allocates textures and views for a six-face cubemap capture.
-    pub(in crate::runtime) fn create(
+    pub(super) fn create(
         gpu: &GpuContext,
         extent: CubeCaptureExtent,
         color_format: wgpu::TextureFormat,
         color_usage: wgpu::TextureUsages,
-        additional_bytes: u64,
+        budget: CaptureBudget,
         label_prefix: &'static str,
     ) -> Result<Self, CubeCaptureTargetError> {
         let max_dim = gpu.limits().max_texture_dimension_2d();
@@ -316,7 +313,7 @@ impl CubeCaptureTargets {
                 max: gpu.limits().max_texture_array_layers(),
             });
         }
-        extent.check_budget(color_format, additional_bytes)?;
+        budget.check(extent.target_bytes(color_format))?;
         let size = wgpu::Extent3d {
             width: extent.face_size,
             height: extent.face_size,
@@ -599,12 +596,17 @@ mod tests {
         let color = 6 * (16 + 4 + 1) * 8;
         let depth = 6 * 16 * 8;
         let remaining = super::super::MAX_CAPTURE_BYTES - color - depth;
-        assert!(cube.check_budget(format, remaining).is_ok());
-        assert!(cube.check_budget(format, remaining + 1).is_err());
-        assert!(cube.check_budget(format, u64::MAX).is_err());
+        let targets = cube.target_bytes(format);
+        assert!(CaptureBudget::standard(remaining).check(targets).is_ok());
         assert!(
-            CubeCaptureExtent::new(u32::MAX, 1)
-                .check_budget(format, 0)
+            CaptureBudget::standard(remaining + 1)
+                .check(targets)
+                .is_err()
+        );
+        assert!(CaptureBudget::standard(u64::MAX).check(targets).is_err());
+        assert!(
+            CaptureBudget::standard(0)
+                .check(CubeCaptureExtent::new(u32::MAX, 1).target_bytes(format))
                 .is_err()
         );
     }

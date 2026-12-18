@@ -4,15 +4,47 @@ use std::sync::Arc;
 
 use hashbrown::{HashMap, HashSet};
 
-use crate::scene::RenderSpaceId;
+use crate::scene::{ReflectionProbeEntry, RenderSpaceId, reflection_probe_solid_color};
+use crate::shared::ReflectionProbeType;
 
 /// Stable identity for one host reflection probe capture slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct RuntimeReflectionProbeCaptureKey {
     /// Render space that owns the probe.
     pub(crate) space_id: RenderSpaceId,
-    /// Dense reflection-probe renderable index inside the render space.
-    pub(crate) renderable_index: i32,
+    /// Renderer-local identity, independent of the host's dense renderable index.
+    pub(crate) instance_id: u64,
+    /// Changing the update mode invalidates the previous mode's source.
+    pub(crate) realtime: bool,
+}
+
+impl RuntimeReflectionProbeCaptureKey {
+    /// Identity of the current capture source, if this probe can contribute one.
+    pub(crate) fn for_probe(space_id: RenderSpaceId, probe: &ReflectionProbeEntry) -> Option<Self> {
+        let state = probe.state;
+        if probe.transform_id < 0
+            || state.r#type == ReflectionProbeType::Baked
+            || reflection_probe_solid_color(state)
+        {
+            return None;
+        }
+        Some(Self {
+            space_id,
+            instance_id: probe.instance_id,
+            realtime: state.r#type == ReflectionProbeType::Realtime,
+        })
+    }
+}
+
+/// Backend state for the exact generation awaiting a host completion or recapture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RuntimeCaptureStatus {
+    /// The source was removed or replaced before filtering finished.
+    Missing,
+    /// The source is waiting for final IBL and optional SH2.
+    Filtering,
+    /// The filtered source is available.
+    Ready,
 }
 
 /// Newly captured runtime cubemap for a dynamic reflection probe.
@@ -56,12 +88,14 @@ pub(crate) struct RuntimeReflectionProbeCaptureSource {
 #[derive(Default)]
 pub(crate) struct RuntimeReflectionProbeCaptureStore {
     captures: HashMap<RuntimeReflectionProbeCaptureKey, RuntimeReflectionProbeCaptureSource>,
+    /// Superseded generations can still own textures through queued SH2 projections.
+    retired: HashSet<u64>,
 }
 
 impl RuntimeReflectionProbeCaptureStore {
     /// Stores the latest capture for a probe, replacing any older generation.
     pub(crate) fn insert(&mut self, capture: RuntimeReflectionProbeCapture) {
-        self.captures.insert(
+        let previous = self.captures.insert(
             capture.key,
             RuntimeReflectionProbeCaptureSource {
                 key: capture.key,
@@ -73,6 +107,9 @@ impl RuntimeReflectionProbeCaptureStore {
                 array_view: capture.array_view,
             },
         );
+        if let Some(previous) = previous {
+            self.retired.insert(previous.generation);
+        }
     }
 
     /// Returns the latest captured source for a probe.
@@ -83,9 +120,19 @@ impl RuntimeReflectionProbeCaptureStore {
         self.captures.get(&key)
     }
 
-    /// Removes captures for probes that are no longer present as active OnChanges probes.
-    pub(crate) fn retain_active(&mut self, active: &HashSet<RuntimeReflectionProbeCaptureKey>) {
-        self.captures.retain(|key, _capture| active.contains(key));
+    /// Returns retired generations from all spaces and both modes, which share a counter.
+    pub(super) fn retain_active(
+        &mut self,
+        active: &HashSet<RuntimeReflectionProbeCaptureKey>,
+    ) -> HashSet<u64> {
+        self.captures.retain(|key, capture| {
+            if active.contains(key) {
+                return true;
+            }
+            self.retired.insert(capture.generation);
+            false
+        });
+        std::mem::take(&mut self.retired)
     }
 
     /// Removes captures owned by closed render spaces.

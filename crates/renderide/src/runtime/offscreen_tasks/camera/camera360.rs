@@ -216,7 +216,7 @@ fn create_camera360_cube_targets(
         wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
-        output_bytes,
+        super::super::CaptureBudget::standard(output_bytes),
         "renderide-camera360-task-cube",
     )
     .map_err(camera360_target_error)

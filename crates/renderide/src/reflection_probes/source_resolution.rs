@@ -101,26 +101,16 @@ fn resolve_runtime_capture_source(
     probe: &ReflectionProbeEntry,
     captures: &RuntimeReflectionProbeCaptureStore,
 ) -> Option<(Sh2SourceKey, Sh2ResolvedSource)> {
-    let renderable_index = probe.renderable_index;
-    let key = RuntimeReflectionProbeCaptureKey {
-        space_id: RenderSpaceId(render_space_id),
-        renderable_index,
-    };
+    let key = RuntimeReflectionProbeCaptureKey::for_probe(RenderSpaceId(render_space_id), probe)?;
     let Some(capture) = captures.get(key) else {
         return Some((
-            Sh2SourceKey::RuntimeCubemap {
-                render_space_id,
-                renderable_index,
-                generation: 0,
-                size: 0,
-                sample_size: DEFAULT_SAMPLE_SIZE,
-            },
+            Sh2SourceKey::missing_runtime_capture(render_space_id, probe.instance_id),
             Sh2ResolvedSource::Postpone,
         ));
     };
     let key = Sh2SourceKey::RuntimeCubemap {
         render_space_id,
-        renderable_index,
+        instance_id: probe.instance_id,
         generation: capture.generation,
         size: capture.face_size,
         sample_size: DEFAULT_SAMPLE_SIZE,
@@ -162,9 +152,11 @@ mod tests {
         let captures = RuntimeReflectionProbeCaptureStore::default();
 
         let probe = ReflectionProbeEntry {
+            instance_id: 17,
             renderable_index: 3,
             transform_id: 12,
             state: ReflectionProbeState {
+                r#type: ReflectionProbeType::OnChanges,
                 clear_flags: ReflectionProbeClear::Skybox,
                 ..Default::default()
             },
@@ -177,7 +169,7 @@ mod tests {
             key,
             Sh2SourceKey::RuntimeCubemap {
                 render_space_id: 7,
-                renderable_index: 3,
+                instance_id: 17,
                 generation: 0,
                 size: 0,
                 sample_size: DEFAULT_SAMPLE_SIZE,
@@ -190,18 +182,22 @@ mod tests {
     fn missing_runtime_capture_key_ignores_background_color() {
         let captures = RuntimeReflectionProbeCaptureStore::default();
         let skybox_probe = ReflectionProbeEntry {
+            instance_id: 17,
             renderable_index: 3,
             transform_id: 12,
             state: ReflectionProbeState {
+                r#type: ReflectionProbeType::OnChanges,
                 clear_flags: ReflectionProbeClear::Skybox,
                 background_color: glam::Vec4::new(0.1, 0.2, 0.3, 1.0),
                 ..Default::default()
             },
         };
         let color_probe = ReflectionProbeEntry {
+            instance_id: skybox_probe.instance_id,
             renderable_index: skybox_probe.renderable_index,
             transform_id: skybox_probe.transform_id,
             state: ReflectionProbeState {
+                r#type: ReflectionProbeType::OnChanges,
                 clear_flags: ReflectionProbeClear::Color,
                 background_color: glam::Vec4::new(0.9, 0.8, 0.7, 1.0),
                 flags: 0,
@@ -228,6 +224,7 @@ mod tests {
         scene.test_push_reflection_probes(
             space_id,
             [ReflectionProbeEntry {
+                instance_id: 17,
                 renderable_index: 0,
                 transform_id: 12,
                 state: ReflectionProbeState {
@@ -257,12 +254,24 @@ mod tests {
             key,
             Sh2SourceKey::RuntimeCubemap {
                 render_space_id: space_id.0,
-                renderable_index: 0,
+                instance_id: 17,
                 generation: 0,
                 size: 0,
                 sample_size: DEFAULT_SAMPLE_SIZE,
             }
         );
         assert!(matches!(source, Sh2ResolvedSource::Postpone));
+        let mut sh2 = crate::reflection_probes::ReflectionProbeSh2System::new();
+        assert!(sh2.ensure_resolved_source(key, source).is_none());
+        let waiting = RuntimeReflectionProbeCaptureKey {
+            space_id,
+            instance_id: 17,
+            realtime: true,
+        };
+        assert!(sh2.awaiting_capture(waiting));
+        assert!(!sh2.awaiting_capture(RuntimeReflectionProbeCaptureKey {
+            instance_id: 18,
+            ..waiting
+        }));
     }
 }
