@@ -100,7 +100,7 @@ fn spawn_host_exit_watcher(
             if cancel_host.load(Ordering::Relaxed) {
                 break;
             }
-            match host_child.poll_exit() {
+            match host_child.poll_host_exit() {
                 Ok(ChildPoll::Missing) => break,
                 Ok(ChildPoll::Running) => std::thread::sleep(host_exit_watcher_poll_interval()),
                 Ok(ChildPoll::Exited(status)) => {
@@ -141,20 +141,18 @@ fn spawn_renderer_exit_watcher(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            match renderer_child.poll_exit() {
+            match renderer_child.poll_renderer_exit(&cancel) {
                 Ok(ChildPoll::Missing | ChildPoll::Running) => {}
                 Ok(ChildPoll::Exited(status)) => {
                     logger::info!(
                         "Renderer process exited after {:.3}s ({status}); terminating Host and stopping bootstrapper",
                         start.elapsed().as_secs_f64()
                     );
-                    cancel.store(true, Ordering::SeqCst);
-                    terminate_host_after_renderer_exit(&host_child);
+                    host_child.terminate("Host");
                     break;
                 }
                 Ok(ChildPoll::WaitError(e)) => {
                     logger::error!("Renderer exit watcher try_wait error: {e}");
-                    cancel.store(true, Ordering::SeqCst);
                     break;
                 }
                 Err(_) => {
@@ -168,22 +166,4 @@ fn spawn_renderer_exit_watcher(
             std::thread::sleep(renderer_exit_watcher_poll_interval());
         }
     })
-}
-
-/// Terminates the Host when the renderer exits first.
-fn terminate_host_after_renderer_exit(host_child: &SharedChildSlot) {
-    match host_child.take() {
-        Ok(Some(mut host)) => {
-            logger::info!("Terminating Host PID {} after renderer exit", host.id());
-            let _ = host.kill();
-            let _ = host.wait();
-        }
-        Ok(None) => {}
-        Err(_) => {
-            logger::error!(
-                "renderer exit watcher: host_child mutex poisoned during teardown; \
-                 could not kill Host (relying on lifetime group cleanup)"
-            );
-        }
-    }
 }

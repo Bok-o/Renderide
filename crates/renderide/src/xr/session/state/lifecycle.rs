@@ -91,9 +91,14 @@ enum PollEventAction {
 }
 
 impl XrSessionState {
+    /// Input sampling and frame finalization must agree on terminal runtime errors.
+    pub(in crate::xr) fn is_loss_error(error: xr::sys::Result) -> bool {
+        is_xr_loss_error(error)
+    }
+
     /// Route an unusable session through the same exit latch as a loss event.
     pub(crate) fn observe_runtime_error(&mut self, error: xr::sys::Result) {
-        if !is_xr_loss_error(error) || self.exit_requested {
+        if !Self::is_loss_error(error) || self.exit_requested {
             return;
         }
         logger::warn!("OpenXR reported {error:?}, shutting down the session");
@@ -288,14 +293,14 @@ mod state_machine_tests {
             xr::sys::Result::ERROR_SESSION_LOST,
             xr::sys::Result::ERROR_INSTANCE_LOST,
         ] {
-            assert!(is_xr_loss_error(error));
+            assert!(XrSessionState::is_loss_error(error));
         }
         for error in [
             xr::sys::Result::TIMEOUT_EXPIRED,
             xr::sys::Result::ERROR_RUNTIME_FAILURE,
             xr::sys::Result::ERROR_SESSION_NOT_RUNNING,
         ] {
-            assert!(!is_xr_loss_error(error));
+            assert!(!XrSessionState::is_loss_error(error));
         }
     }
 

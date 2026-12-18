@@ -95,12 +95,12 @@ fn start_host_with_drainers(
     lifetime: &ChildLifetimeGroup,
     log_timestamp: &str,
 ) -> Result<host::HostLaunch, std::io::Error> {
+    logger::ensure_log_dir(logger::LogComponent::Host)?;
     let (mut child, runtime_config) = host::spawn_host(config, args, lifetime)?;
     logger::info!("Process started. Id: {}", child.id());
 
     host::set_host_above_normal_priority(&child);
 
-    logger::ensure_log_dir(logger::LogComponent::Host)?;
     let host_log_path = logger::log_file_path(logger::LogComponent::Host, log_timestamp);
     logger::info!("Host stdout/stderr log path: {}", host_log_path.display());
 
@@ -126,13 +126,8 @@ fn install_macos_signal_handler(cancel: &Arc<AtomicBool>) {
     }
 }
 
-/// macOS child teardown, Wine queue cleanup, and final log line.
-fn finalize(config: &ResoBootConfig, lifetime: &ChildLifetimeGroup) {
-    #[cfg(target_os = "macos")]
-    lifetime.shutdown_tracked_children();
-    #[cfg(not(target_os = "macos"))]
-    let _ = lifetime;
-
+/// Wine queue cleanup and final log line.
+fn finalize(config: &ResoBootConfig) {
     if config.is_wine {
         cleanup::remove_wine_queue_backing_files(&config.shared_memory_prefix);
     }
@@ -178,12 +173,12 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         config,
         Arc::clone(&cancel),
         Arc::clone(&heartbeat_deadline),
-        host_child,
+        host_child.clone(),
         renderer_child.clone(),
         log_timestamp,
     );
 
-    protocol::queue_loop(
+    let result = protocol::queue_loop(
         &mut queues.incoming,
         &mut queues.outgoing,
         config,
@@ -193,8 +188,15 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         &renderer_child,
     );
 
-    finalize(config, &lifetime);
-    Ok(())
+    // Drain the macOS PID list before reaping the children and freeing their PIDs.
+    #[cfg(target_os = "macos")]
+    lifetime.shutdown_tracked_children();
+    if result.is_err() {
+        host_child.terminate("Host");
+        renderer_child.terminate("renderer");
+    }
+    finalize(config);
+    result
 }
 
 #[cfg(test)]

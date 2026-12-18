@@ -9,7 +9,7 @@ use super::pose::{grip_to_palm_ext_pose, hand_pose_defaults};
 use super::profile::ActiveControllerProfile;
 
 /// Resolved controller and optional bound-hand pose in tracking space.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct ControllerFrame {
     /// Controller position in host-tracking space.
     pub(super) position: Vec3,

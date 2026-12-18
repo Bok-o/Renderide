@@ -63,17 +63,37 @@ pub(super) fn build_controller_state(inputs: OpenxrControllerRawInputs) -> VRCon
     build_controller_state_with_thresholds(inputs, &mut threshold_state)
 }
 
+/// The host keeps controllers by ID. Missing samples still need an explicit release with
+/// that ID and the original controller variant.
+fn controller_identity(
+    profile: ActiveControllerProfile,
+    side: Chirality,
+) -> OpenxrHostControllerCtx {
+    let device_id = Some(match side {
+        Chirality::Left => "OpenXR Left".to_string(),
+        Chirality::Right => "OpenXR Right".to_string(),
+    });
+    OpenxrHostControllerCtx {
+        device_id,
+        device_model: Some(device_label(profile).to_string()),
+        side,
+        body_node: body_node_for_side(side),
+        ..Default::default()
+    }
+}
+
+pub(super) fn inactive_controller_state(
+    profile: ActiveControllerProfile,
+    side: Chirality,
+) -> VRControllerState {
+    dispatch_openxr_profile_to_host_state(profile, controller_identity(profile, side))
+}
+
 /// Maps OpenXR input to a host controller state using persistent action threshold latches.
 pub(super) fn build_controller_state_with_thresholds(
     inputs: OpenxrControllerRawInputs,
     threshold_state: &mut OpenxrControllerThresholdState,
 ) -> VRControllerState {
-    let device_id = Some(match inputs.side {
-        Chirality::Left => "OpenXR Left".to_string(),
-        Chirality::Right => "OpenXR Right".to_string(),
-    });
-    let device_model = Some(device_label(inputs.profile).to_string());
-    let body_node = body_node_for_side(inputs.side);
     let derived = derive_openxr_axis_button_flags(
         &OpenxrAnalogAxes {
             profile: inputs.profile,
@@ -96,11 +116,8 @@ pub(super) fn build_controller_state_with_thresholds(
         inputs.profile,
         OpenxrHostControllerCtx {
             frame: inputs.frame,
+            is_device_active: true,
             is_tracking: inputs.is_tracking,
-            device_id,
-            device_model,
-            side: inputs.side,
-            body_node,
             trigger: inputs.trigger,
             trigger_touch: derived.trigger_touch,
             trigger_click: derived.trigger_click,
@@ -121,6 +138,7 @@ pub(super) fn build_controller_state_with_thresholds(
             menu: inputs.menu,
             thumbrest_touch: inputs.thumbrest_touch,
             select: inputs.select,
+            ..controller_identity(inputs.profile, inputs.side)
         },
     )
 }
