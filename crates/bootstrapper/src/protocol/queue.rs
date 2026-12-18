@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use interprocess::{Publisher, Subscriber};
 
+use crate::BootstrapError;
 use crate::child_lifetime::ChildLifetimeGroup;
 use crate::config::ResoBootConfig;
 use crate::constants::{
@@ -77,13 +78,36 @@ pub fn queue_loop(
     lifetime: &ChildLifetimeGroup,
     heartbeat_deadline: &Arc<Mutex<Instant>>,
     renderer_child: &SharedChildSlot,
-) {
+) -> Result<(), BootstrapError> {
+    process_messages(
+        cancel,
+        || incoming.dequeue(cancel),
+        |cmd| {
+            protocol_handlers::dispatch_command(
+                cmd,
+                outgoing,
+                config,
+                lifetime,
+                heartbeat_deadline,
+                renderer_child,
+                cancel,
+            )
+        },
+    )
+}
+
+fn process_messages(
+    cancel: &AtomicBool,
+    mut dequeue: impl FnMut() -> Vec<u8>,
+    mut dispatch: impl FnMut(HostCommand) -> Result<LoopAction, BootstrapError>,
+) -> Result<(), BootstrapError> {
     let start = Instant::now();
     let mut last_wait_log = Instant::now();
     let mut last_flush = Instant::now();
     let mut loop_iter: u64 = 0;
     let mut stats = QueueLoopStats::default();
     let mut stop_reason = "cancel";
+    let mut result = Ok(());
 
     logger::info!(
         "Starting queue loop ({} s initial idle timeout; {} s after each HEARTBEAT)",
@@ -106,7 +130,7 @@ pub fn queue_loop(
             );
         }
 
-        let msg = incoming.dequeue(cancel);
+        let msg = dequeue();
         if msg.is_empty() {
             if cancel.load(Ordering::Relaxed) {
                 logger::info!(
@@ -132,21 +156,16 @@ pub fn queue_loop(
         let cmd = crate::protocol::parse_host_command(&arguments);
         logger::info!("Received message: {}", cmd.log_summary());
         stats.record_command(&cmd);
-        if matches!(
-            protocol_handlers::dispatch_command(
-                cmd,
-                outgoing,
-                config,
-                lifetime,
-                heartbeat_deadline,
-                renderer_child,
-            ),
-            LoopAction::Break
-        ) {
-            cancel.store(true, Ordering::SeqCst);
-            stop_reason = "command-break";
-            break;
+        match dispatch(cmd) {
+            Ok(LoopAction::Continue) => continue,
+            Ok(LoopAction::Break) => stop_reason = "command-break",
+            Err(error) => {
+                stop_reason = "command-error";
+                result = Err(error);
+            }
         }
+        cancel.store(true, Ordering::SeqCst);
+        break;
     }
     logger::info!(
         "Queue loop summary: reason={} elapsed_s={:.3} iterations={} messages={} invalid_utf8={} heartbeats={} shutdowns={} get_text={} set_text={} start_renderer={}",
@@ -161,4 +180,37 @@ pub fn queue_loop(
         stats.set_text,
         stats.start_renderer,
     );
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renderer_error_cancels_before_another_heartbeat_can_extend_the_session() {
+        let cancel = AtomicBool::new(false);
+        let mut messages = ["HEARTBEAT", "-QueueName test", "HEARTBEAT"].into_iter();
+        let error = process_messages(
+            &cancel,
+            || {
+                messages
+                    .next()
+                    .expect("queue should have stopped")
+                    .as_bytes()
+                    .to_vec()
+            },
+            |cmd| match cmd {
+                HostCommand::Heartbeat => Ok(LoopAction::Continue),
+                HostCommand::StartRenderer(_) => {
+                    Err(BootstrapError::RendererStartup("missing".into()))
+                }
+                _ => panic!("unexpected command"),
+            },
+        )
+        .expect_err("failed renderer startup");
+        assert!(matches!(error, BootstrapError::RendererStartup(reason) if reason == "missing"));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(messages.next(), Some("HEARTBEAT"));
+    }
 }

@@ -29,6 +29,8 @@ type Inner = other::PlatformGroup;
 use std::io;
 use std::process::{Child, Command};
 
+use crate::process_state::terminate_child;
+
 /// Holds OS resources so direct children are terminated when the bootstrapper exits unexpectedly.
 pub struct ChildLifetimeGroup(Inner);
 
@@ -43,9 +45,22 @@ impl ChildLifetimeGroup {
         self.0.prepare_command(cmd);
     }
 
-    /// Registers a spawned direct child (required on Windows for job assignment; tracks PIDs on macOS).
-    pub(crate) fn register_spawned(&self, child: &Child) -> io::Result<()> {
-        self.0.register_spawned(child)
+    /// Transfers ownership back to the caller only after successful registration.
+    pub(crate) fn register_spawned(&self, child: Child, name: &str) -> io::Result<Child> {
+        let pid = child.id();
+        register_or_terminate(
+            child,
+            |child| self.0.register_spawned(child),
+            |child| terminate_child(child, name),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "Could not register {name} PID {pid} for process cleanup ({e}). Check the launcher's process permissions."
+                ),
+            )
+        })
     }
 
     /// Sends `SIGINT`, then `SIGTERM`, then `SIGKILL` after grace periods, to every PID registered via [`Self::register_spawned`].
@@ -60,6 +75,19 @@ impl ChildLifetimeGroup {
     }
 }
 
+/// A rejected child is outside the lifetime group and needs explicit teardown.
+fn register_or_terminate<T>(
+    child: T,
+    register: impl FnOnce(&T) -> io::Result<()>,
+    terminate: impl FnOnce(T),
+) -> io::Result<T> {
+    if let Err(error) = register(&child) {
+        terminate(child);
+        return Err(error);
+    }
+    Ok(child)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -68,6 +96,19 @@ mod tests {
     fn child_lifetime_group_new_succeeds() {
         let g = ChildLifetimeGroup::new();
         assert!(g.is_ok(), "{:?}", g.err());
+    }
+
+    #[test]
+    fn registration_failure_terminates_the_untracked_child_and_returns_the_cause() {
+        let mut terminated = None;
+        let error = register_or_terminate(
+            42,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |pid| terminated = Some(pid),
+        )
+        .expect_err("registration should fail");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(terminated, Some(42));
     }
 
     #[cfg(unix)]
@@ -102,9 +143,10 @@ mod tests {
         let g = ChildLifetimeGroup::new().expect("group");
         let mut cmd = Command::new("true");
         g.prepare_command(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn");
-        let _ = g.register_spawned(&child);
-        let _ = child.wait();
+        let child = cmd.spawn().expect("spawn");
+        if let Ok(mut child) = g.register_spawned(child, "test child") {
+            let _ = child.wait();
+        }
     }
 
     #[cfg(windows)]
@@ -114,8 +156,9 @@ mod tests {
         let mut cmd = Command::new("cmd.exe");
         cmd.arg("/c").arg("exit").arg("0");
         g.prepare_command(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn");
-        let _ = g.register_spawned(&child);
-        let _ = child.wait();
+        let child = cmd.spawn().expect("spawn");
+        if let Ok(mut child) = g.register_spawned(child, "test child") {
+            let _ = child.wait();
+        }
     }
 }

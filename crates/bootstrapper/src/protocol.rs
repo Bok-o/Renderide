@@ -140,7 +140,8 @@ mod queue_loop_tests {
             &lifetime,
             &deadline,
             &renderer,
-        );
+        )
+        .expect("queue loop");
 
         // SAFETY: env mutation in test; serialized by the interprocess env test lock.
         unsafe {
@@ -183,7 +184,8 @@ mod queue_loop_tests {
             &lifetime,
             &deadline,
             &renderer,
-        );
+        )
+        .expect("queue loop");
 
         assert!(
             cancel.load(std::sync::atomic::Ordering::SeqCst),
@@ -234,7 +236,8 @@ mod queue_loop_tests {
             &lifetime,
             &deadline,
             &renderer,
-        );
+        )
+        .expect("queue loop");
 
         let final_deadline = *deadline.lock().expect("lock");
         assert!(
@@ -286,7 +289,8 @@ mod queue_loop_tests {
             &lifetime,
             &deadline,
             &renderer,
-        );
+        )
+        .expect("queue loop");
 
         let mut received = false;
         for _ in 0..50 {
