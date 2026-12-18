@@ -32,9 +32,9 @@ use super::super::cube_capture::{
     render_cube_capture_faces_offscreen,
 };
 use super::{
-    CAMERA_TASK_COLOR_FORMAT, CameraReadbackError, CameraTaskExtent, CameraTaskOutputFormat,
-    CameraTaskRenderCtx, CameraTaskTargets, alpha_coverage, camera_render_task_layer_policy,
-    camera_render_task_post_processing, camera_render_task_scope,
+    CAMERA_TASK_COLOR_FORMAT, CameraReadbackCommands, CameraReadbackError, CameraTaskExtent,
+    CameraTaskOutputFormat, CameraTaskRenderCtx, CameraTaskTargets, alpha_coverage,
+    camera_render_task_layer_policy, camera_render_task_post_processing, camera_render_task_scope,
     draw_filter_from_camera_render_task, plan_camera_output, readback_camera_task_texture,
     write_camera_task_result,
 };
@@ -88,27 +88,25 @@ pub(super) fn render_camera360_task(
 ) -> Result<(), CameraReadbackError> {
     profiling::scope!("camera360_task::render_one");
     let planned = plan_camera360_task(&ctx)?;
-    let render_result = render_cube_capture_faces_offscreen(
+    render_cube_capture_faces_offscreen(
         RenderScheduleKind::Camera360Capture,
         ctx.gpu,
         ctx.backend,
         ctx.scene,
         planned.plans,
-    );
-    if let Err(error) = render_result {
-        return Err(CameraReadbackError::Graph(error));
-    }
+    )?;
+    let mut commands = CameraReadbackCommands::new(ctx.gpu);
     if planned.output_format.needs_alpha_coverage_repair() {
-        apply_camera360_alpha_coverage(ctx.gpu, &planned.cube_targets);
+        apply_camera360_alpha_coverage(ctx.gpu, &mut commands, &planned.cube_targets);
     }
     project_camera360_to_equirect(
         ctx.gpu,
+        &mut commands,
         &planned.cube_targets,
         &planned.output_targets,
         ctx.task.rotation,
     );
-    let rgba =
-        readback_camera_task_texture(ctx.gpu, planned.output_targets.color_texture.as_ref())?;
+    let rgba = readback_camera_task_texture(ctx.gpu, commands, &planned.output_targets)?;
     write_camera_task_result(
         ctx.shm,
         ctx.task,
@@ -242,11 +240,16 @@ fn camera360_target_error(error: CubeCaptureTargetError) -> CameraReadbackError 
 }
 
 /// Repairs alpha coverage on every rendered cubemap face before projection.
-fn apply_camera360_alpha_coverage(gpu: &mut GpuContext, targets: &CubeCaptureTargets) {
+fn apply_camera360_alpha_coverage(
+    gpu: &mut GpuContext,
+    commands: &mut CameraReadbackCommands,
+    targets: &CubeCaptureTargets,
+) {
     profiling::scope!("camera360_task::alpha_coverage");
     for face in CubeCaptureFace::ALL {
         alpha_coverage::apply_alpha_coverage_to_target(
             gpu,
+            commands,
             targets.face_color_views[face.index()].as_ref(),
             targets.face_depth_textures[face.index()].as_ref(),
             targets.color_format,
@@ -258,6 +261,7 @@ fn apply_camera360_alpha_coverage(gpu: &mut GpuContext, targets: &CubeCaptureTar
 /// Projects the captured cubemap to the final equirectangular output texture.
 fn project_camera360_to_equirect(
     gpu: &mut GpuContext,
+    commands: &mut CameraReadbackCommands,
     cube_targets: &CubeCaptureTargets,
     output_targets: &CameraTaskTargets,
     rotation: glam::Quat,
@@ -293,14 +297,10 @@ fn project_camera360_to_equirect(
         ],
     });
     crate::profiling::note_resource_churn!(BindGroup, "runtime::camera360_projection_bind_group");
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("camera360_projection"),
-        });
+    let encoder = &mut commands.encoder;
     let pass_query = gpu
         .gpu_profiler_mut()
-        .map(|p| p.begin_pass_query("camera360_task::project_equirect.pass", &mut encoder));
+        .map(|p| p.begin_pass_query("camera360_task::project_equirect.pass", encoder));
     let timestamp_writes = crate::profiling::render_pass_timestamp_writes(pass_query.as_ref());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -330,14 +330,12 @@ fn project_camera360_to_equirect(
     if let Some(query) = pass_query
         && let Some(profiler) = gpu.gpu_profiler_mut()
     {
-        profiler.end_query(&mut encoder, query);
-        profiler.resolve_queries(&mut encoder);
+        profiler.end_query(encoder, query);
     }
-    let command_buffer = {
-        profiling::scope!("CommandEncoder::finish::camera360_projection");
-        encoder.finish()
-    };
-    gpu.queue().submit(std::iter::once(command_buffer));
+    commands.retained.retain_bind_group(bind_group);
+    commands
+        .retained
+        .retain_texture_view(output_targets.color_view.as_ref().clone());
 }
 
 /// Returns the process-wide Camera360 projection pipeline cache.
