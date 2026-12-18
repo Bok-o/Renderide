@@ -4,12 +4,15 @@ use thiserror::Error;
 
 use super::wgsl_reflect::ReflectError;
 
-/// Failure to load packaged WGSL, reflect bind layouts, or validate the per-draw contract.
+/// Failure to load packaged WGSL, reflect bind layouts, or build a material pipeline.
 #[derive(Debug, Error)]
 pub enum PipelineBuildError {
     /// Naga parse/validate or bind layout rules failed for the shader source.
     #[error(transparent)]
     Reflect(#[from] ReflectError),
+    /// The device rejected a shader module, pipeline layout, or render pipeline descriptor.
+    #[error("material pipeline validation failed: {0}")]
+    Validation(#[source] wgpu::Error),
     /// No runtime shader package WGSL payload for `stem`.
     #[error("shader package WGSL missing for composed stem `{0}` (run build with shaders/)")]
     MissingEmbeddedShader(String),
@@ -27,4 +30,14 @@ pub enum PipelineBuildError {
         /// Material stem label used in pipeline creation.
         label: String,
     },
+}
+
+/// Resolve the worker's thread-local scope before publishing any handles it created.
+pub(super) fn check_validation_scope(
+    scope: wgpu::ErrorScopeGuard,
+) -> Result<(), PipelineBuildError> {
+    match pollster::block_on(scope.pop()) {
+        Some(error) => Err(PipelineBuildError::Validation(error)),
+        None => Ok(()),
+    }
 }

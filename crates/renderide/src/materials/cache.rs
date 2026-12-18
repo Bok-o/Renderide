@@ -31,7 +31,7 @@ use crate::materials::{
     RasterFrontFace, RasterPipelineKind, RasterPrimitiveTopology,
 };
 
-use super::pipeline_build_error::PipelineBuildError;
+use super::pipeline_build_error::{PipelineBuildError, check_validation_scope};
 use super::raster_pipeline::MaterialPipelineDesc;
 
 /// Maximum raster pipelines retained (LRU eviction).
@@ -96,12 +96,18 @@ pub struct MaterialPipelineCacheKey {
 }
 
 impl MaterialPipelineVariantSpec {
-    /// Returns the same pipeline state with shader specialization disabled.
+    /// Keep only selectors used by the actual pipeline. Null always uses its own opaque pass.
     #[inline]
-    pub(crate) fn without_shader_specialization(self) -> Self {
-        Self {
-            shader_specialization: MaterialShaderSpecializationKey::disabled(),
-            ..self
+    pub(crate) fn canonical_for(self, kind: &RasterPipelineKind) -> Self {
+        match kind {
+            RasterPipelineKind::EmbeddedStem(_) => self,
+            RasterPipelineKind::Null => Self {
+                shader_specialization: MaterialShaderSpecializationKey::disabled(),
+                blend_mode: MaterialBlendMode::Opaque,
+                render_state: MaterialRenderState::default(),
+                pass_routing: MaterialPassRouting::default(),
+                ..self
+            },
         }
     }
 }
@@ -206,7 +212,6 @@ struct PipelineBuildRequest {
     key: MaterialPipelineCacheKey,
     kind: RasterPipelineKind,
     desc: MaterialPipelineDesc,
-    variant: MaterialPipelineVariantSpec,
     /// Optional WGSL source override loaded by development hot reload.
     wgsl_override: Option<Arc<str>>,
     resources: PipelineBuildResources,
@@ -266,14 +271,14 @@ impl ShaderModuleCache {
         source: Arc<str>,
         permutation: ShaderPermutation,
         shader_source_generation: u64,
-    ) -> Arc<wgpu::ShaderModule> {
+    ) -> Result<Arc<wgpu::ShaderModule>, PipelineBuildError> {
         profiling::scope!("materials::shader_module_cache_lookup");
         let key = ShaderModuleCacheKey::new(&source, permutation, shader_source_generation);
         loop {
             if let Some(module) = self.cached_module(&key, source.as_ref()) {
                 profiling::scope!("materials::shader_module_cache_hit");
                 self.stats.note_hit();
-                return module;
+                return Ok(module);
             }
 
             let leader = match self.builds.acquire(key) {
@@ -287,17 +292,20 @@ impl ShaderModuleCache {
             if let Some(module) = self.cached_module(&key, source.as_ref()) {
                 self.stats.note_hit();
                 drop(leader);
-                return module;
+                return Ok(module);
             }
 
             profiling::scope!("materials::shader_module_cache_miss");
             self.stats.note_miss();
             let module = {
                 profiling::scope!("materials::shader_module_create");
-                Arc::new(device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("raster_material_shader"),
                     source: wgpu::ShaderSource::Wgsl(source.as_ref().into()),
-                }))
+                });
+                check_validation_scope(scope)?;
+                Arc::new(module)
             };
             self.entries
                 .lock()
@@ -309,7 +317,7 @@ impl ShaderModuleCache {
                 });
             self.stats.note_insertion();
             drop(leader);
-            return module;
+            return Ok(module);
         }
     }
 
@@ -460,7 +468,7 @@ impl MaterialPipelineCache {
             }
         }
 
-        self.queue_pipeline_build(key, kind.clone(), *desc, variant, wgsl_override);
+        self.queue_pipeline_build(key, kind.clone(), *desc, wgsl_override);
         MaterialPipelineLookup::Pending
     }
 
@@ -485,7 +493,7 @@ impl MaterialPipelineCache {
             WarmupDedupeOutcome::FailedSkip => self.warmup_stats.note_failed_skip(),
             WarmupDedupeOutcome::Queued => {
                 self.warmup_stats.note_queued();
-                self.queue_pipeline_build(key, kind.clone(), *desc, variant, wgsl_override);
+                self.queue_pipeline_build(key, kind.clone(), *desc, wgsl_override);
             }
         }
     }
@@ -503,7 +511,7 @@ impl MaterialPipelineCache {
             depth_stencil_format: desc.depth_stencil_format,
             sample_count: desc.sample_count,
             multiview_mask: desc.multiview_mask,
-            variant,
+            variant: variant.canonical_for(kind),
         }
     }
 
@@ -512,7 +520,6 @@ impl MaterialPipelineCache {
         key: MaterialPipelineCacheKey,
         kind: RasterPipelineKind,
         desc: MaterialPipelineDesc,
-        variant: MaterialPipelineVariantSpec,
         wgsl_override: Option<Arc<str>>,
     ) {
         self.stats.note_miss();
@@ -521,7 +528,6 @@ impl MaterialPipelineCache {
             key: key.clone(),
             kind: kind.clone(),
             desc,
-            variant,
             wgsl_override,
             resources: PipelineBuildResources {
                 shader_module_cache: self.shader_module_cache.clone(),
@@ -546,22 +552,32 @@ impl MaterialPipelineCache {
     /// every cache probe.
     pub(super) fn drain_pipeline_build_completions(&self) {
         profiling::scope!("materials::drain_pipeline_build_completions");
-        self.drain_completed_pipeline_builds();
+        while let Ok(outcome) = self.pipeline_build_rx.try_recv() {
+            self.complete_pipeline_build(outcome);
+        }
     }
 
-    fn drain_completed_pipeline_builds(&self) {
-        while let Ok(outcome) = self.pipeline_build_rx.try_recv() {
-            match outcome.result {
-                Ok(set) => self.insert_completed_pipeline_set(outcome.key, set),
-                Err(e) => {
-                    logger::warn!(
-                        "MaterialPipelineCache: async pipeline build failed for {:?}: {e}",
-                        outcome.kind
-                    );
-                    let mut shard = self.shard_for(&outcome.key).lock();
-                    shard.pending.remove(&outcome.key);
-                    shard.failed.insert(outcome.key, e);
-                }
+    /// Wait for one worker result without polling the cache in asynchronous build tests.
+    #[cfg(test)]
+    pub(super) fn finish_one_build_for_tests(&self) {
+        let outcome = self
+            .pipeline_build_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("material worker should finish");
+        self.complete_pipeline_build(outcome);
+    }
+
+    fn complete_pipeline_build(&self, outcome: PipelineBuildOutcome) {
+        match outcome.result {
+            Ok(set) => self.insert_completed_pipeline_set(outcome.key, set),
+            Err(e) => {
+                logger::warn!(
+                    "MaterialPipelineCache: async pipeline build failed for {:?}: {e}",
+                    outcome.kind
+                );
+                let mut shard = self.shard_for(&outcome.key).lock();
+                shard.pending.remove(&outcome.key);
+                shard.failed.insert(outcome.key, e);
             }
         }
     }
@@ -614,7 +630,7 @@ impl MaterialPipelineCache {
             wgsl.clone(),
             permutation,
             shader_source_generation,
-        );
+        )?;
         let pipelines: Vec<wgpu::RenderPipeline> = match kind {
             RasterPipelineKind::EmbeddedStem(stem) => create_embedded_render_pipelines(
                 EmbeddedRasterPipelineSource {
@@ -737,7 +753,6 @@ fn spawn_pipeline_build(request: PipelineBuildRequest) -> Result<(), String> {
             key,
             kind,
             desc,
-            variant,
             wgsl_override,
             resources,
             tx,
@@ -747,7 +762,7 @@ fn spawn_pipeline_build(request: PipelineBuildRequest) -> Result<(), String> {
             resources,
             &kind,
             &desc,
-            variant,
+            key.variant,
             shader_source_generation,
             wgsl_override,
         )
@@ -814,6 +829,35 @@ mod tests {
             front_face: RasterFrontFace::default(),
             primitive_topology: RasterPrimitiveTopology::default(),
         }
+    }
+
+    #[test]
+    fn null_key_preserves_winding_topology_and_permutation() {
+        let key = |variant| {
+            MaterialPipelineCache::cache_key(&RasterPipelineKind::Null, &base_desc(), variant, 1)
+        };
+        let base = base_variant();
+        assert_ne!(
+            key(base),
+            key(MaterialPipelineVariantSpec {
+                front_face: base.front_face.flipped(),
+                ..base
+            })
+        );
+        assert_ne!(
+            key(base),
+            key(MaterialPipelineVariantSpec {
+                primitive_topology: RasterPrimitiveTopology::PointList,
+                ..base
+            })
+        );
+        assert_ne!(
+            key(base),
+            key(MaterialPipelineVariantSpec {
+                permutation: ShaderPermutation(1),
+                ..base
+            })
+        );
     }
 
     #[test]

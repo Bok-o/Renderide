@@ -111,7 +111,6 @@ impl MaterialRegistry {
         variant: MaterialPipelineVariantSpec,
     ) -> Option<MaterialPipelineResolution> {
         let fallback = RasterPipelineKind::Null;
-        let variant = variant.without_shader_specialization();
         let source = self
             .asset_graph
             .shader_source_snapshot(&fallback, variant.permutation);
@@ -263,5 +262,126 @@ impl MaterialRegistry {
     /// Captures pipeline cache diagnostics.
     pub(crate) fn pipeline_cache_diagnostics(&self) -> MaterialPipelineCacheDiagnosticSnapshot {
         self.cache.diagnostic_snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::materials::{
+        MaterialBlendMode, MaterialDepthOffsetState, MaterialPassRouting,
+        MaterialShaderSpecializationKey,
+    };
+
+    fn setup() -> (
+        MaterialRegistry,
+        MaterialPipelineDesc,
+        MaterialPipelineVariantSpec,
+    ) {
+        let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        // Like the renderer, let uncaptured errors return an invalid handle instead of panicking.
+        device.on_uncaptured_error(Arc::new(|error| {
+            logger::error!("uncaptured wgpu error: {error}");
+        }));
+        let limits = crate::gpu::GpuLimits::synthetic_for_tests(
+            device.limits(),
+            device.features(),
+            Default::default(),
+        );
+        let registry = MaterialRegistry::with_default_families(Arc::new(device), Arc::new(limits));
+        let desc = MaterialPipelineDesc {
+            surface_format: wgpu::TextureFormat::Rgba16Float,
+            depth_stencil_format: Some(wgpu::TextureFormat::Depth32Float),
+            sample_count: 1,
+            multiview_mask: None,
+        };
+        let variant = MaterialPipelineVariantSpec {
+            permutation: Default::default(),
+            shader_specialization: MaterialShaderSpecializationKey::disabled(),
+            blend_mode: MaterialBlendMode::Opaque,
+            render_state: Default::default(),
+            pass_routing: Default::default(),
+            front_face: Default::default(),
+            primitive_topology: Default::default(),
+        };
+        (registry, desc, variant)
+    }
+
+    #[test]
+    fn rejected_shader_is_not_cached_and_resolves_to_null() {
+        let (registry, desc, variant) = setup();
+        let kind = RasterPipelineKind::EmbeddedStem(Arc::from("unlit_default"));
+        let source = registry
+            .asset_graph
+            .shader_source_snapshot(&kind, variant.permutation);
+        registry.cache.queue_warmup(
+            &kind,
+            &desc,
+            variant,
+            source.generation,
+            Some(Arc::from("invalid WGSL")),
+        );
+        registry.cache.finish_one_build_for_tests();
+
+        let stats = registry.pipeline_cache_diagnostics();
+        assert_eq!(stats.shader_module_entries, 0);
+        assert_eq!(stats.shader_module_insertions, 0);
+        assert_eq!(stats.ready_entries, 0);
+        assert_eq!(stats.failed_entries, 1);
+        let resolve = || registry.pipeline_for_resolved_kind(7, &kind, &desc, variant);
+        assert!(resolve().is_none());
+        registry.cache.finish_one_build_for_tests();
+        let fallback = resolve().expect("ready fallback after shader validation failed");
+        assert_eq!(fallback.kind, RasterPipelineKind::Null);
+        assert_eq!(fallback.pipelines.len(), 1);
+    }
+
+    #[test]
+    fn rejected_pipeline_fails_the_set_but_keeps_the_valid_module() {
+        let (registry, desc, variant) = setup();
+        let kind = RasterPipelineKind::EmbeddedStem(Arc::from("unlit_default"));
+        let invalid = MaterialPipelineDesc {
+            sample_count: 3,
+            ..desc
+        };
+        registry.queue_pipeline_warmup(&kind, &invalid, variant);
+        registry.cache.finish_one_build_for_tests();
+
+        let stats = registry.pipeline_cache_diagnostics();
+        assert_eq!(stats.shader_module_entries, 1);
+        assert_eq!(stats.ready_entries, 0);
+        assert_eq!(stats.failed_entries, 1);
+        assert_eq!(stats.pending_entries, 0);
+
+        registry.queue_pipeline_warmup(&kind, &desc, variant);
+        registry.cache.finish_one_build_for_tests();
+        let valid = registry
+            .pipeline_for_resolved_kind(7, &kind, &desc, variant)
+            .expect("valid descriptor should reuse the shader module");
+        assert_eq!(valid.kind, kind);
+        assert_eq!(registry.pipeline_cache_diagnostics().shader_module_hits, 1);
+    }
+
+    #[test]
+    fn null_warmup_is_reused_across_material_and_depth_offset_changes() {
+        let (registry, desc, base) = setup();
+        let mut variant = MaterialPipelineVariantSpec {
+            shader_specialization: MaterialShaderSpecializationKey::from_variant_bits(0x44),
+            blend_mode: MaterialBlendMode::UnityBlend { src: 5, dst: 10 },
+            pass_routing: MaterialPassRouting { alpha_test: true },
+            ..base
+        };
+        for factor in [1.0, 2.0] {
+            variant.render_state.depth_offset = MaterialDepthOffsetState::new(factor, 0);
+            registry.queue_pipeline_warmup(&RasterPipelineKind::Null, &desc, variant);
+        }
+        assert_eq!(registry.pipeline_cache_diagnostics().warmup_queued, 1);
+        registry.cache.finish_one_build_for_tests();
+        assert!(registry.null_pipeline_for_variant(&desc, base).is_some());
+        assert!(
+            registry
+                .pipeline_for_resolved_kind(7, &RasterPipelineKind::Null, &desc, base)
+                .is_some()
+        );
     }
 }

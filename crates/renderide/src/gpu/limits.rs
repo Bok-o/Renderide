@@ -12,9 +12,6 @@ use std::sync::Arc;
 use hashbrown::HashMap;
 use thiserror::Error;
 
-#[cfg(test)]
-use crate::mesh_deform::PER_DRAW_UNIFORM_STRIDE;
-
 mod alignment;
 mod binding_caps;
 mod buffer_bounds;
@@ -76,8 +73,7 @@ impl GpuLimits {
         features: wgpu::Features,
         texture_format_features: HashMap<wgpu::TextureFormat, wgpu::TextureFormatFeatures>,
     ) -> Self {
-        let max_per_draw_slab_slots =
-            (wgpu_limits.max_storage_buffer_binding_size / PER_DRAW_UNIFORM_STRIDE as u64) as usize;
+        let max_per_draw_slab_slots = validation::per_draw_slab_slots(&wgpu_limits, true);
         Self {
             wgpu: wgpu_limits,
             supports_base_instance: true,

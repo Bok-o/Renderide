@@ -10,7 +10,7 @@ use crate::gpu::{
     empty_material_bind_group_layout, frame_bind_group_layout, frame_bind_group_layout_entries,
 };
 use crate::materials::material_passes::{DefaultPassParams, MaterialPassDesc, default_pass};
-use crate::materials::pipeline_build_error::PipelineBuildError;
+use crate::materials::pipeline_build_error::{PipelineBuildError, check_validation_scope};
 use crate::materials::wgsl_reflect::reflect_raster_material_wgsl_with_vertex_entries;
 use crate::materials::{
     MaterialRenderState, MaterialShaderSpecializationKey, RasterFrontFace, RasterPrimitiveTopology,
@@ -334,6 +334,7 @@ fn pipeline_layout_and_vertex_streams(
     let frame_entries = frame_bind_group_layout_entries();
     validate_layout_against_limits(&reflected, &frame_entries, limits)?;
 
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let frame_bgl = frame_bind_group_layout(device);
     let material_bgl = if reflected.material_entries.is_empty() {
         empty_material_bind_group_layout(device)
@@ -353,6 +354,7 @@ fn pipeline_layout_and_vertex_streams(
         bind_group_layouts: &[Some(&frame_bgl), Some(&material_bgl), Some(&per_draw_bgl)],
         immediate_size: 0,
     });
+    check_validation_scope(scope)?;
 
     Ok((layout, reflected_mesh_forward_vertex_streams(&reflected)))
 }
@@ -362,7 +364,7 @@ pub(crate) fn build_pipeline_from_pass(
     shared: &MeshForwardSharedPipelineBuild<'_>,
     pass: &MaterialPassDesc,
     render_state: MaterialRenderState,
-) -> wgpu::RenderPipeline {
+) -> Result<wgpu::RenderPipeline, PipelineBuildError> {
     profiling::scope!("materials::build_pipeline_from_pass");
     let pass_label = format!(
         "{}__{}__vs_{}__fs_{}",
@@ -373,6 +375,9 @@ pub(crate) fn build_pipeline_from_pass(
         .pipeline_constants_for_wgsl_source(shared.wgsl_source);
     {
         profiling::scope!("materials::create_render_pipeline_wgpu");
+        let scope = shared
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
         let pipeline = shared
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -434,8 +439,9 @@ pub(crate) fn build_pipeline_from_pass(
                 multiview_mask: shared.desc.multiview_mask,
                 cache: None,
             });
+        check_validation_scope(scope)?;
         crate::profiling::note_resource_churn!(RenderPipeline, "materials::raster_pipeline");
-        pipeline
+        Ok(pipeline)
     }
 }
 
@@ -505,11 +511,7 @@ pub(crate) fn create_reflective_raster_mesh_forward_pipeline(
         primitive_topology: raster.primitive_topology,
         shader_specialization: MaterialShaderSpecializationKey::disabled(),
     };
-    Ok(build_pipeline_from_pass(
-        &shared,
-        &pass,
-        raster.render_state,
-    ))
+    build_pipeline_from_pass(&shared, &pass, raster.render_state)
 }
 
 /// Builds N pipelines (one per pass descriptor) that share reflected bind-group layout and vertex streams.
@@ -565,10 +567,10 @@ pub(crate) fn create_reflective_raster_mesh_forward_pipelines(
         primitive_topology,
         shader_specialization: shader.shader_specialization,
     };
-    Ok(passes
+    passes
         .iter()
         .map(|pass| build_pipeline_from_pass(&shared, pass, render_state))
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
