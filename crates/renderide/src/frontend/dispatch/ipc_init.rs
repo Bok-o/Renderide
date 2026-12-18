@@ -90,7 +90,9 @@ pub(crate) fn init_dispatch_decision(
 pub(crate) fn can_dispatch_before_init_finalize(cmd: &RendererCommand) -> bool {
     matches!(
         cmd,
-        RendererCommand::FreeSharedMemoryView(_)
+        RendererCommand::RendererShutdownRequest(_)
+            | RendererCommand::RendererShutdown(_)
+            | RendererCommand::FreeSharedMemoryView(_)
             | RendererCommand::SetWindowIcon(_)
             | RendererCommand::MeshUploadData(_)
             | RendererCommand::MeshUnload(_)

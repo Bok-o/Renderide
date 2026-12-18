@@ -1,17 +1,29 @@
-//! Maps host [`TextureFormat`] + [`ColorProfile`] to [`wgpu::TextureFormat`] when the device reports required compression features.
+//! Maps host [`TextureFormat`] and [`ColorProfile`] to filterable GPU storage.
 
 use crate::shared::{ColorProfile, TextureFormat};
 
-/// Picks a [`wgpu::TextureFormat`] for `host` if this device advertises the needed [`wgpu::Features`].
+/// Picks storage compatible with the filterable float bindings used by material shaders.
 ///
-/// Returns [`None`] when the combination is unknown or compression features are missing (caller may decode to `Rgba8UnormSrgb`).
+/// Use enabled device features here. The adapter can advertise additional features that were
+/// omitted during device creation. Missing compressed formats are decoded to RGBA8 by the caller.
 pub fn pick_wgpu_storage_format(
-    device: &wgpu::Device,
+    features: wgpu::Features,
     host: TextureFormat,
     profile: ColorProfile,
+    dimension: wgpu::TextureDimension,
 ) -> Option<wgpu::TextureFormat> {
-    let f = map_host_format(host, profile)?;
-    texture_format_supported(device, f).then_some(f)
+    use wgpu::TextureFormat as Gpu;
+
+    let format = map_host_format(host, profile)?;
+    if !features.contains(wgpu::Features::FLOAT32_FILTERABLE) {
+        match format {
+            Gpu::R32Float => return Some(Gpu::R16Float),
+            Gpu::Rg32Float => return Some(Gpu::Rg16Float),
+            Gpu::Rgba32Float => return Some(Gpu::Rgba16Float),
+            _ => {}
+        }
+    }
+    texture_format_supported(features, format, dimension).then_some(format)
 }
 
 /// Maps host format without feature checks (for estimating sizes or documentation).
@@ -99,21 +111,27 @@ pub fn map_host_format(host: TextureFormat, profile: ColorProfile) -> Option<wgp
     })
 }
 
-fn texture_format_supported(device: &wgpu::Device, format: wgpu::TextureFormat) -> bool {
+fn texture_format_supported(
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+    dimension: wgpu::TextureDimension,
+) -> bool {
     if !format.is_compressed() {
         return true;
     }
-    let feats = device.features();
-    if format_required_bc(format) && !feats.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+    if format_required_bc(format) {
+        return features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            && (dimension == wgpu::TextureDimension::D2
+                || (dimension == wgpu::TextureDimension::D3
+                    && features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D)));
+    }
+    if dimension != wgpu::TextureDimension::D2 {
+        // ETC2 has no sliced 3D support. ASTC always takes the CPU decode path.
         return false;
     }
-    if format_required_etc2(format) && !feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2) {
-        return false;
-    }
-    if format_required_astc(format) && !feats.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC) {
-        return false;
-    }
-    true
+    (format_required_etc2(format) && features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2))
+        || (format_required_astc(format)
+            && features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC))
 }
 
 fn format_required_bc(f: wgpu::TextureFormat) -> bool {

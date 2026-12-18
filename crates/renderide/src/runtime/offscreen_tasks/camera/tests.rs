@@ -4,7 +4,8 @@ use glam::{IVec2, Vec3};
 
 use crate::scene::{RenderSpaceId, SceneCoordinator};
 
-use super::super::cube_capture::{CubeCaptureBasisMode, CubeCaptureFace};
+use super::super::MAX_CAPTURE_RESULT_BYTES;
+use super::super::cube_capture::{CubeCaptureBasisMode, CubeCaptureExtent, CubeCaptureFace};
 use super::super::readback::LinearTextureReadbackPlan;
 use super::result_write::{output_byte_count, pack_rgba8_to_host_buffer};
 use super::*;
@@ -48,6 +49,91 @@ fn camera360_requests_use_fov_threshold() {
     ));
     assert!(camera360::camera_render_parameters_request_camera360(
         &camera360_full
+    ));
+}
+
+#[test]
+fn camera_rejects_oversized_results_even_with_a_large_enough_descriptor() {
+    let limits = camera_test_limits(16_384, u64::MAX);
+    let mut parameters = CameraRenderParameters {
+        resolution: IVec2::new(16_384, 8192),
+        texture_format: TextureFormat::RGBA32,
+        fov: 360.0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plan_camera_output(&parameters, 512 * 1024 * 1024, &limits),
+        Err(CameraReadbackError::ResultTooLarge { .. })
+    ));
+    parameters.resolution = IVec2::new(16, 16);
+    parameters.fov = 90.0;
+    assert!(matches!(
+        plan_camera_output(&parameters, MAX_CAPTURE_RESULT_BYTES + 1, &limits),
+        Err(CameraReadbackError::ResultTooLarge { .. })
+    ));
+    assert!(plan_camera_output(&parameters, MAX_CAPTURE_RESULT_BYTES, &limits).is_ok());
+    assert!(matches!(
+        plan_camera_output(&parameters, 1023, &limits),
+        Err(CameraReadbackError::ResultDescriptorTooSmall { required: 1024, .. })
+    ));
+}
+
+fn camera_test_limits(max_dimension: u32, max_buffer_size: u64) -> GpuLimits {
+    GpuLimits::synthetic_for_tests(
+        wgpu::Limits {
+            max_texture_dimension_2d: max_dimension,
+            max_buffer_size,
+            ..Default::default()
+        },
+        wgpu::Features::empty(),
+        Default::default(),
+    )
+}
+
+#[test]
+fn camera360_budget_includes_all_faces_and_projection_even_for_rgb24() {
+    let limits = camera_test_limits(16_384, u64::MAX);
+    for (width, height, fits) in [(4096, 2048, true), (8192, 4096, false)] {
+        let parameters = CameraRenderParameters {
+            resolution: IVec2::new(width, height),
+            texture_format: TextureFormat::RGB24,
+            fov: 360.0,
+            ..Default::default()
+        };
+        let output = plan_camera_output(&parameters, width * height * 3, &limits).unwrap();
+        let face = camera360::camera360_face_size_for_extent(output.extent).unwrap();
+        let cube = CubeCaptureExtent::new(face, 1);
+        assert_eq!(
+            cube.check_budget(CAMERA_TASK_COLOR_FORMAT, output.allocation_bytes)
+                .is_ok(),
+            fits
+        );
+    }
+}
+
+#[test]
+fn camera_plan_rejects_device_and_aggregate_limits_before_allocating() {
+    let mut parameters = CameraRenderParameters {
+        resolution: IVec2::new(65, 1),
+        texture_format: TextureFormat::RGBA32,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plan_camera_output(&parameters, 260, &camera_test_limits(64, u64::MAX)),
+        Err(CameraReadbackError::ExtentExceedsLimit { .. })
+    ));
+    assert!(matches!(
+        plan_camera_output(&parameters, 260, &camera_test_limits(65, 511)),
+        Err(CameraReadbackError::ReadbackBufferTooLarge { size: 512, .. })
+    ));
+    parameters.resolution = IVec2::new(8192, 8192);
+    assert!(matches!(
+        plan_camera_output(
+            &parameters,
+            MAX_CAPTURE_RESULT_BYTES,
+            &camera_test_limits(8192, u64::MAX)
+        ),
+        Err(CameraReadbackError::Budget(_))
     ));
 }
 

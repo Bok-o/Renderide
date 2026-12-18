@@ -649,9 +649,11 @@ fn report_mesh_deform_stats(
         cache_evictions: cache_stats.evictions,
         cache_current_frame_eviction_refusals: cache_stats.current_frame_eviction_refusals,
     });
-    if skipped_allocations > 0 {
+    static SKIPPED_ALLOCATIONS: crate::log_throttle::LogThrottle =
+        crate::log_throttle::LogThrottle::new();
+    if skipped_allocations > 0 && SKIPPED_ALLOCATIONS.should_log(1, 300).is_some() {
         logger::warn!(
-            "mesh deform: skipped {} work items because the skin cache could not allocate without evicting current-frame entries",
+            "mesh deform: skipped {} work items that did not fit the device-limited skin cache with current-frame entries protected",
             skipped_allocations
         );
     }
@@ -736,6 +738,7 @@ where
 
     ready_work_indices.clear();
     ready_work_indices.reserve(work.len());
+    let grows_before = skin_cache.frame_stats().grows;
     for (work_index, item) in work.iter().enumerate() {
         let need =
             entry_need_for_snapshot(&item.mesh, item.skinned.as_deref(), &item.blend_weights);
@@ -751,6 +754,9 @@ where
         } else {
             result.skipped_allocations = result.skipped_allocations.saturating_add(1);
         }
+    }
+    if skin_cache.frame_stats().grows != grows_before {
+        gpu.scratch.invalidate_arena_bindings();
     }
     let preplanned_palettes = preplan_skinning_palettes(work, ready_work_indices, &dispatch_ctx);
 
@@ -800,6 +806,8 @@ where
         result.dispatch_stats.add(record.stats);
         if let Some(signature) = record.signature_to_store {
             skin_cache.set_entry_deform_signature(item.skin_cache_key, signature);
+        } else if record.stats.stable_skips == 0 {
+            skin_cache.remove_entry(item.skin_cache_key);
         }
     }
     result
@@ -847,7 +855,18 @@ impl ComputePass for MeshDeformPass {
             return Ok(());
         }
 
+        let Some(pre) = frame.systems.mesh_preprocess else {
+            return Ok(());
+        };
+        let Some(deform_scratch) = frame.systems.mesh_deform_scratch.as_mut() else {
+            return Ok(());
+        };
+        let Some(skin_cache) = frame.systems.mesh_deform_skin_cache.as_mut() else {
+            return Ok(());
+        };
         let mesh_pool = frame.systems.asset_resources.mesh_pool();
+        // Pre-warming may have rebuilt a derived vertex stream since the last asset drain.
+        mesh_pool.sync_deform_bindings(deform_scratch);
         let visible_filter = frame
             .systems
             .frame_resources
@@ -863,19 +882,6 @@ impl ComputePass for MeshDeformPass {
             visible_filter.as_ref(),
             default_render_context,
         );
-
-        let Some(pre) = frame.systems.mesh_preprocess else {
-            scratch.work.clear();
-            return Ok(());
-        };
-        let Some(deform_scratch) = frame.systems.mesh_deform_scratch.as_mut() else {
-            scratch.work.clear();
-            return Ok(());
-        };
-        let Some(skin_cache) = frame.systems.mesh_deform_skin_cache.as_mut() else {
-            scratch.work.clear();
-            return Ok(());
-        };
 
         let head_output_transform = frame.view.host_camera.head_output_transform;
         let mut ready_work_indices = std::mem::take(&mut scratch.ready_work_indices);

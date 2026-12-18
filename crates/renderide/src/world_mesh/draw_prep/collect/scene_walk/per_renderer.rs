@@ -64,17 +64,21 @@ pub(super) fn push_draws_for_renderer(
         ctx,
         matches!(special_layer, Some(crate::shared::LayerType::Overlay)),
     );
-    let world_space_deformed = draw.skinned
+    let can_deform = ctx.scene_assets.mesh_pool.deformation_enabled();
+    let world_space_deformed = can_deform
+        && draw.skinned
         && draw.mesh.supports_world_space_skin_deform(
             draw.skinned_renderer
                 .map(|skinned| skinned.bone_transform_indices.as_slice()),
         );
-    let blendshape_deformed = draw
-        .mesh
-        .supports_active_blendshape_deform(&draw.renderer.blend_shape_weights);
-    let tangent_blendshape_deform_active = draw
-        .mesh
-        .supports_active_tangent_blendshape_deform(&draw.renderer.blend_shape_weights);
+    let blendshape_deformed = can_deform
+        && draw
+            .mesh
+            .supports_active_blendshape_deform(&draw.renderer.blend_shape_weights);
+    let tangent_blendshape_deform_active = can_deform
+        && draw
+            .mesh
+            .supports_active_tangent_blendshape_deform(&draw.renderer.blend_shape_weights);
 
     // Cull hoist: when a renderer expands to multiple material slots, every slot's cull would
     // otherwise re-test the same world AABB / Hi-Z. Compute it once and feed every slot the

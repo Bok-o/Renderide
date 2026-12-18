@@ -6,8 +6,8 @@ use hashbrown::HashSet;
 
 use crate::backend::RenderBackend;
 use crate::camera::{ViewId, camera_render_task_world_matrix, host_camera_frame_for_render_task};
-use crate::gpu::GpuContext;
 use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
+use crate::gpu::{GpuContext, GpuLimits};
 use crate::ipc::SharedMemoryAccessor;
 use crate::log_throttle::LogThrottle;
 use crate::render_graph::{
@@ -39,7 +39,7 @@ mod texture_readback;
 pub(in crate::runtime) use result_write::zero_camera_render_task_results;
 use result_write::{output_byte_count, write_camera_task_result, zero_task_result};
 
-static CAMERA_READBACK_FAILURE_LOG: LogThrottle = LogThrottle::new();
+static CAMERA_FAILURE_LOG: LogThrottle = LogThrottle::new();
 /// Color attachment format used for CPU camera readback tasks.
 const CAMERA_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Bytes per texel copied from the readback color target.
@@ -132,6 +132,16 @@ pub(super) enum CameraReadbackError {
     ReadbackBufferTooLarge { size: u64, max: u64 },
     #[error("CameraRenderTask output byte count overflow")]
     OutputByteCountOverflow,
+    #[error(
+        "CameraRenderTask result exceeds {max} bytes (required {required}, descriptor {actual})"
+    )]
+    ResultTooLarge {
+        required: usize,
+        actual: usize,
+        max: usize,
+    },
+    #[error(transparent)]
+    Budget(#[from] super::CaptureBudgetError),
     #[error("CameraRenderTask mapped readback is too small: need {required} bytes, got {actual}")]
     MappedReadbackTooSmall { required: usize, actual: usize },
     #[error(
@@ -191,6 +201,54 @@ struct CameraReadbackDrainStats {
     failed: u64,
 }
 
+/// Validated output shared by flat captures and the Camera360 projection pass.
+#[derive(Debug)]
+struct CameraOutputPlan {
+    extent: CameraTaskExtent,
+    format: CameraTaskOutputFormat,
+    allocation_bytes: u64,
+}
+
+fn plan_camera_output(
+    parameters: &CameraRenderParameters,
+    descriptor_length: i32,
+    limits: &GpuLimits,
+) -> Result<CameraOutputPlan, CameraReadbackError> {
+    let format = CameraTaskOutputFormat::from_texture_format(parameters.texture_format).ok_or(
+        CameraReadbackError::UnsupportedFormat(parameters.texture_format),
+    )?;
+    let extent = CameraTaskExtent::from_parameters(parameters)?;
+    result_write::validate_camera_result(extent, format, descriptor_length)?;
+    if !limits.texture_2d_fits(extent.width, extent.height) {
+        return Err(CameraReadbackError::ExtentExceedsLimit {
+            width: extent.width,
+            height: extent.height,
+            max: limits.max_texture_dimension_2d(),
+        });
+    }
+    let readback = LinearTextureReadbackPlan::new(
+        wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        RGBA8_BYTES_PER_PIXEL as u32,
+        limits.max_buffer_size(),
+    )?;
+    // Output color and depth, a padded GPU readback and a tight CPU RGBA copy.
+    // RGB24 results also use RGBA throughout rendering and readback.
+    let pixels = u64::from(extent.width) * u64::from(extent.height);
+    let allocation_bytes = pixels
+        .saturating_mul(2 * RGBA8_BYTES_PER_PIXEL as u64 + super::DEPTH_STENCIL_BYTES_PER_TEXEL)
+        .saturating_add(readback.buffer_size());
+    super::check_capture_budget(allocation_bytes)?;
+    Ok(CameraOutputPlan {
+        extent,
+        format,
+        allocation_bytes,
+    })
+}
+
 struct CameraTaskTargets {
     color_texture: Arc<wgpu::Texture>,
     color_view: Arc<wgpu::TextureView>,
@@ -201,15 +259,8 @@ struct CameraTaskTargets {
 }
 
 impl CameraTaskTargets {
-    fn create(gpu: &GpuContext, extent: CameraTaskExtent) -> Result<Self, CameraReadbackError> {
-        let max_dim = gpu.limits().max_texture_dimension_2d();
-        if extent.width > max_dim || extent.height > max_dim {
-            return Err(CameraReadbackError::ExtentExceedsLimit {
-                width: extent.width,
-                height: extent.height,
-                max: max_dim,
-            });
-        }
+    fn create(gpu: &GpuContext, output: &CameraOutputPlan) -> Self {
+        let extent = output.extent;
         let size = wgpu::Extent3d {
             width: extent.width,
             height: extent.height,
@@ -247,14 +298,14 @@ impl CameraTaskTargets {
             Arc::new(depth_texture.create_view(&wgpu::TextureViewDescriptor::default()));
         crate::profiling::note_resource_churn!(TextureView, "runtime::camera_task_depth_view");
 
-        Ok(Self {
+        Self {
             color_texture,
             color_view,
             depth_texture,
             depth_view,
             color_format: CAMERA_TASK_COLOR_FORMAT,
             extent,
-        })
+        }
     }
 
     fn to_offscreen_handles(&self) -> OffscreenTargetHandles {
@@ -331,7 +382,7 @@ impl RendererRuntime {
                 Ok(()) => stats.completed = stats.completed.saturating_add(1),
                 Err(error) => {
                     stats.failed = stats.failed.saturating_add(1);
-                    if let Some(occurrence) = CAMERA_READBACK_FAILURE_LOG.should_log(8, 64) {
+                    if let Some(occurrence) = CAMERA_FAILURE_LOG.should_log(4, 128) {
                         logger::warn!(
                             "CameraRenderTask readback failed for render_space_id={} task_index={task_index}: {error} occurrence={occurrence}",
                             task.render_space_id
@@ -427,19 +478,11 @@ where
         .parameters
         .as_ref()
         .ok_or(CameraReadbackError::MissingParameters)?;
-    let output_format = CameraTaskOutputFormat::from_texture_format(parameters.texture_format)
-        .ok_or(CameraReadbackError::UnsupportedFormat(
-            parameters.texture_format,
-        ))?;
-    let extent = CameraTaskExtent::from_parameters(parameters)?;
-    let required = output_byte_count(extent, output_format)?;
-    let actual = usize::try_from(task.result_data.length).unwrap_or(0);
-    if actual < required {
-        return Err(CameraReadbackError::ResultDescriptorTooSmall { required, actual });
-    }
+    let output = plan_camera_output(parameters, task.result_data.length, gpu.limits())?;
+    let extent = output.extent;
     let render_space_id = RenderSpaceId(task.render_space_id);
     active_camera_task_space(scene, task.render_space_id)?;
-    let targets = CameraTaskTargets::create(gpu, extent)?;
+    let targets = CameraTaskTargets::create(gpu, &output);
     let camera_world_matrix = camera_render_task_world_matrix(task.position, task.rotation);
     let host_camera = host_camera_frame_for_render_task(
         base_camera,
@@ -469,7 +512,7 @@ where
     Ok(PlannedCameraTask {
         plan,
         targets,
-        output_format,
+        output_format: output.format,
     })
 }
 

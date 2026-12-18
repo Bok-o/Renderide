@@ -25,19 +25,26 @@ pub(super) fn vertex_format_size(format: VertexAttributeFormat) -> i32 {
     }
 }
 
-/// Interleaved vertex stride from [`VertexAttributeDescriptor`] list (host order).
+/// Interleaved vertex stride in host order, or zero for invalid or overflowing attributes.
 pub fn compute_vertex_stride(attrs: &[VertexAttributeDescriptor]) -> i32 {
     attrs
         .iter()
-        .map(|a| vertex_format_size(a.format) * a.dimensions)
-        .sum()
+        .try_fold(0i32, |stride, a| {
+            let size = vertex_format_size(a.format).checked_mul(a.dimensions)?;
+            if size < 0 {
+                return None;
+            }
+            stride.checked_add(size)
+        })
+        .unwrap_or(0)
 }
 
 /// Total index count from submeshes (`max(index_start + index_count)`).
 pub fn compute_index_count(submeshes: &[SubmeshBufferDescriptor]) -> i32 {
     submeshes
         .iter()
-        .map(|s| s.index_start + s.index_count)
+        // An overflowing end already exceeds the buffer size limit even for u16 indices.
+        .map(|s| s.index_start.saturating_add(s.index_count))
         .max()
         .unwrap_or(0)
 }
@@ -87,23 +94,15 @@ fn compute_blendshape_data_length(
     vertex_count: i32,
 ) -> usize {
     let vertex_count = vertex_count.max(0) as usize;
-    let bytes_per_channel = 12 * vertex_count;
-    blendshape_buffers
+    let channels = blendshape_buffers
         .iter()
         .map(|d| {
-            let mut len = 0;
-            if d.data_flags.positions() {
-                len += bytes_per_channel;
-            }
-            if d.data_flags.normals() {
-                len += bytes_per_channel;
-            }
-            if d.data_flags.tangets() {
-                len += bytes_per_channel;
-            }
-            len
+            usize::from(d.data_flags.positions())
+                + usize::from(d.data_flags.normals())
+                + usize::from(d.data_flags.tangets())
         })
-        .sum()
+        .sum::<usize>();
+    channels.saturating_mul(12).saturating_mul(vertex_count)
 }
 
 /// Computes layout per `MeshBuffer.ComputeBufferLayout`.
@@ -130,21 +129,22 @@ pub fn compute_mesh_buffer_layout(
         .checked_mul(index_bytes)
         .ok_or("Mesh buffer size overflow")?;
     let index_buffer_start = vertex_size;
-    let bone_counts_start = index_buffer_start + index_buffer_length;
+    // Saturated offsets also fail the final MAX_BUFFER_SIZE check.
+    let bone_counts_start = index_buffer_start.saturating_add(index_buffer_length);
     let bone_counts_length = vertex_count;
-    let bone_weights_start = bone_counts_start + bone_counts_length;
+    let bone_weights_start = bone_counts_start.saturating_add(bone_counts_length);
     let bone_weights_length = bone_weight_count
         .checked_mul(8)
         .ok_or("Mesh buffer size overflow")?;
-    let bind_poses_start = bone_weights_start + bone_weights_length;
+    let bind_poses_start = bone_weights_start.saturating_add(bone_weights_length);
     let bind_poses_length = bone_count
         .checked_mul(64)
         .ok_or("Mesh buffer size overflow")?;
-    let blendshape_data_start = bind_poses_start + bind_poses_length;
+    let blendshape_data_start = bind_poses_start.saturating_add(bind_poses_length);
     let blendshape_data_length = blendshape_buffers.map_or(0, |b| {
         compute_blendshape_data_length(b, vertex_count as i32)
     });
-    let total_buffer_length = blendshape_data_start + blendshape_data_length;
+    let total_buffer_length = blendshape_data_start.saturating_add(blendshape_data_length);
 
     if total_buffer_length > MAX_BUFFER_SIZE {
         return Err("Mesh buffer size exceeds maximum allowed size of 2 GB.");

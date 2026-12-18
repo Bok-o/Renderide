@@ -103,6 +103,9 @@ impl RenderBackend {
             });
         self.frame_services
             .attach(device.as_ref(), queue.as_ref(), Arc::clone(&gpu_limits))?;
+        self.asset_transfers
+            .mesh_pool_mut()
+            .set_deformation_enabled(self.frame_services.mesh_preprocess_enabled());
         if headless {
             logger::info!("backend diagnostics HUD disabled for headless attach");
         } else {

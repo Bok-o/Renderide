@@ -291,12 +291,14 @@ impl RendererRuntime {
                         .push(*capture);
                 }
                 Err(error) => {
-                    logger::warn!(
-                        "OnChanges reflection probe capture could not start for render_space_id={} renderable_index={} unique_id={}: {error}",
-                        request.render_space_id,
-                        request.renderable_index,
-                        request.unique_id
-                    );
+                    if super::PROBE_FAILURE_LOG.should_log(4, 128).is_some() {
+                        logger::warn!(
+                            "OnChanges reflection probe capture could not start for render_space_id={} renderable_index={} unique_id={}: {error}",
+                            request.render_space_id,
+                            request.renderable_index,
+                            request.unique_id
+                        );
+                    }
                     completed_results.push(changed_probe_completion(
                         request.render_space_id,
                         request.unique_id,
@@ -412,11 +414,13 @@ impl RendererRuntime {
                     .active_realtime_reflection_probe_captures
                     .push(*capture),
                 Err(error) => {
-                    logger::debug!(
-                        "Realtime reflection probe capture could not start for render_space_id={} renderable_index={}: {error}",
-                        key.space_id.0,
-                        key.renderable_index
-                    );
+                    if super::PROBE_FAILURE_LOG.should_log(4, 128).is_some() {
+                        logger::warn!(
+                            "Realtime reflection probe capture could not start for render_space_id={} renderable_index={}: {error}",
+                            key.space_id.0,
+                            key.renderable_index
+                        );
+                    }
                 }
             }
         }
@@ -480,7 +484,7 @@ fn start_onchanges_reflection_probe_capture(
         ));
     }
     let extent = ProbeTaskExtent::from_size(probe.state.resolution)?;
-    let targets = create_probe_task_targets(gpu, extent)?;
+    let targets = create_probe_task_targets(gpu, extent, 0)?;
     Ok(OnChangesCaptureStart::Capture(Box::new(
         ActiveOnChangesReflectionProbeCapture {
             request,
@@ -534,7 +538,7 @@ fn start_realtime_reflection_probe_capture(
 ) -> Result<Box<ActiveRealtimeReflectionProbeCapture>, ReflectionProbeBakeError> {
     let state = realtime_capture_state(scene, key)?;
     let extent = ProbeTaskExtent::from_size(state.resolution)?;
-    let targets = create_probe_task_targets(gpu, extent)?;
+    let targets = create_probe_task_targets(gpu, extent, 0)?;
     Ok(Box::new(ActiveRealtimeReflectionProbeCapture {
         key,
         generation,

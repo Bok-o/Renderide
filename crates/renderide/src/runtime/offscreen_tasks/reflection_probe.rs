@@ -52,7 +52,7 @@ use super::submit_completion::QueuedReflectionProbeRenderTask;
 const RGBA16F_BYTES_PER_PIXEL: usize = 8;
 const RGBA8_BYTES_PER_PIXEL: usize = 4;
 const PROBE_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-static PROBE_READBACK_FAILURE_LOG: LogThrottle = LogThrottle::new();
+static PROBE_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProbeOutputFormat {
@@ -160,6 +160,10 @@ enum ReflectionProbeBakeError {
         "ReflectionProbeRenderTask result shared-memory descriptor is too small: need {required} bytes, got {actual}"
     )]
     ResultDescriptorTooSmall { required: usize, actual: usize },
+    #[error("ReflectionProbeRenderTask result descriptor {actual} bytes exceeds {max}")]
+    ResultDescriptorTooLarge { actual: i32, max: i32 },
+    #[error(transparent)]
+    Budget(#[from] super::CaptureBudgetError),
     #[error("ReflectionProbeRenderTask byte count overflow")]
     OutputByteCountOverflow,
     #[error(
@@ -191,6 +195,7 @@ type ProbeTaskTargets = CubeCaptureTargets;
 impl From<CubeCaptureTargetError> for ReflectionProbeBakeError {
     fn from(error: CubeCaptureTargetError) -> Self {
         match error {
+            CubeCaptureTargetError::Budget(error) => Self::Budget(error),
             CubeCaptureTargetError::SizeExceedsLimit { size, max } => {
                 Self::SizeExceedsLimit { size, max }
             }
@@ -204,6 +209,7 @@ impl From<CubeCaptureTargetError> for ReflectionProbeBakeError {
 fn create_probe_task_targets(
     gpu: &GpuContext,
     extent: ProbeTaskExtent,
+    readback_bytes: u64,
 ) -> Result<ProbeTaskTargets, ReflectionProbeBakeError> {
     CubeCaptureTargets::create(
         gpu,
@@ -213,6 +219,8 @@ fn create_probe_task_targets(
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
+        // Both the mapped GPU buffer and its owned CPU copy are live during readback.
+        readback_bytes.saturating_mul(2),
         "renderide-reflection-probe-task-cube",
     )
     .map_err(Into::into)
@@ -391,7 +399,7 @@ impl RendererRuntime {
                         }
                         Err(error) => {
                             failed = failed.saturating_add(1);
-                            if let Some(occurrence) = PROBE_READBACK_FAILURE_LOG.should_log(8, 64) {
+                            if let Some(occurrence) = PROBE_FAILURE_LOG.should_log(4, 128) {
                                 logger::warn!(
                                     "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error} occurrence={occurrence}",
                                     queued.render_space_id.0,
@@ -503,7 +511,7 @@ where
         .ok_or(ReflectionProbeBakeError::MissingProbeTransform(
             probe.transform_id,
         ))?;
-    let targets = create_probe_task_targets(gpu, extent)?;
+    let targets = create_probe_task_targets(gpu, extent, readback_layout.buffer_size)?;
     let filter = draw_filter_from_reflection_probe_task(task, &probe.state);
     let probe_position = probe_world.col(3).truncate();
     let plans = ProbeCubeFace::ALL

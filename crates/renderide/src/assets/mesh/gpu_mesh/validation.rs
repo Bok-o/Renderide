@@ -9,7 +9,8 @@ use super::super::layout::{
 use super::fingerprint::mesh_layout_fingerprint;
 use super::{GpuMesh, upload::MeshGpuUploadContext};
 
-/// Computes [`MeshBufferLayout`] from [`MeshUploadData`] and validates bone region lengths.
+/// Computes the packed layout for host and generated meshes. Only host uploads have a
+/// contiguous payload, so the host task checks its length on both cache hits and misses.
 pub fn compute_and_validate_mesh_layout(data: &MeshUploadData) -> Option<MeshBufferLayout> {
     profiling::scope!("asset::mesh_compute_layout");
     if data.buffer.length <= 0 {
@@ -17,12 +18,11 @@ pub fn compute_and_validate_mesh_layout(data: &MeshUploadData) -> Option<MeshBuf
     }
     let vertex_stride = compute_vertex_stride(&data.vertex_attributes);
     if vertex_stride <= 0 {
-        logger::error!("mesh {}: invalid vertex stride", data.asset_id);
         return None;
     }
     let index_count = compute_index_count(&data.submeshes);
     let index_bytes = index_bytes_per_element(data.index_buffer_format);
-    let layout = match compute_mesh_buffer_layout(
+    let layout = compute_mesh_buffer_layout(
         vertex_stride,
         data.vertex_count,
         index_count,
@@ -30,22 +30,14 @@ pub fn compute_and_validate_mesh_layout(data: &MeshUploadData) -> Option<MeshBuf
         data.bone_count,
         data.bone_weight_count,
         Some(&data.blendshape_buffers),
-    ) {
-        Ok(l) => l,
-        Err(e) => {
-            logger::error!("mesh {}: layout error: {}", data.asset_id, e);
-            return None;
-        }
-    };
+    )
+    .ok()?;
 
-    let expected_bone_weights_len = (data.bone_weight_count.max(0) * 8) as usize;
-    let expected_bind_poses_len = (data.bone_count.max(0) * 64) as usize;
-    if layout.bone_weights_length != expected_bone_weights_len {
-        logger::error!("mesh {}: bone_weights layout mismatch", data.asset_id);
-        return None;
-    }
-    if layout.bind_poses_length != expected_bind_poses_len {
-        logger::error!("mesh {}: bind poses layout mismatch", data.asset_id);
+    let expected_bone_weights_len = (data.bone_weight_count.max(0) as usize).checked_mul(8)?;
+    let expected_bind_poses_len = (data.bone_count.max(0) as usize).checked_mul(64)?;
+    if layout.bone_weights_length != expected_bone_weights_len
+        || layout.bind_poses_length != expected_bind_poses_len
+    {
         return None;
     }
     Some(layout)

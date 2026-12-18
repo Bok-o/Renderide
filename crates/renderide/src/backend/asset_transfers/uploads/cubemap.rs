@@ -13,12 +13,12 @@ use super::super::integrator::{AssetTask, RetiredAssetResource};
 use super::super::pending::PendingTextureUpload;
 use super::PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD;
 use super::allocations::flush_pending_cubemap_allocations;
-use super::texture_common::{TextureUploadAdmission, admit_texture_upload_data};
+use super::texture_common::{
+    TextureUploadAdmission, admit_texture_upload_data, warn_rejected_upload,
+};
 
-enum CubemapUploadEnqueueResult {
-    Enqueued,
-    Defer(SetCubemapData),
-    QueueFull { asset_id: i32 },
+fn complete_cubemap_upload(ipc: Option<&mut DualQueueIpc>, asset_id: i32) {
+    send_cubemap_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
 }
 
 fn send_cubemap_result(
@@ -100,6 +100,7 @@ pub fn on_set_cubemap_format(
         GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
     else {
         logger::warn!("cubemap {id}: SetCubemapFormat rejected (bad size or device)");
+        discard_cubemap_storage(queue, id, ipc.as_deref_mut());
         send_cubemap_result(
             ipc.as_deref_mut(),
             id,
@@ -151,8 +152,17 @@ pub fn on_set_cubemap_data(
     _shm: Option<&mut SharedMemoryAccessor>,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    let Some(d) = admit_texture_upload_data(TextureUploadAdmission {
-        asset_id: d.asset_id,
+    submit_cubemap_upload(queue, d, ipc);
+}
+
+fn submit_cubemap_upload(
+    queue: &mut AssetTransferQueue,
+    d: SetCubemapData,
+    mut ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    let asset_id = d.asset_id;
+    let admission = admit_texture_upload_data(TextureUploadAdmission {
+        asset_id,
         payload_len: d.data.length,
         data: d,
         kind: "cubemap",
@@ -164,10 +174,12 @@ pub fn on_set_cubemap_data(
         push_pending: push_pending_cubemap_upload,
         has_resident: |queue, id| queue.pools.cubemap_pool.get(id).is_some(),
         flush_allocations: flush_pending_cubemap_allocations,
-    }) else {
-        return;
+    });
+    let Some(d) =
+        admission.ready_or_acknowledge(|| complete_cubemap_upload(ipc.as_deref_mut(), asset_id))
+    else {
+        return false;
     };
-    let asset_id = d.asset_id;
     logger::trace!(
         "cubemap_upload enqueue asset_id={} payload_bytes={} high_priority={}",
         asset_id,
@@ -175,8 +187,12 @@ pub fn on_set_cubemap_data(
         d.high_priority,
     );
 
-    let enqueue_result = enqueue_cubemap_upload_task(queue, d);
-    handle_live_cubemap_upload_enqueue_result(queue, enqueue_result, ipc);
+    if let Err(reason) = enqueue_cubemap_upload_task(queue, d) {
+        warn_rejected_upload("cubemap", asset_id, reason);
+        complete_cubemap_upload(ipc, asset_id);
+        return false;
+    }
+    true
 }
 
 /// Replay pending cubemap data after GPU attach.
@@ -188,24 +204,33 @@ pub fn try_cubemap_upload_with_device(
     _consume_texture_upload_budget: bool,
 ) {
     if pending_cubemap_upload_is_stale(queue, &pending) {
-        logger::trace!(
-            "cubemap {}: dropped stale deferred upload generation {:?}",
-            pending.data.asset_id,
-            pending.generation
-        );
+        warn_rejected_upload("cubemap", pending.data.asset_id, "stale upload generation");
+        complete_cubemap_upload(ipc, pending.data.asset_id);
         return;
     }
-    let enqueue_result = enqueue_cubemap_upload_task(queue, pending.data.clone());
-    handle_replayed_cubemap_upload_enqueue_result(queue, pending, enqueue_result, ipc);
+    submit_cubemap_upload(queue, pending.data, ipc);
 }
 
 /// Remove a cubemap asset from CPU tables and the pool.
-pub fn on_unload_cubemap(queue: &mut AssetTransferQueue, u: UnloadCubemap) {
+pub fn on_unload_cubemap(
+    queue: &mut AssetTransferQueue,
+    u: UnloadCubemap,
+    ipc: Option<&mut DualQueueIpc>,
+) {
     let id = u.asset_id;
     queue.catalogs.cubemap_formats.remove(&id);
     queue.catalogs.cubemap_properties.remove(&id);
     queue.invalidate_cubemap_upload_generation(id);
-    remove_pending_cubemap_uploads_for_asset(queue, id);
+    discard_cubemap_storage(queue, id, ipc);
+}
+
+// A rejected replacement format cannot safely receive uploads into the old allocation.
+fn discard_cubemap_storage(
+    queue: &mut AssetTransferQueue,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) {
+    remove_pending_cubemap_uploads_for_asset(queue, id, ipc);
     if let Some(cubemap) = queue.pools.cubemap_pool.take(id) {
         queue
             .integrator_mut()
@@ -216,98 +241,24 @@ pub fn on_unload_cubemap(queue: &mut AssetTransferQueue, u: UnloadCubemap) {
 fn enqueue_cubemap_upload_task(
     queue: &mut AssetTransferQueue,
     d: SetCubemapData,
-) -> CubemapUploadEnqueueResult {
+) -> Result<(), &'static str> {
     let id = d.asset_id;
     let Some(fmt) = queue.catalogs.cubemap_formats.get(&id).cloned() else {
-        logger::warn!("cubemap {id}: missing format");
-        return CubemapUploadEnqueueResult::Defer(d);
+        return Err("missing format");
     };
     let Some(wgpu_fmt) = queue.pools.cubemap_pool.get(id).map(|t| t.wgpu_format) else {
-        logger::warn!("cubemap {id}: missing GPU texture");
-        return CubemapUploadEnqueueResult::Defer(d);
+        return Err("missing GPU texture");
     };
     let Some(generation) = queue.current_cubemap_upload_generation(id) else {
-        logger::warn!("cubemap {id}: missing upload generation");
-        return CubemapUploadEnqueueResult::Defer(d);
+        return Err("missing upload generation");
     };
     let high = d.high_priority;
     let task = AssetTask::Cubemap(CubemapUploadTask::new(d, fmt, wgpu_fmt, generation));
     if queue.integrator_mut().enqueue(task, high) {
-        CubemapUploadEnqueueResult::Enqueued
+        Ok(())
     } else {
-        CubemapUploadEnqueueResult::QueueFull { asset_id: id }
+        Err("asset integrator full")
     }
-}
-
-fn handle_live_cubemap_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    result: CubemapUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) {
-    match result {
-        CubemapUploadEnqueueResult::Enqueued => {}
-        CubemapUploadEnqueueResult::Defer(data) => {
-            retain_deferred_cubemap_upload(queue, data, "live enqueue prerequisites changed");
-        }
-        CubemapUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "cubemap {asset_id}: rejected data upload because asset integrator is full"
-            );
-            send_cubemap_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-        }
-    }
-}
-
-fn handle_replayed_cubemap_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetCubemapData>,
-    result: CubemapUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) -> bool {
-    match result {
-        CubemapUploadEnqueueResult::Enqueued => true,
-        CubemapUploadEnqueueResult::Defer(_data) => {
-            retain_deferred_cubemap_upload_record(queue, pending, "replay prerequisites changed");
-            false
-        }
-        CubemapUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "cubemap {asset_id}: dropping replayed upload because asset integrator is full"
-            );
-            send_cubemap_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-            false
-        }
-    }
-}
-
-fn retain_deferred_cubemap_upload(
-    queue: &mut AssetTransferQueue,
-    data: SetCubemapData,
-    reason: &'static str,
-) -> bool {
-    let generation = queue.current_cubemap_upload_generation(data.asset_id);
-    retain_deferred_cubemap_upload_record(
-        queue,
-        PendingTextureUpload::new(data, generation),
-        reason,
-    )
-}
-
-fn retain_deferred_cubemap_upload_record(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetCubemapData>,
-    reason: &'static str,
-) -> bool {
-    if queue.pending.pending_cubemap_uploads.len() >= PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD {
-        logger::warn!(
-            "cubemap {}: dropping deferred upload because pending queue reached cap {} ({reason})",
-            pending.data.asset_id,
-            PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD
-        );
-        return false;
-    }
-    queue.pending.pending_cubemap_uploads.push_back(pending);
-    true
 }
 
 fn replay_pending_cubemap_uploads_for_asset(
@@ -323,39 +274,41 @@ fn replay_pending_cubemap_uploads_for_asset(
         if pending_upload.data.asset_id == asset_id {
             if pending_cubemap_upload_is_stale(queue, &pending_upload) {
                 dropped_stale += 1;
-            } else {
-                let enqueue_result =
-                    enqueue_cubemap_upload_task(queue, pending_upload.data.clone());
-                if handle_replayed_cubemap_upload_enqueue_result(
-                    queue,
-                    pending_upload,
-                    enqueue_result,
-                    ipc.as_deref_mut(),
-                ) {
-                    replayed += 1;
-                }
+                complete_cubemap_upload(ipc.as_deref_mut(), asset_id);
+            } else if submit_cubemap_upload(queue, pending_upload.data, ipc.as_deref_mut()) {
+                replayed += 1;
             }
         } else {
-            retain_deferred_cubemap_upload_record(queue, pending_upload, "unrelated replay");
+            queue
+                .pending
+                .pending_cubemap_uploads
+                .push_back(pending_upload);
         }
     }
     if replayed > 0 {
         logger::debug!("cubemap {asset_id}: replayed {replayed} deferred data upload(s)");
     }
     if dropped_stale > 0 {
-        logger::debug!("cubemap {asset_id}: dropped {dropped_stale} stale deferred upload(s)");
+        warn_rejected_upload("cubemap", asset_id, "stale deferred uploads");
     }
 }
 
-fn remove_pending_cubemap_uploads_for_asset(queue: &mut AssetTransferQueue, asset_id: i32) {
+fn remove_pending_cubemap_uploads_for_asset(
+    queue: &mut AssetTransferQueue,
+    asset_id: i32,
+    mut ipc: Option<&mut DualQueueIpc>,
+) {
     let pending_before = queue.pending.pending_cubemap_uploads.len();
     queue
         .pending
         .pending_cubemap_uploads
         .retain(|upload| upload.data.asset_id != asset_id);
     let removed = pending_before.saturating_sub(queue.pending.pending_cubemap_uploads.len());
+    for _ in 0..removed {
+        complete_cubemap_upload(ipc.as_deref_mut(), asset_id);
+    }
     if removed > 0 {
-        logger::debug!("cubemap {asset_id}: removed {removed} deferred upload(s) on unload");
+        logger::debug!("cubemap {asset_id}: removed {removed} deferred upload(s)");
     }
 }
 

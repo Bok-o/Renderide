@@ -129,6 +129,15 @@ pub(super) struct MeshDeformRecordStats {
 }
 
 impl MeshDeformRecordStats {
+    /// Blend copies alone leave the final arena unwritten when skinning is required.
+    fn produced_output(&self, needs_skin: bool) -> bool {
+        if needs_skin {
+            self.skin_dispatches > 0
+        } else {
+            self.copy_ops > 0 || self.blend_dispatches > 0
+        }
+    }
+
     /// Adds `other` into this stats packet with saturating arithmetic.
     pub fn add(&mut self, other: Self) {
         self.compute_passes = self.compute_passes.saturating_add(other.compute_passes);
@@ -146,6 +155,7 @@ impl MeshDeformRecordStats {
 }
 
 /// Result of planning one deform work item.
+#[derive(Default)]
 pub(super) struct MeshDeformRecordResult {
     /// Stats emitted while planning this item.
     pub stats: MeshDeformRecordStats,
@@ -169,20 +179,14 @@ where
         inputs.blend_weights,
         gpu.gpu_limits,
     ) else {
-        return MeshDeformRecordResult {
-            stats: MeshDeformRecordStats::default(),
-            signature_to_store: None,
-        };
+        return MeshDeformRecordResult::default();
     };
 
     let blend_then_skin = deform_guard.needs_blend && deform_guard.needs_skin;
     let mut stats = MeshDeformRecordStats::default();
     let prepared_palette_len = if deform_guard.needs_skin {
         let Some(palette_len) = prepared_skinning_palette_len(gpu, &inputs) else {
-            return MeshDeformRecordResult {
-                stats,
-                signature_to_store: None,
-            };
+            return MeshDeformRecordResult::default();
         };
         Some(palette_len)
     } else {
@@ -211,7 +215,7 @@ where
     }
 
     if deform_guard.needs_blend {
-        stats.add(record_blendshape_deform(
+        let Some(blend_stats) = record_blendshape_deform(
             gpu,
             inputs.mesh,
             inputs.blend_weights,
@@ -225,16 +229,13 @@ where
                 temp_arena: inputs.temp_arena,
                 blend_then_skin,
             },
-        ));
+        ) else {
+            return MeshDeformRecordResult::default();
+        };
+        stats.add(blend_stats);
     }
 
-    if deform_guard.needs_skin {
-        let Some(prepared_palette_len) = prepared_palette_len else {
-            return MeshDeformRecordResult {
-                stats,
-                signature_to_store: None,
-            };
-        };
+    if let Some(prepared_palette_len) = prepared_palette_len {
         copy_preplanned_skinning_palette(gpu, inputs.prepared_skinning_palette_bytes);
         stats.add(record_skinning_deform(
             gpu,
@@ -255,10 +256,11 @@ where
             &mut batch.skinning_jobs,
         ));
     }
-    let planned_any = stats.copy_ops > 0 || stats.blend_dispatches > 0 || stats.skin_dispatches > 0;
     MeshDeformRecordResult {
         stats,
-        signature_to_store: planned_any.then_some(signature),
+        signature_to_store: stats
+            .produced_output(deform_guard.needs_skin)
+            .then_some(signature),
     }
 }
 
@@ -324,6 +326,30 @@ struct DeformValidate {
     skin_wg: u32,
 }
 
+/// Shader indices and dynamic uniform offsets are 32-bit, even on a larger device.
+fn checked_offset(value: u64, label: &str) -> Option<u32> {
+    static REJECTED: crate::log_throttle::LogThrottle = crate::log_throttle::LogThrottle::new();
+    let offset = u32::try_from(value).ok();
+    if offset.is_none() && REJECTED.should_log(1, 300).is_some() {
+        logger::warn!("mesh deform: skipping dispatch, {label} offset {value} exceeds u32");
+    }
+    offset
+}
+
+fn dispatch_fits(limits: &GpuLimits, wg: u32, label: &str) -> bool {
+    if limits.compute_dispatch_fits(wg, 1, 1) {
+        return true;
+    }
+    static REJECTED: crate::log_throttle::LogThrottle = crate::log_throttle::LogThrottle::new();
+    if REJECTED.should_log(1, 300).is_some() {
+        logger::warn!(
+            "mesh deform: {label} dispatch {wg}x1x1 exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension()
+        );
+    }
+    false
+}
+
 /// Returns `None` when there is no deform work or dispatch would exceed GPU limits.
 fn validate_deform_preconditions(
     mesh: &MeshDeformSnapshot,
@@ -357,12 +383,7 @@ fn validate_deform_preconditions(
     }
 
     let skin_wg = workgroup_count(vc);
-    if needs_skin && !gpu_limits.compute_dispatch_fits(skin_wg, 1, 1) {
-        logger::warn!(
-            "mesh deform: skinning dispatch {}x1x1 exceeds max_compute_workgroups_per_dimension ({})",
-            skin_wg,
-            gpu_limits.max_compute_workgroups_per_dimension()
-        );
+    if needs_skin && !dispatch_fits(gpu_limits, skin_wg, "skinning") {
         return None;
     }
 
@@ -427,6 +448,26 @@ pub(super) fn workgroup_count(count: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_offsets_reject_truncation() {
+        let last = u64::from(u32::MAX);
+        assert_eq!(checked_offset(last, "params"), Some(u32::MAX));
+        assert_eq!(checked_offset(last + 1, "params"), None);
+    }
+
+    #[test]
+    fn failed_skinning_cannot_publish_intermediate_blend_outputs() {
+        let mut stats = MeshDeformRecordStats {
+            copy_ops: 1,
+            blend_dispatches: 2,
+            ..Default::default()
+        };
+        assert!(stats.produced_output(false));
+        assert!(!stats.produced_output(true));
+        stats.skin_dispatches = 1;
+        assert!(stats.produced_output(true));
+    }
 
     fn test_entry_need() -> EntryNeed {
         EntryNeed {

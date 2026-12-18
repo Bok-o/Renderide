@@ -1,6 +1,7 @@
 //! Runtime-owned IPC scratch and counters.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use hashbrown::HashMap;
 
@@ -9,6 +10,7 @@ use crate::ipc::TimedRendererCommand;
 use crate::shared::{RendererCommand, SetWindowIcon};
 
 const DEFERRED_PRE_FINALIZE_WARN_THRESHOLD: usize = 1024;
+const FINALIZE_WAIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PENDING_WINDOW_ICON_REQUESTS: usize = 8;
 
 /// IPC scratch state that is not part of transport ownership.
@@ -16,6 +18,10 @@ pub(in crate::runtime) struct RuntimeIpcState {
     /// In-flight shader uploads whose resolution is running on the rayon pool.
     pub(in crate::runtime) pending_shader_resolutions:
         Vec<crate::runtime::ipc::shader_material::PendingShaderResolution>,
+    /// Start of the host finalization wait, independent of progress and keepalive traffic.
+    pub(in crate::runtime) init_received_at: Option<Instant>,
+    /// Time of the most recent wait warning in this handshake.
+    last_finalize_wait_warning_at: Option<Instant>,
     /// Host commands received after init data but before init finalization.
     deferred_pre_finalize_commands: VecDeque<TimedRendererCommand>,
     /// Host window-icon requests waiting for the app driver to apply them to the winit window.
@@ -54,20 +60,20 @@ impl RuntimeIpcState {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             pending_shader_resolutions: Vec::new(),
+            init_received_at: None,
+            last_finalize_wait_warning_at: None,
             deferred_pre_finalize_commands: VecDeque::new(),
             pending_window_icon_requests: VecDeque::new(),
             unhandled_ipc_command_counts: HashMap::new(),
         }
     }
 
-    /// Defers a host command received before init finalization.
+    /// Preserve every command for ordered replay, even during large cold starts.
     pub(in crate::runtime) fn defer_pre_finalize_command(&mut self, cmd: TimedRendererCommand) {
         self.deferred_pre_finalize_commands.push_back(cmd);
         let count = self.deferred_pre_finalize_commands.len();
-        if count == DEFERRED_PRE_FINALIZE_WARN_THRESHOLD
-            || (count > DEFERRED_PRE_FINALIZE_WARN_THRESHOLD
-                && (count - DEFERRED_PRE_FINALIZE_WARN_THRESHOLD)
-                    .is_multiple_of(DEFERRED_PRE_FINALIZE_WARN_THRESHOLD))
+        if count.is_multiple_of(DEFERRED_PRE_FINALIZE_WARN_THRESHOLD)
+            && logger::enabled(logger::LogLevel::Warn)
         {
             let mix = summarize_renderer_command_mix(
                 self.deferred_pre_finalize_commands
@@ -80,10 +86,29 @@ impl RuntimeIpcState {
         }
     }
 
-    /// Drains deferred pre-finalize commands in host arrival order.
+    /// Return elapsed time and backlog at most once per minute, including on idle polls.
+    pub(in crate::runtime) fn finalize_wait_warning(
+        &mut self,
+        now: Instant,
+    ) -> Option<(Duration, usize)> {
+        let start = self.init_received_at?;
+        let previous = self.last_finalize_wait_warning_at.unwrap_or(start);
+        if now.saturating_duration_since(previous) < FINALIZE_WAIT_WARNING_INTERVAL {
+            return None;
+        }
+        self.last_finalize_wait_warning_at = Some(now);
+        Some((
+            now.duration_since(start),
+            self.deferred_pre_finalize_commands.len(),
+        ))
+    }
+
+    /// Ends the finalization wait and drains deferred commands in host arrival order.
     pub(in crate::runtime) fn take_deferred_pre_finalize_commands(
         &mut self,
     ) -> VecDeque<TimedRendererCommand> {
+        self.init_received_at = None;
+        self.last_finalize_wait_warning_at = None;
         std::mem::take(&mut self.deferred_pre_finalize_commands)
     }
 
@@ -137,6 +162,8 @@ impl RuntimeIpcState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::RuntimeIpcState;
     use crate::ipc::TimedRendererCommand;
     use crate::shared::{KeepAlive, QualityConfig, RendererCommand};
@@ -154,6 +181,56 @@ mod tests {
         state.record_unhandled_renderer_command("Bar");
 
         assert_eq!(state.unhandled_command_event_total(), 3);
+    }
+
+    #[test]
+    fn deferred_queue_preserves_every_command_across_multiple_warning_thresholds() {
+        let mut state = RuntimeIpcState::new();
+        let count = 3 * super::DEFERRED_PRE_FINALIZE_WARN_THRESHOLD + 1;
+        for index in 0..count {
+            state.defer_pre_finalize_command(timed(RendererCommand::QualityConfig(
+                QualityConfig {
+                    per_pixel_lights: index as i32,
+                    ..Default::default()
+                },
+            )));
+        }
+        let drained = state.take_deferred_pre_finalize_commands();
+        assert_eq!(drained.len(), count);
+        for (index, timed) in drained.into_iter().enumerate() {
+            let RendererCommand::QualityConfig(config) = timed.command else {
+                panic!("expected deferred quality config");
+            };
+            assert_eq!(config.per_pixel_lights, index as i32);
+        }
+    }
+
+    #[test]
+    fn finalize_wait_warnings_are_spaced_from_the_previous_poll_that_warned() {
+        let mut state = RuntimeIpcState::new();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        state.init_received_at = Some(start);
+        assert_eq!(state.finalize_wait_warning(at(59)), None);
+        assert_eq!(
+            state.finalize_wait_warning(at(60)),
+            Some((Duration::from_secs(60), 0))
+        );
+        assert_eq!(state.finalize_wait_warning(at(119)), None);
+        state.defer_pre_finalize_command(timed(RendererCommand::QualityConfig(
+            QualityConfig::default(),
+        )));
+        assert_eq!(
+            state.finalize_wait_warning(at(177)),
+            Some((Duration::from_secs(177), 1))
+        );
+        assert_eq!(state.finalize_wait_warning(at(180)), None);
+        assert_eq!(
+            state.finalize_wait_warning(at(237)),
+            Some((Duration::from_secs(237), 1))
+        );
+        assert_eq!(state.take_deferred_pre_finalize_commands().len(), 1);
+        assert_eq!(state.finalize_wait_warning(at(300)), None);
     }
 
     #[test]
