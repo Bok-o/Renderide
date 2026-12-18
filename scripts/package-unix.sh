@@ -14,9 +14,19 @@ case "$(uname -m)" in
 esac
 
 target=${CARGO_TARGET_DIR:-target}
+src="$target/release"
+# Xcode provides both Mac architectures. Cargo nests explicit target builds
+# under the target triple, even when it matches the host.
+if [[ -n ${CARGO_BUILD_TARGET:-} ]]; then
+    case "$os:$CARGO_BUILD_TARGET" in
+        macos:aarch64-apple-darwin|linux:aarch64-unknown-linux-gnu) arch=aarch64 ;;
+        macos:x86_64-apple-darwin|linux:x86_64-unknown-linux-gnu) arch=x86_64 ;;
+        *) echo "Unsupported package target: $CARGO_BUILD_TARGET" >&2; exit 1 ;;
+    esac
+    src="$target/$CARGO_BUILD_TARGET/release"
+fi
 cargo build --release --locked --no-default-features --target-dir "$target" \
     -p renderide --bin renderide-renderer -p bootstrapper --bin renderide
-src="$target/release"
 name="renderide-$os-$arch"
 mkdir -p "$target/packages"
 stage=$(mktemp -d "$target/packages/stage.XXXXXXXX")

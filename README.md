@@ -130,7 +130,7 @@ Renderide runs the Resonite Host from the Windows depot and renders natively thr
    ./renderide -Screen --resonite-dir "$HOME/Games/ResoniteWindows"
    ```
 
-The workflow builds unsigned development archives. A working desktop session does not verify OpenXR support on the same machine.
+To package for Apple silicon from an Intel Mac, first run `rustup target add aarch64-apple-darwin`, then `CARGO_BUILD_TARGET=aarch64-apple-darwin bash scripts/package-unix.sh`. Test the resulting archive on Apple silicon. The workflow builds unsigned development archives. A working desktop session does not verify OpenXR support on the same machine.
 
 Leave `RENDERIDE_INTERPROCESS_DIR` unset unless every participating Renderide and Host process is configured to the same path. For host-limited framerates, Resonite's forced separation setting can improve throughput, but it is not required for startup.
 

@@ -19,6 +19,7 @@ jobs:
           ${{ fromJSON(
             github.ref_name == 'build/desktop/linux' && '["ubuntu-24.04","ubuntu-24.04-arm"]' ||
             github.ref_name == 'build/desktop/macos-arm64' && '["macos-26"]' ||
+            github.ref_name == 'build/desktop/macos-cross' && '["macos-15-intel"]' ||
             github.ref_name == 'build/desktop/macos-intel' && '["macos-15-intel"]' ||
             github.ref_name == 'build/desktop/macos' && '["macos-26","macos-15-intel"]' ||
             '["ubuntu-24.04","ubuntu-24.04-arm","macos-26","macos-15-intel"]') }}
@@ -53,7 +54,12 @@ jobs:
           cache-bin: "false"
           cache-on-failure: true
       - name: Build and package
-        run: bash scripts/package-unix.sh
+        run: |
+          if [[ $GITHUB_REF_NAME == build/desktop/macos-cross ]]; then
+            export CARGO_BUILD_TARGET=aarch64-apple-darwin
+            rustup target add "$CARGO_BUILD_TARGET"
+          fi
+          bash scripts/package-unix.sh
       - name: Check extracted files and native host startup
         run: |
           tar -xzf target/packages/renderide-*.tar.gz -C "$RUNNER_TEMP"
@@ -61,12 +67,19 @@ jobs:
           test -x renderide
           test -x renderide-renderer
           file renderide renderide-renderer
-          python3 "$GITHUB_WORKSPACE/scripts/ci/check-unix-launch.py" ./renderide
+          if [[ $GITHUB_REF_NAME == build/desktop/macos-cross ]]; then
+            for binary in renderide renderide-renderer libRenderideIPC.dylib libopenxr_loader.dylib; do
+              lipo -verify_arch arm64 "$binary"
+            done
+          else
+            python3 "$GITHUB_WORKSPACE/scripts/ci/check-unix-launch.py" ./renderide
+          fi
       - name: Test launcher and IPC
+        if: github.ref_name != 'build/desktop/macos-cross'
         run: cargo test --release --locked -p bootstrapper -p interprocess -p renderide-shared
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: renderide-${{ matrix.runner }}
+          name: renderide-${{ github.ref_name == 'build/desktop/macos-cross' && 'macos-arm64-cross' || matrix.runner }}
           path: target/packages/*.tar.gz
           if-no-files-found: error
           compression-level: 0
