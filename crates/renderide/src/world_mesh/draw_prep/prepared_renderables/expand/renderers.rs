@@ -267,12 +267,15 @@ pub(super) fn try_expand_one_renderer<S>(
         return;
     }
 
-    let world_space_deformed = skinned_renderer.is_some_and(|sk| {
-        mesh.supports_world_space_skin_deform(Some(sk.bone_transform_indices.as_slice()))
-    });
-    let blendshape_deformed = mesh.supports_active_blendshape_deform(&base.blend_shape_weights);
+    let can_deform = ctx.mesh_pool.deformation_enabled();
+    let world_space_deformed = can_deform
+        && skinned_renderer.is_some_and(|sk| {
+            mesh.supports_world_space_skin_deform(Some(sk.bone_transform_indices.as_slice()))
+        });
+    let blendshape_deformed =
+        can_deform && mesh.supports_active_blendshape_deform(&base.blend_shape_weights);
     let tangent_blendshape_deform_active =
-        mesh.supports_active_tangent_blendshape_deform(&base.blend_shape_weights);
+        can_deform && mesh.supports_active_tangent_blendshape_deform(&base.blend_shape_weights);
 
     let cull_geometry =
         precompute_cull_geometry(ctx, mesh, skinned, skinned_renderer, base.node_id);

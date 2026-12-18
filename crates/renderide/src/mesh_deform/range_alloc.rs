@@ -1,4 +1,4 @@
-//! First-fit byte-range allocator for GPU arena suballocation (GPU skin cache).
+//! First-fit byte-range allocator for GPU skin and material uniform arenas.
 //!
 //! Free ranges are kept sorted by offset; adjacent free ranges are merged on [`RangeAllocator::free`].
 
@@ -98,13 +98,22 @@ impl RangeAllocator {
 
     /// Returns a free range to the allocator and merges with adjacent free holes.
     pub fn free(&mut self, range: Range) {
-        if range.len_bytes == 0 {
+        self.free_many([range]);
+    }
+
+    /// Coalesces all ranges released by one purge in a single pass.
+    pub(crate) fn free_many(&mut self, ranges: impl IntoIterator<Item = Range>) {
+        let before = self.free.len();
+        for range in ranges {
+            if range.len_bytes != 0 {
+                debug_assert!(range.offset_bytes.saturating_add(range.len_bytes) <= self.capacity);
+                self.free.push(range);
+            }
+        }
+        if self.free.len() == before {
             return;
         }
-        let end = range.offset_bytes.saturating_add(range.len_bytes);
-        debug_assert!(end <= self.capacity);
-        self.free.push(range);
-        self.free.sort_by_key(|r| r.offset_bytes);
+        self.free.sort_unstable_by_key(|r| r.offset_bytes);
         self.merge_adjacent();
         debug_assert!(self.debug_free_invariant());
     }
@@ -128,21 +137,15 @@ impl RangeAllocator {
     }
 
     fn merge_adjacent(&mut self) {
-        if self.free.len() < 2 {
-            return;
-        }
-        let mut merged: Vec<Range> = Vec::with_capacity(self.free.len());
-        for r in self.free.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                let last_end = last.offset_bytes.saturating_add(last.len_bytes);
-                if last_end == r.offset_bytes {
-                    last.len_bytes = last.len_bytes.saturating_add(r.len_bytes);
-                    continue;
-                }
+        // dedup_by passes the later element first. Fold it into the retained range in place.
+        self.free.dedup_by(|next, previous| {
+            if previous.offset_bytes.saturating_add(previous.len_bytes) == next.offset_bytes {
+                previous.len_bytes = previous.len_bytes.saturating_add(next.len_bytes);
+                true
+            } else {
+                false
             }
-            merged.push(r);
-        }
-        self.free = merged;
+        });
     }
 
     fn debug_free_invariant(&self) -> bool {

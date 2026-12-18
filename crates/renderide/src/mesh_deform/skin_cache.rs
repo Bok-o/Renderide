@@ -28,10 +28,10 @@ pub struct GpuSkinCache {
 }
 
 impl GpuSkinCache {
-    /// Creates empty arenas with the default initial capacity (clamped to `max_buffer_size`).
-    pub fn new(device: &wgpu::Device, max_buffer_size: u64) -> Self {
+    /// Creates empty arenas within the device's allocation and storage binding limits.
+    pub fn new(device: &wgpu::Device, limits: &wgpu::Limits) -> Self {
         Self {
-            arenas: SkinArenas::new(device, max_buffer_size),
+            arenas: SkinArenas::new(device, limits),
             entries: HashMap::new(),
             frame_counter: 0,
             stats: SkinCacheFrameStats::default(),
@@ -136,6 +136,9 @@ impl GpuSkinCache {
         }
 
         let bytes = bytes_for_vertices(vertex_count);
+        if !arenas::layout_fits(need, bytes, self.arenas.capacity_cap_bytes()) {
+            return None;
+        }
         loop {
             if let Some(ranges) = self.arenas.try_alloc_layout(need, bytes) {
                 self.commit_entry(key, ranges, vertex_count);
@@ -152,11 +155,6 @@ impl GpuSkinCache {
             }
             self.stats.current_frame_eviction_refusals =
                 self.stats.current_frame_eviction_refusals.saturating_add(1);
-            logger::error!(
-                "GpuSkinCache: could not allocate {} bytes for deform (arena cap {}, current-frame entries protected)",
-                bytes,
-                self.arenas.capacity_cap_bytes()
-            );
             return None;
         }
     }
@@ -266,7 +264,8 @@ impl GpuSkinCache {
         true
     }
 
-    fn remove_entry(&mut self, key: SkinCacheKey) {
+    /// Retire the entry so draw encoding cannot read incomplete deformation output.
+    pub(crate) fn remove_entry(&mut self, key: SkinCacheKey) {
         let Some(entry) = self.entries.remove(&key) else {
             return;
         };

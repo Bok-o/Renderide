@@ -10,12 +10,12 @@ use crate::assets::mesh::{
     BLENDSHAPE_PACKED_VECTOR_SPARSE_ENTRY_WORDS, BLENDSHAPE_POSITION_SPARSE_ENTRY_WORDS,
     BlendshapeFrameRange, select_blendshape_frame_coefficients,
 };
-use crate::mesh_deform::{
-    BlendshapeBindGroupKey, SkinCacheEntry, buffer_identity, plan_blendshape_scatter_chunks,
-};
+use crate::mesh_deform::{BlendshapeBindGroupKey, SkinCacheEntry, plan_blendshape_scatter_chunks};
 
 use super::super::snapshot::MeshDeformSnapshot;
-use super::{MeshDeformEncodeGpu, MeshDeformRecordStats, workgroup_count};
+use super::{
+    MeshDeformEncodeGpu, MeshDeformRecordStats, checked_offset, dispatch_fits, workgroup_count,
+};
 
 /// Arena subranges for blendshape scatter / copy destination.
 pub(super) struct BlendshapeCacheCtx<'a> {
@@ -91,7 +91,7 @@ pub(super) fn record_blendshape_deform(
     blend_param_cursor: &mut u64,
     jobs: &mut Vec<BlendshapeDispatchJob>,
     ctx: BlendshapeCacheCtx<'_>,
-) -> MeshDeformRecordStats {
+) -> Option<MeshDeformRecordStats> {
     profiling::scope!("mesh_deform::record_blendshape");
     let mut stats = MeshDeformRecordStats::default();
     let BlendshapeCacheCtx {
@@ -102,26 +102,27 @@ pub(super) fn record_blendshape_deform(
         temp_arena,
         blend_then_skin,
     } = ctx;
-    let Some(ref positions) = mesh.positions_buffer else {
-        return stats;
-    };
-    let Some(ref sparse) = mesh.blendshape_sparse_buffer else {
-        return stats;
-    };
+    let positions = mesh.positions_buffer.as_ref()?;
+    let sparse = mesh.blendshape_sparse_buffer.as_ref()?;
     let shape_count = mesh.num_blendshapes;
     if shape_count == 0 {
-        return stats;
+        return None;
     }
     if mesh.blendshape_shape_frame_spans.len() != shape_count as usize {
-        logger::warn!(
-            "mesh deform: blendshape_shape_frame_spans len {} != num_blendshapes {}",
-            mesh.blendshape_shape_frame_spans.len(),
-            shape_count
-        );
-        return stats;
+        static INVALID_SPANS: crate::log_throttle::LogThrottle =
+            crate::log_throttle::LogThrottle::new();
+        if INVALID_SPANS.should_log(1, 300).is_some() {
+            logger::warn!(
+                "mesh deform: mesh {} has {} frame spans for {} blendshapes",
+                mesh.asset_id,
+                mesh.blendshape_shape_frame_spans.len(),
+                shape_count
+            );
+        }
+        return None;
     }
 
-    let Some(destinations) = resolve_blendshape_destinations(
+    let destinations = resolve_blendshape_destinations(
         mesh,
         cache_entry,
         positions_arena,
@@ -129,9 +130,7 @@ pub(super) fn record_blendshape_deform(
         tangents_arena,
         temp_arena,
         blend_then_skin,
-    ) else {
-        return stats;
-    };
+    )?;
 
     stats.copy_ops = stats.copy_ops.saturating_add(copy_base_blendshape_streams(
         gpu.encoder,
@@ -143,21 +142,22 @@ pub(super) fn record_blendshape_deform(
 
     let max_wg = gpu.gpu_limits.max_compute_workgroups_per_dimension();
     if !pack_blendshape_scatter_params(gpu, mesh, blend_weights, &destinations, max_wg) {
-        return stats;
+        return None;
     }
 
     if gpu.scratch.packed_scatter_params.is_empty() {
-        return stats;
+        return Some(stats);
     }
 
     stats.add(blendshape_record_scatter_compute_passes(
         gpu,
+        mesh.asset_id,
         &destinations,
         sparse.as_ref(),
         blend_param_cursor,
         jobs,
-    ));
-    stats
+    )?);
+    Some(stats)
 }
 
 fn resolve_blendshape_destinations<'a>(
@@ -272,40 +272,38 @@ fn copy_base_blendshape_streams(
 /// [`crate::mesh_deform::MeshDeformScratch::scatter_dispatch_wgs`].
 fn blendshape_record_scatter_compute_passes(
     gpu: &mut MeshDeformEncodeGpu<'_>,
+    mesh_asset_id: i32,
     destinations: &BlendshapeDestinations<'_>,
     sparse: &wgpu::Buffer,
     blend_param_cursor: &mut u64,
     jobs: &mut Vec<BlendshapeDispatchJob>,
-) -> MeshDeformRecordStats {
+) -> Option<MeshDeformRecordStats> {
     let mut stats = MeshDeformRecordStats::default();
     let dispatch_count = gpu
         .scratch
         .scatter_dispatch_wgs
         .len()
         .min(gpu.scratch.scatter_dispatch_targets.len());
+    // Reserve the entire item's slab before emitting jobs so a failed growth is atomic.
+    let last_offset = blend_param_cursor
+        .saturating_add((dispatch_count.saturating_sub(1) as u64).saturating_mul(256));
+    checked_offset(last_offset, "blendshape params")?;
+    if !gpu
+        .scratch
+        .ensure_blendshape_param_byte_capacity(gpu.device, last_offset.saturating_add(32))
+    {
+        return None;
+    }
     for i in 0..dispatch_count {
         let scatter_wg = gpu.scratch.scatter_dispatch_wgs[i];
         let target = gpu.scratch.scatter_dispatch_targets[i];
-        let Some(param_reservation) = reserve_blendshape_param_range(*blend_param_cursor, 32)
-        else {
-            return stats;
-        };
-        let Some(params_offset) = dynamic_uniform_offset(param_reservation.offset) else {
-            return stats;
-        };
+        let param_reservation = reserve_blendshape_param_range(*blend_param_cursor, 32)?;
+        let params_offset = checked_offset(param_reservation.offset, "blendshape params")?;
         let src_off = i.saturating_mul(32);
         let src_end = src_off.saturating_add(32);
-        let Some(params) = gpu.scratch.packed_scatter_params.get(src_off..src_end) else {
-            return stats;
-        };
+        let params = gpu.scratch.packed_scatter_params.get(src_off..src_end)?;
         let mut params_bytes = [0u8; 32];
         params_bytes.copy_from_slice(params);
-        gpu.scratch.ensure_blendshape_param_byte_capacity(
-            gpu.device,
-            param_reservation
-                .offset
-                .saturating_add(param_reservation.byte_len),
-        );
         gpu.uploads.write_buffer(
             &gpu.scratch.blendshape_params,
             param_reservation.offset,
@@ -324,7 +322,7 @@ fn blendshape_record_scatter_compute_passes(
             _ => destinations.positions_buffer,
         };
 
-        let (bind_group, reused) = blendshape_bind_group(gpu, sparse, output);
+        let (bind_group, reused) = blendshape_bind_group(gpu, mesh_asset_id, sparse, output);
         if reused {
             stats.bind_group_cache_reuses = stats.bind_group_cache_reuses.saturating_add(1);
         } else {
@@ -338,26 +336,19 @@ fn blendshape_record_scatter_compute_passes(
         stats.blend_dispatches = stats.blend_dispatches.saturating_add(1);
     }
 
-    stats
-}
-
-fn dynamic_uniform_offset(offset: u64) -> Option<u32> {
-    let offset = u32::try_from(offset).ok();
-    if offset.is_none() {
-        logger::warn!("mesh deform: blendshape param offset exceeded WebGPU dynamic-offset range");
-    }
-    offset
+    Some(stats)
 }
 
 fn blendshape_bind_group(
     gpu: &mut MeshDeformEncodeGpu<'_>,
+    mesh_asset_id: i32,
     sparse: &wgpu::Buffer,
     output: &wgpu::Buffer,
 ) -> (Arc<wgpu::BindGroup>, bool) {
     let key = BlendshapeBindGroupKey {
+        mesh_asset_id,
         scratch_generation: gpu.scratch.resource_generation(),
-        sparse_buffer: buffer_identity(sparse),
-        output_buffer: buffer_identity(output),
+        buffers: [sparse, output],
     };
     if let Some(bind_group) = gpu.scratch.blendshape_bind_group(key) {
         return (bind_group, true);
@@ -387,7 +378,7 @@ fn blendshape_bind_group(
     }));
     crate::profiling::note_resource_churn!(BindGroup, "mesh_deform::blendshape_bind_group");
     gpu.scratch
-        .insert_blendshape_bind_group(key, Arc::clone(&bind_group));
+        .insert_blendshape_bind_group(key.into_owned(), Arc::clone(&bind_group));
     (bind_group, false)
 }
 
@@ -530,12 +521,7 @@ fn append_blendshape_channel_dispatches(
         plan_blendshape_scatter_chunks(0, channel.entry_count, max_wg)
     {
         let wg = workgroup_count(sparse_count);
-        if !gpu.gpu_limits.compute_dispatch_fits(wg, 1, 1) {
-            logger::warn!(
-                "mesh deform: blendshape scatter dispatch {}x1x1 exceeds max_compute_workgroups_per_dimension ({})",
-                wg,
-                max_wg
-            );
+        if !dispatch_fits(gpu.gpu_limits, wg, "blendshape scatter") {
             return false;
         }
         gpu.scratch

@@ -12,6 +12,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use super::super::resources::{BufferSizePolicy, TransientExtent};
+use crate::assets::texture::{estimate_gpu_texture_bytes, estimate_gpu_texture3d_bytes};
 use crate::gpu_resource::TextureViewCache;
 
 /// Bound trait describing the value/key shape stored in a [`super::Pool`].
@@ -33,6 +34,8 @@ pub(super) struct TextureSlotValue {
     pub view_cache: Arc<TextureViewCache>,
     /// Resource generation bumped whenever the backing texture is replaced or cleared.
     pub resource_generation: u64,
+    /// Charge computed once per allocation so steady-state GC need not walk mip chains.
+    pub estimated_bytes: u64,
     /// Whether this slot has attached GPU resources that have not yet been cleared.
     pub(super) resources_attached: bool,
 }
@@ -57,6 +60,7 @@ impl TextureSlotValue {
         let had_resources = self.resources_attached || self.view_cache.len() > 0;
         self.texture = None;
         self.view = None;
+        self.estimated_bytes = 0;
         self.view_cache.clear();
         self.resources_attached = false;
         if had_resources {
@@ -106,6 +110,29 @@ pub struct TextureKey {
     pub usage_bits: u64,
 }
 
+impl TextureKey {
+    /// Estimated allocation size including all mips, array layers and MSAA samples.
+    pub(super) fn estimated_bytes(self) -> u64 {
+        let (width, height, layers) = texture_key_dims(self);
+        // Depth/stencil formats without a combined copy layout must still count toward the budget.
+        let format = match self.format {
+            wgpu::TextureFormat::Depth24Plus | wgpu::TextureFormat::Depth24PlusStencil8 => {
+                wgpu::TextureFormat::R32Float
+            }
+            format if format.block_copy_size(None).is_none() => wgpu::TextureFormat::Rgba16Float,
+            format => format,
+        };
+        let mips = self.mip_levels.clamp(1, 16);
+        let bytes = if self.dimension == wgpu::TextureDimension::D3 {
+            estimate_gpu_texture3d_bytes(format, width.max(1), height.max(1), layers.max(1), mips)
+        } else {
+            estimate_gpu_texture_bytes(format, width.max(1), height.max(1), mips)
+                .saturating_mul(u64::from(layers.max(1)))
+        };
+        bytes.saturating_mul(u64::from(self.sample_count.max(1)))
+    }
+}
+
 /// Concrete buffer allocation key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BufferKey {
@@ -135,8 +162,7 @@ impl PoolKind for BufferKind {
 
 /// Resolves the (width, height, layers) triple for `key.extent`. Backbuffer-relative extents
 /// resolve to `(1, 1, array_layers)` because their real size comes from the per-view viewport
-/// pre-clamp; this helper is only used for limit validation of the parts of the key that are not
-/// viewport-derived.
+/// pre-clamp. Graph execution resolves viewport-relative policies before pool acquisition.
 pub(super) fn texture_key_dims(key: TextureKey) -> (u32, u32, u32) {
     match key.extent {
         TransientExtent::Backbuffer

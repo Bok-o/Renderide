@@ -16,9 +16,9 @@ pub use per_draw_uniforms::{
     INITIAL_PER_DRAW_UNIFORM_SLOTS, PER_DRAW_UNIFORM_STRIDE, PaddedPerDrawUniforms,
 };
 pub use range_alloc::Range;
+pub(crate) use range_alloc::RangeAllocator;
 pub use scratch::{
     BlendshapeBindGroupKey, MeshDeformScratch, SkinningBindGroupKey, advance_slab_cursor,
-    buffer_identity,
 };
 pub use skin_cache::{
     DeformSignature, EntryNeed, GpuSkinCache, SkinCacheEntry, SkinCacheKey, SkinCacheRendererKind,

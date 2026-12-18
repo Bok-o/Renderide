@@ -93,8 +93,157 @@ fn gc_tick_releases_after_threshold_generations() {
     pool.begin_generation();
     pool.begin_generation();
     pool.gc_tick(0);
+    assert!(pool.textures.free.is_empty());
     let next = pool.acquire_texture(key);
-    assert_ne!(id, next);
+    assert_eq!(id, next);
+    assert_eq!(pool.metrics().texture_misses, 2);
+    assert_eq!(pool.metrics().texture_cache.evictions, 1);
+}
+
+#[test]
+fn continuous_resize_recycles_slots_and_prunes_obsolete_extents() {
+    let mut pool = TransientPool::new();
+    let fixed = tex_key(wgpu::TextureUsages::TEXTURE_BINDING, 128, 128);
+    for width in 3840..3940 {
+        pool.begin_generation();
+        let a = pool.acquire_texture(fixed);
+        let b = pool.acquire_texture(TextureKey {
+            format: wgpu::TextureFormat::Rgba16Float,
+            ..tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, width, 2160)
+        });
+        pool.release_texture(a);
+        pool.release_texture(b);
+        pool.gc_tick(120);
+    }
+    assert_eq!(pool.metrics().texture_hits, 99);
+    // Obsolete widths are bounded by the extent age window and the free byte budget, and
+    // retired slots are recycled instead of growing the entry table once per width.
+    let free_bytes: u64 = pool
+        .textures
+        .entries
+        .iter()
+        .filter(|e| e.state == SlotState::Free)
+        .map(|e| e.value.estimated_bytes)
+        .sum();
+    assert!(free_bytes <= FREE_TEXTURE_BUDGET_BYTES);
+    assert!(pool.textures.entries.len() <= UNUSED_EXTENT_MAX_AGE as usize + 3);
+    assert!(!pool.textures.vacant.is_empty());
+}
+
+#[test]
+fn extent_tracking_includes_layers_and_recharges_recycled_slots() {
+    let mut pool = TransientPool::new();
+    let single = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 32, 32);
+    let layered = TextureKey {
+        array_layers: 4,
+        ..single
+    };
+    let old = pool.acquire_texture(layered);
+    pool.release_texture(old);
+    for _ in 0..=UNUSED_EXTENT_MAX_AGE {
+        pool.begin_generation();
+        let id = pool.acquire_texture(single);
+        pool.release_texture(id);
+        pool.gc_tick(120);
+    }
+    assert_eq!(pool.textures.vacant, [old]);
+    let replacement = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 16, 16);
+    assert_eq!(pool.acquire_texture(replacement), old);
+    assert_eq!(
+        pool.textures.value(old).estimated_bytes,
+        replacement.estimated_bytes()
+    );
+}
+
+#[test]
+fn texture_budget_prioritizes_recent_releases_and_protects_pending_submits() {
+    let mut pool = TransientPool::new();
+    let key = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 64, 64);
+    let pending = pool.acquire_texture(key);
+    let old = pool.acquire_texture(key);
+    pool.release_texture(old);
+    pool.begin_generation();
+    let recent_key = tex_key(wgpu::TextureUsages::TEXTURE_BINDING, 64, 64);
+    let recent = pool.acquire_texture(recent_key);
+    pool.release_texture(recent);
+    pool.gc_textures(120, key.estimated_bytes());
+    assert!(!pool.textures.free.contains_key(&key));
+    assert_eq!(pool.textures.vacant, [old]);
+    assert_eq!(pool.acquire_texture(recent_key), recent);
+    pool.gc_textures(0, 0);
+    assert_eq!(pool.textures.entries[pending].state, SlotState::Leased);
+    pool.release_texture(pending);
+    assert_eq!(pool.acquire_texture(key), pending);
+}
+
+#[test]
+fn oversized_texture_is_retired_even_when_just_released() {
+    let mut pool = TransientPool::new();
+    let key = TextureKey {
+        format: wgpu::TextureFormat::Rgba16Float,
+        sample_count: 4,
+        array_layers: 2,
+        ..tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 4096, 2160)
+    };
+    assert_eq!(key.estimated_bytes(), 4096 * 2160 * 8 * 4 * 2);
+    let id = pool.acquire_texture(key);
+    pool.release_texture(id);
+    pool.gc_tick(120);
+    assert_eq!(pool.textures.vacant, [id]);
+    assert!(pool.textures.free.is_empty());
+}
+
+#[test]
+fn texture_budget_counts_mips_depth_and_compressed_blocks() {
+    let mut key = tex_key(wgpu::TextureUsages::TEXTURE_BINDING, 8, 4);
+    key.format = wgpu::TextureFormat::Depth24PlusStencil8;
+    key.mip_levels = 3;
+    key.array_layers = 4;
+    assert_eq!(key.estimated_bytes(), (8 * 4 + 4 * 2 + 2) * 4 * 4);
+    key.format = wgpu::TextureFormat::Rgba8Unorm;
+    key.dimension = wgpu::TextureDimension::D3;
+    assert_eq!(key.estimated_bytes(), (8 * 4 * 4 + 4 * 2 * 2 + 2) * 4);
+    key.format = wgpu::TextureFormat::Bc1RgbaUnorm;
+    key.dimension = wgpu::TextureDimension::D2;
+    assert_eq!(key.estimated_bytes(), (2 + 1 + 1) * 8 * 4);
+}
+
+#[test]
+fn aborted_generation_releases_only_its_own_leases() {
+    let mut pool = TransientPool::new();
+    let key = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 64, 64);
+    let buffer = buf_key(wgpu::BufferUsages::COPY_DST);
+    let pending = pool.acquire_texture(key);
+    pool.begin_generation();
+    let id = pool.acquire_texture(key);
+    let buf = pool.acquire_buffer(buffer);
+    pool.abort_generation();
+    assert_eq!(pool.acquire_texture(key), id);
+    assert_eq!(pool.acquire_buffer(buffer), buf);
+    assert_eq!(pool.textures.entries[pending].state, SlotState::Leased);
+}
+
+#[test]
+fn explicit_eviction_and_buffer_expiry_recycle_slots_once() {
+    let mut pool = TransientPool::new();
+    let key = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 64, 64);
+    let id = pool.acquire_texture(key);
+    pool.release_texture(id);
+    pool.evict_texture_keys_where(|_| true);
+    pool.evict_texture_keys_where(|_| true);
+    assert_eq!(pool.textures.vacant, [id]);
+    assert_eq!(pool.acquire_texture(key), id);
+    assert_ne!(pool.acquire_texture(key), id);
+
+    let buffer = pool.acquire_buffer(buf_key(wgpu::BufferUsages::COPY_DST));
+    pool.release_buffer(buffer);
+    pool.begin_generation();
+    pool.gc_tick(0);
+    assert!(pool.buffers.free.is_empty());
+    assert_eq!(
+        pool.acquire_buffer(buf_key(wgpu::BufferUsages::COPY_SRC)),
+        buffer
+    );
 }
 
 #[test]
@@ -171,11 +320,11 @@ fn gc_drops_gpu_texture_slots_for_stale_msaa_keys() {
         "dead slots should not count as retained GPU textures"
     );
 
-    let fresh = pool.acquire_texture(k1);
-    assert_ne!(
-        fresh, id1,
-        "after GC, acquire should allocate a new slot when the free list was pruned"
-    );
+    assert!(pool.textures.free.is_empty());
+    assert_eq!(pool.textures.vacant.len(), 3);
+    let _ = pool.acquire_texture(k1);
+    assert_eq!(pool.metrics().texture_misses, 4);
+    assert_eq!(pool.textures.entries.len(), 3);
 }
 
 #[test]
