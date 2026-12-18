@@ -42,6 +42,7 @@ fn initialized_blit(state: BlitToDisplayState) -> BlitToDisplayEntry {
 
 fn dashboard_camera_entry(render_texture_asset_id: i32, depth: f32) -> CameraRenderableEntry {
     CameraRenderableEntry {
+        instance_id: 1,
         renderable_index: 0,
         transform_id: 0,
         state: CameraState {

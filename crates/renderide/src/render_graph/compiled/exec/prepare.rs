@@ -4,7 +4,8 @@ use crate::cpu_parallelism::{FrameCpuWorkload, FrameParallelPolicy, ParallelAdmi
 use crate::frame_upload_batch::{FrameUploadBatch, GraphUploadSink};
 use crate::gpu::GpuLimits;
 use crate::graph_inputs::{
-    FrameSystemsShared, GraphAssetResources, GraphFrameResources, GraphSceneView, PerViewFramePlan,
+    CameraTargetLoad, CameraTargetLoadSlot, FrameSystemsShared, GraphAssetResources,
+    GraphFrameResources, GraphSceneView, PerViewFramePlan,
 };
 use crate::hud_contract::PerViewHudConfig;
 use crate::materials::MaterialSystem;
@@ -191,6 +192,23 @@ impl CompiledRenderGraph {
                 &view.target,
                 mv_ctx.gpu,
             )?;
+            if let FrameViewTarget::OffscreenRt(target) = &view.target
+                && let Some(load) = CameraTargetLoad::plan(
+                    target.write_target,
+                    view.clear.mode,
+                    (target.color_texture, target.depth_texture),
+                    target.copy_to_color.map(|copy| {
+                        (
+                            copy.destination_texture,
+                            copy.destination_depth,
+                            copy.destination_origin_px,
+                        )
+                    }),
+                    resolved.sample_count,
+                )
+            {
+                view.initial_blackboard.insert::<CameraTargetLoadSlot>(load);
+            }
             let Some(per_view_frame_bg_and_buf) = mv_ctx
                 .backend
                 .frame_resources()

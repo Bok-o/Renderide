@@ -78,6 +78,10 @@ pub(super) struct ResolvedOffscreenColorCopy {
     pub(super) source_texture: wgpu::Texture,
     /// Destination host render texture receiving the partial viewport.
     pub(super) destination_texture: wgpu::Texture,
+    /// Scratch depth rendered by this view.
+    pub(super) source_depth: wgpu::Texture,
+    /// Host depth shared with other viewports and cameras.
+    pub(super) destination_depth: wgpu::Texture,
     /// Destination origin in render-texture storage coordinates.
     pub(super) destination_origin_px: (u32, u32),
     /// Copy extent in pixels.

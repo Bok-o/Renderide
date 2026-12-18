@@ -508,6 +508,8 @@ impl CompiledRenderGraph {
                 offscreen_color_copy: ext.copy_to_color.map(|copy| ResolvedOffscreenColorCopy {
                     source_texture: (*ext.color_texture).clone(),
                     destination_texture: (*copy.destination_texture).clone(),
+                    source_depth: ext.depth_texture.clone(),
+                    destination_depth: copy.destination_depth.clone(),
                     destination_origin_px: copy.destination_origin_px,
                     extent_px: copy.extent_px,
                 }),

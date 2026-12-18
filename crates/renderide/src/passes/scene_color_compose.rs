@@ -85,6 +85,8 @@ impl GraphPassParameters for SceneColorComposeGraphResources {
         if self.post_processed_scene_color_hdr != self.scene_color_hdr {
             read_fragment_sampled_texture(b, self.post_processed_scene_color_hdr);
         }
+        // The forward pass has already seeded any preserved target pixels into HDR.
+        // The fullscreen draw replaces every pixel, including the overlay background.
         imported_color_attachment(
             b,
             self.frame_color,

@@ -28,6 +28,7 @@ mod sync;
 mod vr_mirror;
 
 pub(crate) mod bind_layout;
+pub(crate) mod camera_target_blit;
 pub(crate) mod depth;
 pub(crate) mod display_blit;
 pub(crate) mod driver_thread;

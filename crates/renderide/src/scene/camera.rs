@@ -32,6 +32,8 @@ pub struct ExtractedCameraRenderablesUpdate {
 /// One host camera renderable in a render space (dense table; `renderable_index` <-> row in host state buffer).
 #[derive(Debug, Clone)]
 pub struct CameraRenderableEntry {
+    /// Renderer-local identity assigned on addition and retained through dense swaps.
+    pub instance_id: u64,
     /// Dense index in [`RenderSpaceState::cameras`] (matches [`CameraState::renderable_index`]).
     pub renderable_index: i32,
     /// Node / transform index for the camera component.
@@ -88,13 +90,22 @@ pub(crate) fn extract_camera_renderables_update(
 
 fn update_moved_camera_renderable(camera: &mut CameraRenderableEntry, index: i32) {
     camera.renderable_index = index;
+    camera.state.renderable_index = index;
 }
 
-fn build_added_camera_renderable(id: i32, renderable_index: i32) -> CameraRenderableEntry {
+fn build_added_camera_renderable(
+    id: i32,
+    renderable_index: i32,
+    instance_id: u64,
+) -> CameraRenderableEntry {
     CameraRenderableEntry {
+        instance_id,
         renderable_index,
         transform_id: id,
-        state: CameraState::default(),
+        state: CameraState {
+            renderable_index,
+            ..Default::default()
+        },
         selective_transform_ids: Vec::new(),
         exclude_transform_ids: Vec::new(),
     }
@@ -113,11 +124,11 @@ pub(crate) fn apply_camera_renderables_update_extracted(
         &extracted.removals,
         update_moved_camera_renderable,
     );
-    push_dense_additions(
-        &mut space.cameras,
-        &extracted.additions,
-        &build_added_camera_renderable,
-    );
+    push_dense_additions(&mut space.cameras, &extracted.additions, |id, index| {
+        let instance_id = space.next_camera_instance_id;
+        space.next_camera_instance_id += 1;
+        build_added_camera_renderable(id, index, instance_id)
+    });
     let transform_ids = extracted.transform_ids.as_deref();
     let mut tid_cursor = 0usize;
     for state in &extracted.states {
@@ -219,6 +230,7 @@ mod tests {
             ..Default::default()
         };
         space.cameras.push(CameraRenderableEntry {
+            instance_id: 1,
             renderable_index: 0,
             transform_id,
             state: CameraState::default(),
@@ -226,6 +238,43 @@ mod tests {
             exclude_transform_ids: exclude,
         });
         space
+    }
+
+    #[test]
+    fn camera_instance_ids_survive_dense_swaps_and_are_not_reused() {
+        let mut space = RenderSpaceState::default();
+        apply_camera_renderables_update_extracted(
+            &mut space,
+            &ExtractedCameraRenderablesUpdate {
+                additions: vec![7, 8, 9],
+                ..Default::default()
+            },
+        );
+        let removed = space.cameras[0].instance_id;
+        let unchanged = space.cameras[1].instance_id;
+        let moved = space.cameras[2].instance_id;
+        assert_ne!(removed, moved);
+
+        // Reuse both the last row and the removed camera's transform in this update.
+        apply_camera_renderables_update_extracted(
+            &mut space,
+            &ExtractedCameraRenderablesUpdate {
+                removals: vec![0],
+                additions: vec![7],
+                states: vec![CameraState {
+                    renderable_index: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(space.cameras[0].transform_id, 9);
+        assert_eq!(space.cameras[0].renderable_index, 0);
+        assert_eq!(space.cameras[0].state.renderable_index, 0);
+        assert_eq!(space.cameras[0].instance_id, moved);
+        assert_eq!(space.cameras[1].instance_id, unchanged);
+        let added = space.cameras[2].instance_id;
+        assert!(![removed, unchanged, moved].contains(&added));
     }
 
     #[test]

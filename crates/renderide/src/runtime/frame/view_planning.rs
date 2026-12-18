@@ -61,20 +61,12 @@ static CAMERA_PORTAL_RT_MISSING_DEPTH_VIEW_LOG: LazyLock<KeyedLogOnce<i32>> =
 static CAMERA_PORTAL_DISABLE_PIXEL_LIGHTS_LOG: LazyLock<KeyedLogOnce<i32>> =
     LazyLock::new(KeyedLogOnce::new);
 
-/// Returns the stable logical identity for one secondary camera view.
-pub(in crate::runtime) fn secondary_camera_view_id(
+/// Camera histories follow the component through dense swaps and render-target changes.
+fn secondary_camera_view_id(
     render_space_id: RenderSpaceId,
-    renderable_index: i32,
-    camera_index: usize,
+    camera: &crate::scene::CameraRenderableEntry,
 ) -> ViewId {
-    ViewId::secondary_camera(
-        render_space_id,
-        if renderable_index >= 0 {
-            renderable_index
-        } else {
-            camera_index as i32
-        },
-    )
+    ViewId::secondary_camera(render_space_id, camera.instance_id)
 }
 
 /// Returns the stable logical identity for one camera-portal view.
@@ -332,6 +324,7 @@ fn secondary_rt_handles_for_rect(
         )
         .with_copy_to_color(OffscreenColorCopy {
             destination_texture: rt.color_texture.as_ref().clone(),
+            destination_depth: rt.depth_texture.as_ref().clone(),
             destination_origin_px: render_rect.origin_px,
             extent_px: render_rect.extent_px,
         }),
@@ -889,7 +882,7 @@ impl RendererRuntime {
                 FrameViewPlanParams {
                     render_context: secondary_camera_render_context(),
                     frame_time_seconds: self.tick_state.frame_time_seconds(),
-                    view_id: secondary_camera_view_id(sid, entry.renderable_index, cam_idx),
+                    view_id: secondary_camera_view_id(sid, entry),
                     viewport_px,
                     clear: FrameViewClear::from_camera_state(&entry.state),
                     profile: RenderPathProfile::secondary_camera(post_processing),

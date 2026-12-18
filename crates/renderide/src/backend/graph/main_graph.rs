@@ -32,6 +32,7 @@ use passes::{main_desktop_overlay_resources, register_main_graph_passes};
 /// Declares blackboard slots that graph preparation seeds before per-view pass recording.
 fn seed_main_graph_blackboard(builder: &mut GraphBuilder) {
     builder.seed_blackboard::<crate::graph_inputs::PerViewFramePlanSlot>("per-view frame setup");
+    builder.seed_blackboard::<crate::graph_inputs::CameraTargetLoadSlot>("offscreen camera target");
     builder.seed_blackboard::<crate::graph_inputs::MsaaViewsSlot>(
         "per-view graph resource resolution",
     );
