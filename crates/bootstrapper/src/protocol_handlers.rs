@@ -78,7 +78,11 @@ mod tests {
     }
 
     fn make_publisher_subscriber(dir: &std::path::Path) -> (Publisher, Subscriber) {
-        let name = format!("ph_{}", std::process::id());
+        // Windows identifies mappings by name alone. POSIX semaphores also
+        // ignore the backing directory, so parallel tests need distinct names.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("ph_{}_{id}", std::process::id());
         let opts = QueueOptions::with_path_and_destroy(&name, dir, 4096, true).expect("opts");
         let publisher = Publisher::new(opts.clone()).expect("publisher");
         let subscriber = Subscriber::new(opts).expect("subscriber");
@@ -230,20 +234,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (mut publisher, mut subscriber) = make_publisher_subscriber(&dir);
+        let sample = "clipboard \u{1f4cb}";
+        assert_eq!(clipboard::handle_set_text(sample), LoopAction::Continue);
         assert_eq!(
             clipboard::handle_get_text(&mut publisher),
             LoopAction::Continue
         );
-        let mut received = false;
-        for _ in 0..50 {
-            if subscriber.try_dequeue().is_some() {
-                received = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert_eq!(subscriber.try_dequeue().as_deref(), Some(sample.as_bytes()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(received, "expected GETTEXT response on outgoing queue");
     }
 
     #[test]
