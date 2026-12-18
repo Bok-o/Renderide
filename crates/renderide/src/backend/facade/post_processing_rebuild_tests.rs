@@ -77,6 +77,7 @@ fn host_effect_overrides_match_live_parameters_without_changing_saved_settings()
     let mut post = PostProcessingSettings::default();
     post.bloom.enabled = true;
     post.gtao.enabled = true;
+    post.gtao.intensity = 0.8;
     post.motion_blur.enabled = false;
     let handle = settings_handle(post.clone());
     backend.renderer_settings = Some(handle.clone());
@@ -90,7 +91,7 @@ fn host_effect_overrides_match_live_parameters_without_changing_saved_settings()
     let live = backend.live_post_processing_settings();
     assert!(!graph.bloom.enabled);
     assert!(!live.bloom.enabled);
-    assert_eq!(graph.gtao.intensity, 0.75);
+    assert_eq!(graph.gtao.intensity, 0.6);
     assert_eq!(live.gtao.intensity, graph.gtao.intensity);
     assert!(!live.motion_blur.enabled);
     assert_eq!(
@@ -348,11 +349,29 @@ fn default_host_effects_preserve_detail_and_local_controls() {
     post.motion_blur.enabled = true;
     backend.set_host_post_processing(crate::shared::PostProcessingConfig {
         bloom_intensity: 1.0,
+        ambient_occlusion_intensity: 1.0,
         motion_blur_intensity: 0.5,
         ..Default::default()
     });
     backend.apply_host_post_processing(&mut post);
     assert_eq!(post.bloom.intensity, 0.1);
+    assert_eq!(post.gtao.intensity, 0.5);
     assert_eq!(post.motion_blur.shutter_angle, 0.25);
     assert_eq!(post.motion_blur.effective_max_velocity_pixels(), 16.0);
+}
+
+#[test]
+fn either_local_or_host_zero_disables_gtao() {
+    let mut backend = RenderBackend::new();
+    for (local, host) in [(0.0, 1.0), (0.5, 0.0)] {
+        let mut post = PostProcessingSettings::default();
+        post.gtao.intensity = local;
+        backend.set_host_post_processing(crate::shared::PostProcessingConfig {
+            ambient_occlusion_intensity: host,
+            ..Default::default()
+        });
+        backend.apply_host_post_processing(&mut post);
+        assert!(!post.gtao.enabled);
+        assert_eq!(post.gtao.intensity, 0.0);
+    }
 }
