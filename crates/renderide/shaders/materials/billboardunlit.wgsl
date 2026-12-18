@@ -158,7 +158,7 @@ fn kw_SIMPLE_LIT() -> bool {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) view_layer: u32,

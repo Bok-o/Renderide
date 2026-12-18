@@ -98,7 +98,7 @@ struct ToonWaterMaterial {
 @group(1) @binding(14) var _ReflectionTex_sampler: sampler;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec4<f32>,

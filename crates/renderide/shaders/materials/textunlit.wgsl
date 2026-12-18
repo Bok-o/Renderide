@@ -49,7 +49,7 @@ fn textunlit_kw(mask: u32) -> bool {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) extra_data: vec4<f32>,
     @location(2) vtx_color: vec4<f32>,

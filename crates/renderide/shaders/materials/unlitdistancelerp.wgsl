@@ -49,7 +49,7 @@ const UNLITDISTANCELERP_SPACE_GROUP: u32 =
 @group(1) @binding(4) var _FarTex_sampler: sampler;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) object_pos: vec3<f32>,
     @location(2) uv: vec2<f32>,

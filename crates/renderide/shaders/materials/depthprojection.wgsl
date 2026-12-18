@@ -56,7 +56,7 @@ fn kw_DEPTH_HUE() -> bool {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) norm_depth: f32,
     @location(2) diff: f32,

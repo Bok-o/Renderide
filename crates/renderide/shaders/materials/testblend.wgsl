@@ -40,7 +40,7 @@ struct TestBlendMaterial {
 @group(1) @binding(4) var _MainTex2_sampler: sampler;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) uv0: vec2<f32>,

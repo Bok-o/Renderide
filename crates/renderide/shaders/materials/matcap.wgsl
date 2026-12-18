@@ -38,7 +38,7 @@ fn kw_NORMALMAP() -> bool {
 }
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv_normal: vec2<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec3<f32>,

@@ -14,7 +14,7 @@
 #import renderide::post::filter_vertex as fv
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) primary_uv: vec2<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) world_n: vec3<f32>,

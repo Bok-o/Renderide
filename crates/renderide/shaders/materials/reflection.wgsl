@@ -58,7 +58,7 @@ fn kw_MUL_RGB_BY_ALPHA() -> bool { return reflection_kw(REFLECTION_KW_MUL_RGB_BY
 fn kw_NORMALMAP() -> bool { return reflection_kw(REFLECTION_KW_NORMALMAP); }
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) screen_uv: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) view_layer: u32,

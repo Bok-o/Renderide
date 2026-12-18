@@ -72,7 +72,7 @@ struct Projection360Material {
 @group(1) @binding(14) var _SecondCube_sampler: sampler;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) pos_os: vec3<f32>,
     @location(1) world_pos: vec3<f32>,
     @location(2) normal_os: vec3<f32>,

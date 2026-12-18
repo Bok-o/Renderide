@@ -496,6 +496,63 @@ mod tests {
     }
 
     #[test]
+    fn material_depth_comparisons_keep_vertex_positions_invariant() -> Result<(), ReflectError> {
+        use crate::embedded_shaders;
+        use crate::materials::PassType;
+        use naga::{Binding, BuiltIn, ShaderStage, TypeInner};
+        use wgpu::CompareFunction;
+
+        let invariant_position = Some(Binding::BuiltIn(BuiltIn::Position { invariant: true }));
+        for &stem in embedded_shaders::COMPILED_MATERIAL_STEMS {
+            let passes = embedded_shaders::embedded_target_passes(stem);
+            assert!(!passes.is_empty(), "{stem}: missing material passes");
+            // Both host _ZTest domains can select Equal or NotEqual. Check all passes
+            // sharing depth, including fixed reverse-Z GreaterEqual after a prepass.
+            let needs_invariance = passes.iter().any(|pass| {
+                pass.render_state_policy.depth_compare
+                    || matches!(
+                        pass.depth_compare,
+                        CompareFunction::Equal | CompareFunction::NotEqual
+                    )
+                    || pass.pass_type == PassType::DepthPrepass
+            }) || embedded_shaders::embedded_target_reflection(stem)
+                .supports_generic_depth_prepass;
+            if !needs_invariance {
+                continue;
+            }
+
+            let wgsl = embedded_shaders::embedded_target_wgsl(stem)
+                .ok_or(ReflectError::EmbeddedTargetMissing(stem))?;
+            let module =
+                parse_str(wgsl).map_err(|e| ReflectError::Parse(format!("{stem}: {e}")))?;
+            for pass in passes {
+                let result = module
+                    .entry_points
+                    .iter()
+                    .find(|entry| {
+                        entry.stage == ShaderStage::Vertex && entry.name == pass.vertex_entry
+                    })
+                    .and_then(|entry| entry.function.result.as_ref())
+                    .unwrap_or_else(|| {
+                        panic!("{stem}: missing vertex result for {}", pass.vertex_entry)
+                    });
+                let invariant = match &module.types[result.ty].inner {
+                    TypeInner::Struct { members, .. } => members
+                        .iter()
+                        .any(|member| member.binding == invariant_position),
+                    _ => result.binding == invariant_position,
+                };
+                assert!(
+                    invariant,
+                    "{stem}: {} must output @invariant @builtin(position)",
+                    pass.vertex_entry
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reflect_group1_material_uniforms_use_dynamic_offsets() -> Result<(), ReflectError> {
         for stem in crate::embedded_shaders::COMPILED_MATERIAL_STEMS {
             let wgsl = crate::embedded_shaders::embedded_target_wgsl(stem)
