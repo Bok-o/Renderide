@@ -1,6 +1,7 @@
 //! Fullscreen pass: applies the current auto-exposure EV to HDR scene color.
 
 #import renderide::core::fullscreen as fs
+#import renderide::post::hdr as hdr
 
 @group(0) @binding(0) var scene_color_hdr: texture_2d_array<f32>;
 @group(0) @binding(1) var scene_color_sampler: sampler;
@@ -11,9 +12,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> fs::FullscreenVertexOutput {
     return fs::vertex_main(vid);
 }
 
-fn apply_auto_exposure(hdr: vec4<f32>) -> vec4<f32> {
-    let scale = exp2(clamp(exposure_ev, -32.0, 32.0));
-    return vec4<f32>(hdr.rgb * scale, hdr.a);
+fn apply_auto_exposure(scene: vec4<f32>) -> vec4<f32> {
+    let scale = exp2(clamp(hdr::finite_or_zero(exposure_ev), -32.0, 32.0));
+    return hdr::scene_color(hdr::finite_rgb(scene.rgb) * scale, scene.a);
 }
 
 #ifdef MULTIVIEW

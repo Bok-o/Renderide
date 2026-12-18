@@ -17,6 +17,7 @@
 
 #import renderide::core::fullscreen as fs
 #import renderide::post::bloom_math as bm
+#import renderide::post::hdr as hdr
 
 /// Per-frame bloom parameters shared across all four entry points.
 struct BloomUniforms {
@@ -78,35 +79,20 @@ fn sample_13_groups(uv: vec2<f32>, view: u32) -> Tap13Groups {
 }
 
 fn sample_plain_13_tap(uv: vec2<f32>, view: u32) -> vec3<f32> {
-    let a = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-2,  2)).rgb;
-    let b = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0,  2)).rgb;
-    let c = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 2,  2)).rgb;
-    let d = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-2,  0)).rgb;
-    let e = textureSample(src_texture, src_sampler, uv, view).rgb;
-    let f = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 2,  0)).rgb;
-    let g = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-2, -2)).rgb;
-    let h = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0, -2)).rgb;
-    let i = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 2, -2)).rgb;
-    let j = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1,  1)).rgb;
-    let k = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1,  1)).rgb;
-    let l = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1, -1)).rgb;
-    let m = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1, -1)).rgb;
-    var sample = (a + c + g + i) * 0.03125;
-    sample += (b + d + f + h) * 0.0625;
-    sample += (e + j + k + l + m) * 0.125;
-    return sample;
+    let groups = sample_13_groups(uv, view);
+    return groups.g0 + groups.g1 + groups.g2 + groups.g3 + groups.g4;
 }
 
 fn sample_tent_3x3(uv: vec2<f32>, view: u32) -> vec3<f32> {
-    let a = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1,  1)).rgb;
-    let b = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0,  1)).rgb;
-    let c = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1,  1)).rgb;
-    let d = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1,  0)).rgb;
-    let e = textureSample(src_texture, src_sampler, uv, view).rgb;
-    let f = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1,  0)).rgb;
-    let g = textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1, -1)).rgb;
-    let h = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0, -1)).rgb;
-    let i = textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1, -1)).rgb;
+    let a = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1,  1)).rgb);
+    let b = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0,  1)).rgb);
+    let c = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1,  1)).rgb);
+    let d = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1,  0)).rgb);
+    let e = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view).rgb);
+    let f = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1,  0)).rgb);
+    let g = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1, -1)).rgb);
+    let h = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0, -1)).rgb);
+    let i = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1, -1)).rgb);
     var sample = e * 0.25;
     sample += (b + d + f + h) * 0.125;
     sample += (a + c + g + i) * 0.0625;
@@ -128,12 +114,10 @@ fn fs_downsample_first(in: fs::FullscreenVertexOutput) -> @location(0) vec4<f32>
     groups.g3 *= bm::karis_average(groups.g3);
     groups.g4 *= bm::karis_average(groups.g4);
     var sample = groups.g0 + groups.g1 + groups.g2 + groups.g3 + groups.g4;
-    // Clamp below f32::MAX to prevent NaN propagation through the downscale/upscale chain.
-    sample = clamp(sample, vec3<f32>(0.0), vec3<f32>(3.40282347e+37));
     if (uniforms.threshold_precomputations.x > 0.0) {
         sample = bm::soft_threshold(sample, uniforms.threshold_precomputations);
     }
-    return vec4<f32>(sample, 1.0);
+    return vec4<f32>(bm::positive_bloom_source(sample), 1.0);
 }
 
 #ifdef MULTIVIEW
@@ -178,5 +162,5 @@ fn fs_composite(in: fs::FullscreenVertexOutput) -> @location(0) vec4<f32> {
         uniforms.intensity,
         uniforms.energy_conserving,
     );
-    return vec4<f32>(rgb, scene.a);
+    return hdr::scene_color(rgb, scene.a);
 }

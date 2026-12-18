@@ -10,7 +10,6 @@
 //#mat_default _FogDensity float 0.1
 
 #import renderide::draw::per_draw as pd
-#import renderide::draw::types as dt
 #import renderide::frame::globals as rg
 #import renderide::frame::scene_depth_sample as sds
 #import renderide::material::variant_bits as vb
@@ -90,32 +89,11 @@ fn gradient_color(start_y: f32, end_y: f32) -> vec4<f32> {
     return mix(mat._AccumulationColorBottom, mat._AccumulationColorTop, clamp(avg_y, 0.0, 1.0));
 }
 
-fn object_space_accumulation_color(segment: vol::LocalSegment) -> vec4<f32> {
+fn accumulation_color(segment: vol::LocalSegment) -> vec4<f32> {
     if (kw_color_gradient()) {
         return gradient_color(segment.start.y, segment.end.y);
     }
     return mat._AccumulationColor;
-}
-
-fn world_space_accumulation_color(
-    draw: dt::PerDrawUniforms,
-    segment: vol::WorldSegment,
-) -> vec4<f32> {
-    if (!kw_color_gradient()) {
-        return mat._AccumulationColor;
-    }
-
-    var local_start = vol::world_to_object_position(draw, segment.start);
-    var local_end = vol::world_to_object_position(draw, segment.end);
-    local_start = vol::clamp_inside_unit_cube(
-        local_start,
-        vol::safe_normalize_or(local_start, vec3<f32>(0.0, 1.0, 0.0)),
-    );
-    local_end = vol::clamp_inside_unit_cube(
-        local_end,
-        vol::safe_normalize_or(local_end, vec3<f32>(0.0, 1.0, 0.0)),
-    );
-    return gradient_color(local_start.y, local_end.y);
 }
 
 fn apply_saturation(color: vec4<f32>) -> vec4<f32> {
@@ -161,39 +139,23 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let scene_depth = sds::scene_linear_depth(in.clip_pos, in.view_layer);
     let part_depth = sds::fragment_linear_depth(in.world_pos, in.view_layer);
 
-    var raw_distance: f32;
-    var acc_color: vec4<f32>;
-    if (kw_world_space()) {
-        let local_camera = vol::local_camera_position(draw, in.view_layer);
-        let local_dir = vol::safe_normalize_or(in.local_pos - local_camera, vec3<f32>(0.0, 0.0, 1.0));
-        let clipped_start = vol::clamp_inside_unit_cube(local_camera, -local_dir);
-        let clipped_depth = sds::fragment_linear_depth(
-            vol::object_to_world_position(draw, clipped_start),
-            in.view_layer,
-        );
-        if (clipped_depth > scene_depth) {
-            discard;
-        }
-
-        let camera_world = rg::camera_world_pos_for_view(in.view_layer);
-        let segment = vol::world_depth_limited_segment(camera_world, in.world_pos, scene_depth);
-        raw_distance = segment.distance;
-        acc_color = world_space_accumulation_color(draw, segment);
-    } else {
-        let segment = vol::local_depth_limited_segment(
-            draw,
-            in.local_pos,
-            scene_depth,
-            part_depth,
-            in.view_layer,
-        );
-        if (vol::distance_sqr(segment.camera, segment.end) < vol::distance_sqr(segment.camera, segment.start)) {
-            discard;
-        }
-        raw_distance = segment.distance;
-        acc_color = object_space_accumulation_color(segment);
+    let segment = vol::local_depth_limited_segment(
+        draw,
+        in.local_pos,
+        scene_depth,
+        part_depth,
+        in.view_layer,
+    );
+    if (segment.distance <= 0.0) {
+        discard;
     }
 
+    // Both modes share the visible interval and local gradient. Only the distance units change.
+    var raw_distance = segment.distance;
+    if (kw_world_space()) {
+        raw_distance = vol::world_segment_length(draw, segment);
+    }
+    let acc_color = accumulation_color(segment);
     let dist = accumulation_distance(raw_distance);
     let acc_base = max(dist * mat._AccumulationRate, 0.0);
     let acc = pow(acc_base, max(mat._GammaCurve, vol::VOLUME_EPSILON)) * acc_color;
