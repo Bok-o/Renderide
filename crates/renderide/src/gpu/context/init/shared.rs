@@ -17,6 +17,7 @@ use super::super::super::profiling::frame_cpu_gpu_timing::{
 };
 use super::super::super::sync::device_health::GpuDeviceHealth;
 use super::super::super::sync::mapped_buffer_health::GpuMappedBufferHealth;
+use super::super::surface::WindowSurface;
 use super::super::{GpuContext, GpuError, PrimaryOffscreenTargets};
 use crate::config::{GraphicsApiSetting, PresentationModeSetting};
 use crate::gpu::flight_recorder::GpuFlightRecorder;
@@ -93,14 +94,10 @@ pub(super) struct GpuContextParts {
     pub(super) device_health: Arc<GpuDeviceHealth>,
     /// Recent GPU/XR lifecycle events retained in memory.
     pub(super) flight_recorder: Arc<GpuFlightRecorder>,
-    /// Optional window-backed surface.
-    pub(super) surface: Option<wgpu::Surface<'static>>,
+    /// Window-backed surface and its recovery handles.
+    pub(super) window: Option<WindowSurface>,
     /// Active surface/offscreen configuration.
     pub(super) config: wgpu::SurfaceConfiguration,
-    /// Surface present modes.
-    pub(super) supported_present_modes: Vec<wgpu::PresentMode>,
-    /// Optional window owner.
-    pub(super) window: Option<Arc<dyn Window>>,
 }
 
 /// Windowed adapter-selection result before device creation.
@@ -111,6 +108,8 @@ pub(super) struct WindowAdapterSelection {
     pub(super) instance_flags: wgpu::InstanceFlags,
     /// Active backend set after wgpu environment overrides.
     pub(super) active_backends: wgpu::Backends,
+    /// Retained for surface recreation on the selected adapter.
+    pub(super) instance: wgpu::Instance,
     /// Surface created from the same wgpu instance used for adapter selection.
     pub(super) surface: wgpu::Surface<'static>,
     /// Compatible adapters in the order the windowed path should attempt them.
@@ -222,10 +221,7 @@ pub(super) fn assemble_context(parts: GpuContextParts) -> GpuContext {
         device_health: parts.device_health,
         flight_recorder: parts.flight_recorder,
         seen_device_lost_generation: 0,
-        surface_configured: parts.surface.is_some(),
-        surface: parts.surface,
         config: parts.config,
-        supported_present_modes: parts.supported_present_modes,
         window: parts.window,
         depth_attachment: None,
         depth_extent_px: (0, 0),
@@ -294,6 +290,7 @@ async fn select_window_adapters(
         graphics_api,
         instance_flags,
         active_backends,
+        instance,
         surface,
         adapters,
     })

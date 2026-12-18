@@ -121,7 +121,9 @@ impl ApplicationHandler for AppDriver {
                 return;
             }
             if matches!(event, WindowEvent::RedrawRequested) {
-                true
+                // Hidden windows tick on the event-loop timer. Unsolicited
+                // redraws must not bypass its cap.
+                !target.gpu().surface_suspended()
             } else {
                 let window = std::sync::Arc::clone(target.window());
 
@@ -178,8 +180,18 @@ impl ApplicationHandler for AppDriver {
             .map(|settings| settings.rendering.presentation_mode)
             .unwrap_or(PresentationModeSetting::Immediate);
         let frame_pacing_caps = self.runtime.desktop_frame_pacing_caps();
+        let now = std::time::Instant::now();
+        let surface_suspended = self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.gpu().surface_suspended());
         let plan = plan_redraw(RedrawInputs {
             has_window: self.target.is_some(),
+            surface_suspended,
+            monitor_refresh_millihertz: self
+                .target
+                .as_mut()
+                .and_then(|target| target.monitor_refresh_millihertz(now, surface_suspended)),
             exit_requested: self.exit_is_requested(),
             hmd_compositor_paced: self.hmd_compositor_paced_last_frame,
             presentation_mode,
@@ -187,7 +199,7 @@ impl ApplicationHandler for AppDriver {
             foreground_fps_cap: frame_pacing_caps.foreground_fps_cap,
             background_fps_cap: frame_pacing_caps.background_fps_cap,
             last_frame_start: self.frame_clock.last_frame_start(),
-            now: std::time::Instant::now(),
+            now,
         });
 
         crate::profiling::plot_fps_cap_active(plan.fps_cap);
@@ -208,6 +220,11 @@ impl ApplicationHandler for AppDriver {
                 if let Some(target) = self.target.as_ref() {
                     target.window().request_redraw();
                 }
+            }
+            RedrawDecision::TickWithoutRedraw => {
+                // Winit can stop delivering redraw requests while minimized.
+                // Drive the usual IPC, completion, and XR phases directly.
+                self.handle_redraw_requested(event_loop);
             }
             RedrawDecision::Idle => {}
         }
@@ -257,7 +274,9 @@ impl AppDriver {
                 if !self.exit_is_requested()
                     && let Some(target) = self.target.as_mut()
                 {
-                    target.reconfigure_physical_size(size.width, size.height);
+                    target
+                        .gpu_mut()
+                        .request_surface_resize(Some((size.width, size.height)));
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -265,7 +284,18 @@ impl AppDriver {
                 if !self.exit_is_requested()
                     && let Some(target) = self.target.as_mut()
                 {
-                    target.reconfigure_for_window();
+                    target.monitor_may_have_changed();
+                    target.gpu_mut().request_surface_resize(None);
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(target) = self.target.as_mut() {
+                    target.monitor_may_have_changed();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(target) = self.target.as_mut() {
+                    target.gpu_mut().set_surface_occluded(occluded);
                 }
             }
             _ => {}

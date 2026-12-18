@@ -68,6 +68,8 @@ impl RenderBackend {
             requirements,
             ViewFamilyGraphRequirements::from_frame_views(views.as_slice())
         );
+        // Recreating the window surface can change the graph's color format key.
+        self.surface_format = Some(gpu.config_format());
         // Live HUD edits to `[post_processing]` only take effect when the graph is rebuilt; check
         // each tick so signature flips (effect added or removed) take effect on the next frame.
         // Parameter-only edits do not flip the signature and avoid the rebuild cost.

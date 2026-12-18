@@ -428,7 +428,7 @@ impl fmt::Display for GpuFlightSurfaceSite {
 pub(crate) enum GpuFlightSurfaceAcquireOutcome {
     /// A surface texture was acquired.
     Acquired,
-    /// The acquire was skipped because the surface timed out or was occluded.
+    /// The acquire was skipped because the surface timed out or was unavailable.
     Skipped,
     /// The surface was reconfigured and the frame was skipped.
     Reconfigured,
@@ -465,10 +465,14 @@ pub(crate) enum GpuFlightSurfaceStatus {
 /// Surface reconfigure site.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GpuFlightSurfaceReconfigureSite {
-    /// Resize or acquire-recovery reconfigure.
+    /// Window extent change.
     Resize,
     /// Present-mode change reconfigure.
     PresentMode,
+    /// First recovery attempt on the existing surface.
+    Recovery,
+    /// Replacement of a persistently unavailable surface.
+    Recreate,
 }
 
 impl fmt::Display for GpuFlightSurfaceReconfigureSite {
@@ -476,6 +480,8 @@ impl fmt::Display for GpuFlightSurfaceReconfigureSite {
         f.write_str(match self {
             Self::Resize => "resize",
             Self::PresentMode => "present_mode",
+            Self::Recovery => "recovery",
+            Self::Recreate => "recreate",
         })
     }
 }

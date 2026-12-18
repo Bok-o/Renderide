@@ -28,7 +28,7 @@ pub struct PresentClearError {
 /// Result of attempting to acquire the swapchain for one frame.
 #[derive(Debug)]
 pub enum SurfaceFrameOutcome {
-    /// Timeout or occluded: skip recording and present for this frame.
+    /// Timeout, occlusion or unavailable surface: skip recording and present.
     Skip,
     /// Validation error: swapchain was reconfigured; skip this frame.
     Reconfigured,
@@ -133,7 +133,8 @@ pub fn acquire_surface_outcome(
     gpu: &mut GpuContext,
 ) -> Result<SurfaceFrameOutcome, PresentClearError> {
     let outcome = match gpu.acquire_with_recovery() {
-        Ok(f) => Ok(SurfaceFrameOutcome::Acquired(f)),
+        Ok(Some(f)) => Ok(SurfaceFrameOutcome::Acquired(f)),
+        Ok(None) => Ok(SurfaceFrameOutcome::Skip),
         Err(wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded) => {
             logger::debug!("surface timeout or occluded; skipping frame");
             Ok(SurfaceFrameOutcome::Skip)
@@ -141,11 +142,11 @@ pub fn acquire_surface_outcome(
         Err(wgpu::CurrentSurfaceTexture::Validation) => {
             logger::error!("surface validation error during acquire; reconfiguring");
             gpu.mark_mapped_buffers_invalid("surface acquire validation");
-            let (w, h) = gpu
-                .window_surface_size()
-                .unwrap_or_else(|| gpu.surface_extent_px());
-            gpu.reconfigure(w, h);
-            Ok(SurfaceFrameOutcome::Reconfigured)
+            if gpu.recover_surface_loss() {
+                Ok(SurfaceFrameOutcome::Reconfigured)
+            } else {
+                Ok(SurfaceFrameOutcome::Skip)
+            }
         }
         Err(e) => Err(PresentClearError { status: e }),
     };
