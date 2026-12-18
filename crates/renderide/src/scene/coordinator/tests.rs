@@ -170,19 +170,18 @@ impl SceneCoordinator {
         space.reflection_probes.extend(probes);
     }
 
-    /// Inserts a render space with skinned mesh renderers (unit tests only).
+    /// Sets skinned mesh renderers without discarding any seeded transforms (unit tests only).
     pub(crate) fn test_insert_skinned_mesh_renderers(
         &mut self,
         id: RenderSpaceId,
         renderers: Vec<SkinnedMeshRenderer>,
     ) {
-        self.spaces.insert(
-            id,
-            RenderSpaceState {
+        self.spaces
+            .entry(id)
+            .or_insert_with(|| RenderSpaceState {
                 id,
-                skinned_mesh_renderers: renderers,
                 ..Default::default()
-            },
-        );
+            })
+            .skinned_mesh_renderers = renderers;
     }
 }
