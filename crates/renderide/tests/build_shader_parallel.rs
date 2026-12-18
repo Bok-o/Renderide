@@ -10,5 +10,7 @@
     reason = "the included build-script module emits Cargo directives through println!"
 )]
 
+#[path = "../build_support/artifacts.rs"]
+mod artifacts;
 #[path = "../build_support/shader.rs"]
 mod shader;

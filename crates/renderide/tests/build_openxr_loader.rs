@@ -21,6 +21,7 @@ mod openxr_loader;
 #[test]
 fn artifact_dir_from_out_dir_handles_debug_dev_fast_and_cross_target() {
     for (out_dir, expected) in [
+        ("target/release/build/renderide/abc/out", "target/release"),
         ("target/debug/build/renderide-abc/out", "target/debug"),
         ("target/dev-fast/build/renderide-abc/out", "target/dev-fast"),
         (

@@ -15,7 +15,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        runner: >-
+          ${{ fromJSON(
+            github.ref_name == 'build/desktop/linux' && '["ubuntu-24.04","ubuntu-24.04-arm"]' ||
+            github.ref_name == 'build/desktop/macos' && '["macos-15","macos-15-intel"]' ||
+            '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","macos-15-intel"]') }}
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -29,6 +33,7 @@ jobs:
         with:
           key: unix-${{ matrix.runner }}
           cache-bin: "false"
+          cache-on-failure: true
       - name: Build and package
         run: bash scripts/package-unix.sh
       - name: Check extracted files and native host startup

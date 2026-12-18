@@ -26,7 +26,7 @@ pub(super) fn vk_physical_device_name(props: &vk::PhysicalDeviceProperties) -> S
         .device_name
         .iter()
         .take_while(|b| **b != 0)
-        .map(|b| *b as u8)
+        .map(|b| b.to_ne_bytes()[0])
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }

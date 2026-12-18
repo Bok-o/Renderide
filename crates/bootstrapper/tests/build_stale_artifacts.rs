@@ -16,6 +16,10 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 #[test]
 fn artifact_dir_from_out_dir_handles_profiles_and_cross_targets() {
     for (out_dir, expected) in [
+        (
+            "target/release/build/bootstrapper/abc/out",
+            "target/release",
+        ),
         ("target/debug/build/bootstrapper-abc/out", "target/debug"),
         (
             "target/dev-fast/build/bootstrapper-abc/out",

@@ -68,9 +68,7 @@ fn compose_all_shaders(
 }
 
 fn artifact_shader_package_dir(out_dir: &Path) -> Result<PathBuf, BuildError> {
-    out_dir
-        .ancestors()
-        .nth(3)
+    super::artifacts::artifact_dir_from_out_dir(out_dir)
         .map(|artifact_dir| artifact_dir.join("shaders"))
         .ok_or_else(|| {
             BuildError::Message(format!(

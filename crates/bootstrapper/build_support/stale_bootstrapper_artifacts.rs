@@ -6,13 +6,19 @@ use std::path::{Path, PathBuf};
 
 const STALE_BOOTSTRAPPER_ARTIFACTS: [&str; 2] = ["bootstrapper", "bootstrapper.exe"];
 
-/// Derives the Cargo artifact profile directory from `OUT_DIR`.
-///
-/// Cargo sets `OUT_DIR` to `target/<profile>/build/<pkg>-<hash>/out`; walking up three
-/// components recovers `target/<profile>`. Cross-target builds already include the target triple
-/// in `OUT_DIR`, so the same derivation yields `target/<triple>/<profile>`.
+/// Locate the profile directory in both build/<package>-<hash>/out and
+/// build/<package>/<hash>/out layouts, including custom and cross-target profiles.
 pub(crate) fn artifact_dir_from_out_dir(out_dir: &Path) -> Option<PathBuf> {
-    out_dir.ancestors().nth(3).map(Path::to_path_buf)
+    if !out_dir.ends_with("out") {
+        return None;
+    }
+    out_dir
+        .ancestors()
+        .skip(2)
+        .take(2)
+        .find(|path| path.ends_with("build"))?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// Removes stale top-level `bootstrapper` launcher artifacts for the current Cargo output dir.
