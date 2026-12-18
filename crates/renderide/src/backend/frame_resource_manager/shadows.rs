@@ -164,8 +164,8 @@ impl FrameResourceManager {
         let planning_views = views
             .into_iter()
             .map(|(view_id, origin, draw_plan)| ShadowPlanningView {
-                view_id,
                 origin,
+                view_id,
                 draw_plan,
             })
             .collect::<Vec<_>>();
