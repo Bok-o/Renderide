@@ -58,6 +58,7 @@ pub fn base_paths() -> Vec<PathBuf> {
         vec![
             home.join(".local").join("share").join("Steam"),
             home.join(".steam").join("steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         ]
     }
 

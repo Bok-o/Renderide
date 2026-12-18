@@ -7,4 +7,4 @@ mod spawn;
 
 pub use output::spawn_output_drainer;
 pub use priority::set_host_above_normal_priority;
-pub use spawn::spawn_host;
+pub(crate) use spawn::{HostLaunch, spawn_host};

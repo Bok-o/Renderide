@@ -19,7 +19,17 @@ pub fn find_dotnet_for_host(resonite_dir: &Path) -> PathBuf {
         }
     };
     for c in candidates {
-        if c.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !c
+                .metadata()
+                .is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+            {
+                continue;
+            }
+        }
+        if c.is_file() {
             return c;
         }
     }
@@ -40,6 +50,10 @@ mod tests {
         let bundled = tmp.join("dotnet-runtime").join("dotnet");
         fs::create_dir_all(bundled.parent().unwrap()).unwrap();
         fs::write(&bundled, b"").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bundled, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(find_dotnet_for_host(&tmp), PathBuf::from("dotnet"));
+        fs::set_permissions(&bundled, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(find_dotnet_for_host(&tmp), bundled);
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -16,6 +16,7 @@ name = "renderide-sign-release-manifest"
 path = "src/bin/renderide-sign-release-manifest.rs"
 
 [dependencies]
+tempfile = "3.27"
 interprocess = { path = "../interprocess" }
 logger = { path = "../logger" }
 thiserror = "2.0"
@@ -58,7 +59,6 @@ embed-manifest = "1.5"
 
 [dev-dependencies]
 logger = { path = "../logger" }
-tempfile = "3.27"
 
 [lints]
 workspace = true

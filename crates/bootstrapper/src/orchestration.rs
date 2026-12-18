@@ -4,7 +4,6 @@
 //! [`crate::ipc::RENDERIDE_INTERPROCESS_DIR_ENV`].
 
 use std::env;
-use std::process::Child;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
@@ -91,8 +90,8 @@ fn start_host_with_drainers(
     args: &[String],
     lifetime: &ChildLifetimeGroup,
     log_timestamp: &str,
-) -> Result<Child, std::io::Error> {
-    let mut child = host::spawn_host(config, args, lifetime)?;
+) -> Result<host::HostLaunch, std::io::Error> {
+    let (mut child, runtime_config) = host::spawn_host(config, args, lifetime)?;
     logger::info!("Process started. Id: {}", child.id());
 
     host::set_host_above_normal_priority(&child);
@@ -109,7 +108,7 @@ fn start_host_with_drainers(
         let _stderr_drainer = host::spawn_output_drainer(host_log_path, stderr, "[Host stderr]");
     }
 
-    Ok(child)
+    Ok((child, runtime_config))
 }
 
 /// Installs Ctrl+C handler on macOS to set `cancel`.
@@ -158,8 +157,9 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
     let args = assemble_host_args(host_args, &config.shared_memory_prefix);
     logger::info!("Host args: {:?}", args);
 
-    let host_process = start_host_with_drainers(config, &args, &lifetime, &log_timestamp)
-        .map_err(BootstrapError::Io)?;
+    let (host_process, _runtime_config) =
+        start_host_with_drainers(config, &args, &lifetime, &log_timestamp)
+            .map_err(BootstrapError::Io)?;
 
     let host_child = SharedChildSlot::with_child(host_process);
     let renderer_child = SharedChildSlot::empty();

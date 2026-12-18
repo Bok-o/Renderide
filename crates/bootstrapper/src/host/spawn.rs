@@ -31,12 +31,15 @@ fn finish_spawn(mut cmd: Command, lifetime: &ChildLifetimeGroup) -> std::io::Res
     Ok(child)
 }
 
+/// The optional config must outlive dotnet startup.
+pub(crate) type HostLaunch = (Child, Option<tempfile::TempPath>);
+
 /// Spawns the Renderite Host and registers it with `lifetime`.
 pub fn spawn_host(
     config: &ResoBootConfig,
     args: &[String],
     lifetime: &ChildLifetimeGroup,
-) -> std::io::Result<Child> {
+) -> std::io::Result<HostLaunch> {
     if config.is_wine {
         logger::info!("Detected Wine; altering startup sequence accordingly.");
         strip_windows_desktop_from_runtime_config(&config.runtime_config);
@@ -44,11 +47,11 @@ pub fn spawn_host(
         let mut cmd = Command::new("start");
         cmd.args(["/b", "/unix", "./LinuxBootstrap.sh"]).args(args);
         apply_host_stdio(&mut cmd, &config.current_directory);
-        finish_spawn(cmd, lifetime)
+        Ok((finish_spawn(cmd, lifetime)?, None))
     } else {
-        let resonite_dir = paths::resolve_resonite_dir(config.resonite_dir.as_deref())?;
+        let resonite_dir =
+            std::path::absolute(paths::resolve_resonite_dir(config.resonite_dir.as_deref())?)?;
         logger::info!("Resonite dir: {:?}", resonite_dir);
-        prepare_native_host_runtime_config(&resonite_dir);
 
         let dotnet = paths::find_dotnet_for_host(&resonite_dir);
         let host_dll: PathBuf = resonite_dir.join(paths::RENDERITE_HOST_DLL);
@@ -68,8 +71,16 @@ pub fn spawn_host(
             host_dll
         );
         let mut cmd = Command::new(&dotnet);
+        let runtime_config = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            prepare_native_host_runtime_config(&resonite_dir)?
+        } else {
+            None
+        };
+        if let Some(path) = &runtime_config {
+            cmd.args(["exec", "--runtimeconfig"]).arg(path);
+        }
         cmd.arg(&host_dll).args(args);
         apply_host_stdio(&mut cmd, &resonite_dir);
-        finish_spawn(cmd, lifetime)
+        Ok((finish_spawn(cmd, lifetime)?, runtime_config))
     }
 }

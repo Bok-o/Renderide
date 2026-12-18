@@ -6,85 +6,116 @@ use std::path::Path;
 use serde_json::Value;
 
 /// Runtime configuration file shipped next to `Renderite.Host.dll`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const RENDERITE_HOST_RUNTIME_CONFIG: &str = "Renderite.Host.runtimeconfig.json";
 
-/// Removes `Microsoft.WindowsDesktop.App` from `runtimeOptions.frameworks` for native Unix compatibility.
-pub fn strip_windows_desktop_from_runtime_config(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    let contents = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            logger::warn!("Could not read runtime config {:?}: {}", path, e);
-            return;
-        }
-    };
-    let mut json: Value = match serde_json::from_str(&contents) {
-        Ok(j) => j,
-        Err(e) => {
-            logger::warn!("Could not parse runtime config {:?}: {}", path, e);
-            return;
-        }
-    };
-    let stripped_any = if let Some(frameworks) = json
+fn without_windows_desktop(contents: &[u8]) -> std::io::Result<Option<Value>> {
+    let mut json: Value =
+        serde_json::from_slice(contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(contents))?;
+    let Some(frameworks) = json
         .get_mut("runtimeOptions")
-        .and_then(|o| o.get_mut("frameworks"))
-        .and_then(|f| f.as_array_mut())
-    {
-        let before_len = frameworks.len();
-        frameworks.retain(|node| {
-            node.get("name").and_then(|n| n.as_str()) != Some("Microsoft.WindowsDesktop.App")
-        });
-        before_len != frameworks.len()
-    } else {
-        false
+        .and_then(|options| options.get_mut("frameworks"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(None);
     };
-    if !stripped_any {
-        return;
-    }
-    let new_contents = match serde_json::to_string_pretty(&json) {
-        Ok(s) => s,
-        Err(e) => {
-            logger::warn!("Could not serialize runtime config {:?}: {}", path, e);
-            return;
+    let before = frameworks.len();
+    frameworks.retain(|entry| {
+        entry.get("name").and_then(Value::as_str) != Some("Microsoft.WindowsDesktop.App")
+    });
+    Ok((frameworks.len() != before).then_some(json))
+}
+
+/// The Wine wrapper launches its own dotnet command and reads the depot config directly.
+pub fn strip_windows_desktop_from_runtime_config(path: &Path) {
+    let result = (|| -> std::io::Result<()> {
+        if let Some(json) = without_windows_desktop(&fs::read(path)?)? {
+            fs::write(path, serde_json::to_vec_pretty(&json)?)?;
         }
-    };
-    if let Err(e) = fs::write(path, new_contents) {
-        logger::warn!("Could not write runtime config {:?}: {}", path, e);
+        Ok(())
+    })();
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        logger::warn!("Could not adjust Wine runtime config {path:?}: {error}");
     }
 }
 
-/// Returns the runtimeconfig path for a native Host launch directory.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn host_runtime_config_path(resonite_dir: &Path) -> std::path::PathBuf {
-    resonite_dir.join(RENDERITE_HOST_RUNTIME_CONFIG)
+/// Native Unix launches can share a read-only Windows depot. Keep this file alive
+/// until the host exits because dotnet opens it asynchronously after spawn.
+pub(super) fn prepare_native_host_runtime_config(
+    resonite_dir: &Path,
+) -> std::io::Result<Option<tempfile::TempPath>> {
+    let path = resonite_dir.join(RENDERITE_HOST_RUNTIME_CONFIG);
+    let contents = match fs::read(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(json) = without_windows_desktop(&contents)? else {
+        return Ok(None);
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix("renderide-")
+        .suffix(".runtimeconfig.json")
+        .tempfile()?;
+    serde_json::to_writer(&mut file, &json)?;
+    Ok(Some(file.into_temp_path()))
 }
-
-/// Applies runtimeconfig adjustments needed before native Unix Host startup.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn prepare_native_host_runtime_config(resonite_dir: &Path) {
-    strip_windows_desktop_from_runtime_config(&host_runtime_config_path(resonite_dir));
-}
-
-/// Keeps native Host startup preparation explicit on platforms without runtimeconfig edits.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn prepare_native_host_runtime_config(_resonite_dir: &Path) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn host_runtime_config_path_uses_host_directory() {
-        let root = std::path::PathBuf::from("renderite-host");
-
+    fn native_override_keeps_the_original_depot_intact() {
+        let depot = tempfile::tempdir().unwrap();
+        let path = depot.path().join(RENDERITE_HOST_RUNTIME_CONFIG);
+        let config = json!({"runtimeOptions":{
+            "tfm":"net11.0",
+            "frameworks":[
+                {"name":"Microsoft.NETCore.App","version":"11.0.0"},
+                {"name":"Microsoft.WindowsDesktop.App","version":"11.0.0"}
+            ],
+            "configProperties":{"example":true}
+        }});
+        let bytes = serde_json::to_vec(&config).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let temp = prepare_native_host_runtime_config(depot.path())
+            .unwrap()
+            .unwrap();
+        let copy = temp.to_path_buf();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let mut expected = config;
+        expected["runtimeOptions"]["frameworks"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
         assert_eq!(
-            host_runtime_config_path(&root),
-            root.join(RENDERITE_HOST_RUNTIME_CONFIG)
+            serde_json::from_slice::<Value>(&fs::read(&copy).unwrap()).unwrap(),
+            expected
+        );
+        drop(temp);
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn native_override_skips_missing_and_portable_configs() {
+        let depot = tempfile::tempdir().unwrap();
+        assert!(
+            prepare_native_host_runtime_config(depot.path())
+                .unwrap()
+                .is_none()
+        );
+        fs::write(
+            depot.path().join(RENDERITE_HOST_RUNTIME_CONFIG),
+            br#"{"runtimeOptions":{"frameworks":[{"name":"Microsoft.NETCore.App"}]}}"#,
+        )
+        .unwrap();
+        assert!(
+            prepare_native_host_runtime_config(depot.path())
+                .unwrap()
+                .is_none()
         );
     }
 
