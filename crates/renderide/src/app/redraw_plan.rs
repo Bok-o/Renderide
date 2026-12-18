@@ -1,8 +1,12 @@
 //! Redraw scheduling decisions for the windowed driver event loop.
 
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use crate::config::PresentationModeSetting;
+
+/// Host frame cadence until winit reports a monitor refresh rate.
+const DEFAULT_REFRESH_HZ: f64 = 60.0;
 
 /// Redraw action for the next `about_to_wait` event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,6 +15,8 @@ pub(crate) enum RedrawDecision {
     WaitUntil(Instant),
     /// Request a redraw immediately.
     RedrawNow,
+    /// Tick directly when the window may not receive redraw events.
+    TickWithoutRedraw,
     /// Do not request another redraw.
     Idle,
 }
@@ -31,6 +37,10 @@ pub(crate) struct RedrawPlan {
 pub(crate) struct RedrawInputs {
     /// Whether the app has a window that can receive redraw requests.
     pub(crate) has_window: bool,
+    /// Whether the desktop surface is hidden or awaiting recovery.
+    pub(crate) surface_suspended: bool,
+    /// Last known refresh rate of the monitor containing this window.
+    pub(crate) monitor_refresh_millihertz: Option<NonZeroU32>,
     /// Whether the app has already requested event-loop exit.
     pub(crate) exit_requested: bool,
     /// Whether HMD compositor pacing owns frame cadence for the next redraw.
@@ -50,18 +60,14 @@ pub(crate) struct RedrawInputs {
 }
 
 /// Wall-clock minimum spacing between redraws for a positive FPS cap.
-pub(crate) fn min_interval_for_fps_cap(cap: u32) -> Option<Duration> {
-    if cap == 0 {
-        None
-    } else {
-        Some(Duration::from_secs_f64(1.0 / f64::from(cap)))
-    }
+fn min_interval_for_fps_cap(cap: f64) -> Option<Duration> {
+    (cap > 0.0).then(|| Duration::from_secs_f64(1.0 / cap))
 }
 
 /// Returns the next redraw deadline for the configured desktop FPS cap.
-pub(crate) fn next_redraw_wait_until(
+fn next_redraw_wait_until(
     last_frame_start: Option<Instant>,
-    cap: u32,
+    cap: f64,
     now: Instant,
 ) -> Option<Instant> {
     let min_interval = min_interval_for_fps_cap(cap)?;
@@ -80,36 +86,52 @@ pub(crate) fn plan_redraw(inputs: RedrawInputs) -> RedrawPlan {
         };
     }
 
-    if inputs.hmd_compositor_paced || inputs.presentation_mode.is_presentation_paced() {
-        return RedrawPlan {
-            decision: RedrawDecision::RedrawNow,
-            fps_cap: 0,
-            wait_ms: 0.0,
-        };
-    }
-
-    let cap = if inputs.window_has_keyboard_focus {
+    let desktop_cap = if inputs.window_has_keyboard_focus {
         inputs.foreground_fps_cap
     } else {
         inputs.background_fps_cap
     };
-    if let Some(deadline) = next_redraw_wait_until(inputs.last_frame_start, cap, inputs.now) {
+    let cap_hz = if inputs.hmd_compositor_paced {
+        0.0
+    } else if inputs.surface_suspended {
+        // Without a present there is no vsync to pace host frame exchange.
+        let refresh_hz = inputs
+            .monitor_refresh_millihertz
+            .map_or(DEFAULT_REFRESH_HZ, |rate| f64::from(rate.get()) / 1000.0);
+        if desktop_cap == 0 {
+            refresh_hz
+        } else {
+            refresh_hz.min(f64::from(desktop_cap))
+        }
+    } else if inputs.presentation_mode.is_presentation_paced() {
+        0.0
+    } else {
+        f64::from(desktop_cap)
+    };
+    // Only the diagnostics plot uses whole FPS. Preserve fractional refresh for deadlines.
+    let fps_cap = cap_hz.round() as u32;
+    if let Some(deadline) = next_redraw_wait_until(inputs.last_frame_start, cap_hz, inputs.now) {
         return RedrawPlan {
             decision: RedrawDecision::WaitUntil(deadline),
-            fps_cap: cap,
+            fps_cap,
             wait_ms: deadline.saturating_duration_since(inputs.now).as_secs_f64() * 1000.0,
         };
     }
 
     RedrawPlan {
-        decision: RedrawDecision::RedrawNow,
-        fps_cap: cap,
+        decision: if inputs.surface_suspended {
+            RedrawDecision::TickWithoutRedraw
+        } else {
+            RedrawDecision::RedrawNow
+        },
+        fps_cap,
         wait_ms: 0.0,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::time::{Duration, Instant};
 
     use super::{
@@ -120,9 +142,9 @@ mod tests {
     #[test]
     fn uncapped_never_waits() {
         let t0 = Instant::now();
-        assert_eq!(next_redraw_wait_until(Some(t0), 0, t0), None);
+        assert_eq!(next_redraw_wait_until(Some(t0), 0.0, t0), None);
         assert_eq!(
-            next_redraw_wait_until(Some(t0), 0, t0 + Duration::from_secs(1)),
+            next_redraw_wait_until(Some(t0), 0.0, t0 + Duration::from_secs(1)),
             None
         );
     }
@@ -130,16 +152,16 @@ mod tests {
     #[test]
     fn cold_start_never_waits() {
         let now = Instant::now();
-        assert_eq!(next_redraw_wait_until(None, 60, now), None);
+        assert_eq!(next_redraw_wait_until(None, 60.0, now), None);
     }
 
     #[test]
     fn cap_60_waits_until_next_tick() {
         let t0 = Instant::now();
-        let min_i = min_interval_for_fps_cap(60).expect("60 fps");
+        let min_i = min_interval_for_fps_cap(60.0).expect("60 fps");
         let just_after = t0 + min_i / 4;
         assert_eq!(
-            next_redraw_wait_until(Some(t0), 60, just_after),
+            next_redraw_wait_until(Some(t0), 60.0, just_after),
             Some(t0 + min_i)
         );
     }
@@ -147,9 +169,9 @@ mod tests {
     #[test]
     fn boundary_now_equals_deadline_allows_redraw() {
         let t0 = Instant::now();
-        let min_i = min_interval_for_fps_cap(60).expect("60 fps");
+        let min_i = min_interval_for_fps_cap(60.0).expect("60 fps");
         let deadline = t0 + min_i;
-        assert_eq!(next_redraw_wait_until(Some(t0), 60, deadline), None);
+        assert_eq!(next_redraw_wait_until(Some(t0), 60.0, deadline), None);
     }
 
     #[test]
@@ -158,6 +180,8 @@ mod tests {
         let now = t0 + Duration::from_millis(1);
         let plan = plan_redraw(RedrawInputs {
             has_window: true,
+            surface_suspended: false,
+            monitor_refresh_millihertz: None,
             exit_requested: false,
             hmd_compositor_paced: false,
             presentation_mode: PresentationModeSetting::Immediate,
@@ -178,6 +202,8 @@ mod tests {
         let now = t0 + Duration::from_millis(1);
         let plan = plan_redraw(RedrawInputs {
             has_window: true,
+            surface_suspended: false,
+            monitor_refresh_millihertz: None,
             exit_requested: false,
             hmd_compositor_paced: false,
             presentation_mode: PresentationModeSetting::Immediate,
@@ -194,7 +220,7 @@ mod tests {
     #[test]
     fn redraw_plan_keeps_waiting_after_pre_deadline_wakeups() {
         let t0 = Instant::now();
-        let min_i = min_interval_for_fps_cap(30).expect("30 fps");
+        let min_i = min_interval_for_fps_cap(30.0).expect("30 fps");
         for now in [
             t0 + min_i / 8,
             t0 + min_i / 2,
@@ -202,6 +228,8 @@ mod tests {
         ] {
             let plan = plan_redraw(RedrawInputs {
                 has_window: true,
+                surface_suspended: false,
+                monitor_refresh_millihertz: None,
                 exit_requested: false,
                 hmd_compositor_paced: false,
                 presentation_mode: PresentationModeSetting::Immediate,
@@ -223,6 +251,8 @@ mod tests {
         assert_eq!(
             plan_redraw(RedrawInputs {
                 has_window: true,
+                surface_suspended: false,
+                monitor_refresh_millihertz: None,
                 exit_requested: false,
                 hmd_compositor_paced: false,
                 presentation_mode: PresentationModeSetting::Immediate,
@@ -237,6 +267,8 @@ mod tests {
         );
         let hmd_paced = plan_redraw(RedrawInputs {
             has_window: true,
+            surface_suspended: false,
+            monitor_refresh_millihertz: None,
             exit_requested: false,
             hmd_compositor_paced: true,
             presentation_mode: PresentationModeSetting::Immediate,
@@ -257,6 +289,8 @@ mod tests {
         let now = t0 + Duration::from_millis(1);
         let plan = plan_redraw(RedrawInputs {
             has_window: true,
+            surface_suspended: false,
+            monitor_refresh_millihertz: None,
             exit_requested: false,
             hmd_compositor_paced: false,
             presentation_mode: PresentationModeSetting::Immediate,
@@ -273,6 +307,115 @@ mod tests {
     }
 
     #[test]
+    fn hidden_window_defaults_to_sixty_hz_until_monitor_is_known() {
+        let t0 = Instant::now();
+        for presentation_mode in [
+            PresentationModeSetting::Immediate,
+            PresentationModeSetting::Fifo,
+        ] {
+            let inputs = RedrawInputs {
+                has_window: true,
+                surface_suspended: true,
+                monitor_refresh_millihertz: None,
+                exit_requested: false,
+                hmd_compositor_paced: false,
+                presentation_mode,
+                window_has_keyboard_focus: true,
+                foreground_fps_cap: 0,
+                background_fps_cap: 0,
+                last_frame_start: Some(t0),
+                now: t0 + Duration::from_millis(1),
+            };
+            let deadline = t0 + Duration::from_secs_f64(1.0 / 60.0);
+            let plan = plan_redraw(inputs);
+            assert_eq!(plan.decision, RedrawDecision::WaitUntil(deadline));
+            assert_eq!(plan.fps_cap, 60);
+            assert_eq!(
+                plan_redraw(RedrawInputs {
+                    now: deadline,
+                    ..inputs
+                })
+                .decision,
+                RedrawDecision::TickWithoutRedraw
+            );
+            let known_monitor = RedrawInputs {
+                monitor_refresh_millihertz: NonZeroU32::new(144_000),
+                ..inputs
+            };
+            assert_eq!(
+                plan_redraw(known_monitor).decision,
+                RedrawDecision::WaitUntil(t0 + Duration::from_secs_f64(1.0 / 144.0))
+            );
+            assert_eq!(
+                plan_redraw(RedrawInputs {
+                    surface_suspended: false,
+                    ..known_monitor
+                })
+                .decision,
+                RedrawDecision::RedrawNow
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_vsync_ticks_respect_fractional_refresh_and_the_active_cap() {
+        let start = Instant::now();
+        for (millihertz, focused, expected_hz) in [
+            (59_940, true, 59.94_f64),
+            (75_000, true, 75.0),
+            (144_000, true, 120.0),
+            (144_000, false, 30.0),
+            (0, false, 30.0),
+        ] {
+            let inputs = RedrawInputs {
+                has_window: true,
+                surface_suspended: true,
+                monitor_refresh_millihertz: NonZeroU32::new(millihertz),
+                exit_requested: false,
+                hmd_compositor_paced: false,
+                presentation_mode: PresentationModeSetting::Fifo,
+                window_has_keyboard_focus: focused,
+                foreground_fps_cap: 120,
+                background_fps_cap: 30,
+                last_frame_start: Some(start),
+                now: start,
+            };
+            let deadline = start + Duration::from_secs_f64(1.0 / expected_hz);
+            let plan = plan_redraw(inputs);
+            assert_eq!(plan.decision, RedrawDecision::WaitUntil(deadline));
+            assert_eq!(plan.fps_cap, expected_hz.round() as u32);
+            assert_eq!(
+                plan_redraw(RedrawInputs {
+                    now: deadline,
+                    ..inputs
+                })
+                .decision,
+                RedrawDecision::TickWithoutRedraw
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_mirror_does_not_cap_compositor_paced_ticks() {
+        let now = Instant::now();
+        let plan = plan_redraw(RedrawInputs {
+            has_window: true,
+            surface_suspended: true,
+            monitor_refresh_millihertz: NonZeroU32::new(60_000),
+            exit_requested: false,
+            hmd_compositor_paced: true,
+            presentation_mode: PresentationModeSetting::Fifo,
+            window_has_keyboard_focus: false,
+            foreground_fps_cap: 60,
+            background_fps_cap: 15,
+            last_frame_start: Some(now),
+            now,
+        });
+        assert_eq!(plan.decision, RedrawDecision::TickWithoutRedraw);
+        assert_eq!(plan.fps_cap, 0);
+    }
+
+    #[test]
     fn redraw_plan_redraws_immediately_when_presentation_mode_is_paced() {
         let t0 = Instant::now();
         let now = t0 + Duration::from_millis(1);
@@ -285,6 +428,8 @@ mod tests {
             for window_has_keyboard_focus in [true, false] {
                 let plan = plan_redraw(RedrawInputs {
                     has_window: true,
+                    surface_suspended: false,
+                    monitor_refresh_millihertz: None,
                     exit_requested: false,
                     hmd_compositor_paced: false,
                     presentation_mode,
@@ -311,6 +456,8 @@ mod tests {
         ] {
             let plan = plan_redraw(RedrawInputs {
                 has_window: true,
+                surface_suspended: false,
+                monitor_refresh_millihertz: None,
                 exit_requested: false,
                 hmd_compositor_paced: false,
                 presentation_mode,
@@ -332,6 +479,8 @@ mod tests {
         assert_eq!(
             plan_redraw(RedrawInputs {
                 has_window: false,
+                surface_suspended: false,
+                monitor_refresh_millihertz: None,
                 exit_requested: false,
                 hmd_compositor_paced: false,
                 presentation_mode: PresentationModeSetting::Immediate,
@@ -347,6 +496,8 @@ mod tests {
         assert_eq!(
             plan_redraw(RedrawInputs {
                 has_window: true,
+                surface_suspended: false,
+                monitor_refresh_millihertz: None,
                 exit_requested: true,
                 hmd_compositor_paced: true,
                 presentation_mode: PresentationModeSetting::Immediate,

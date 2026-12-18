@@ -9,6 +9,7 @@ use super::super::super::adapter::msaa_support::MsaaSupport;
 use super::super::super::limits::GpuLimits;
 use super::super::super::sync::device_health::GpuDeviceHealth;
 use super::super::super::sync::mapped_buffer_health::GpuMappedBufferHealth;
+use super::super::surface::WindowSurface;
 use super::super::{GpuContext, GpuError};
 use super::shared::{
     GpuContextParts, GpuRuntimeHandles, adapter_info_field_or_unreported, assemble_context,
@@ -58,15 +59,14 @@ impl GpuContext {
         let surface_safe: wgpu::Surface<'static> = instance
             .create_surface(window.clone())
             .map_err(|e| GpuError::Surface(format!("{e:?}")))?;
-        let size = window.surface_size();
-        let supported_present_modes = surface_safe.get_capabilities(adapter).present_modes;
-        let mut config = surface_safe
-            .get_default_config(adapter, size.width.max(1), size.height.max(1))
-            .ok_or(GpuError::SurfaceUnsupported)?;
-        config.present_mode = presentation_mode.resolve_present_mode(&supported_present_modes);
-        config.desired_maximum_frame_latency = max_frame_latency;
-        GpuContext::configure_surface_checked(&surface_safe, device.as_ref(), &config)
-            .map_err(GpuError::SurfaceConfigure)?;
+        let (config, supported_present_modes) = WindowSurface::initial_config(
+            &surface_safe,
+            adapter,
+            device.as_ref(),
+            window.as_ref(),
+            presentation_mode,
+            max_frame_latency,
+        )?;
         let limits = GpuLimits::try_new(device.as_ref(), adapter)?;
         let depth_stencil_format = crate::gpu::main_forward_depth_stencil_format(device.features());
         let msaa = MsaaSupport::discover(
@@ -116,10 +116,16 @@ impl GpuContext {
             mapped_buffer_health,
             device_health,
             flight_recorder,
-            surface: Some(surface_safe),
+            window: Some(WindowSurface::new(
+                window,
+                instance.clone(),
+                adapter.clone(),
+                surface_safe,
+                &config,
+                presentation_mode,
+                supported_present_modes,
+            )),
             config,
-            supported_present_modes,
-            window: Some(window),
         }))
     }
 }

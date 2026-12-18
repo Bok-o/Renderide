@@ -10,6 +10,7 @@ use super::super::super::adapter::msaa_support::MsaaSupport;
 use super::super::super::limits::GpuLimits;
 use super::super::super::sync::device_health::GpuDeviceHealth;
 use super::super::super::sync::mapped_buffer_health::GpuMappedBufferHealth;
+use super::super::surface::WindowSurface;
 use super::super::{GpuContext, GpuError};
 use super::shared::{
     GpuContextParts, GpuRuntimeHandles, WindowAdapterLogFields, WindowAdapterSelection,
@@ -39,7 +40,7 @@ struct ConfiguredWindowGpu {
     device: Arc<wgpu::Device>,
     /// Submission queue paired with the logical device.
     queue: wgpu::Queue,
-    /// Surface configuration that has already passed `Surface::configure`.
+    /// Initial configuration. Zero-sized windows defer configuration until restore.
     config: wgpu::SurfaceConfiguration,
     /// Present modes advertised by the surface for this adapter.
     supported_present_modes: Vec<wgpu::PresentMode>,
@@ -180,7 +181,8 @@ async fn try_window_context_for_selection(
                     power_preference,
                 );
                 return assemble_window_context(
-                    &adapter,
+                    selection.instance,
+                    adapter,
                     surface_safe,
                     Arc::clone(window),
                     selection_log,
@@ -224,15 +226,14 @@ async fn configure_window_gpu_for_adapter(
     .await?;
 
     let limits = GpuLimits::try_new(device.as_ref(), adapter)?;
-    let size = window.surface_size();
-    let supported_present_modes = surface.get_capabilities(adapter).present_modes;
-    let mut config = surface
-        .get_default_config(adapter, size.width.max(1), size.height.max(1))
-        .ok_or(GpuError::SurfaceUnsupported)?;
-    config.present_mode = presentation_mode.resolve_present_mode(&supported_present_modes);
-    config.desired_maximum_frame_latency = max_frame_latency;
-    GpuContext::configure_surface_checked(surface, device.as_ref(), &config)
-        .map_err(GpuError::SurfaceConfigure)?;
+    let (config, supported_present_modes) = WindowSurface::initial_config(
+        surface,
+        adapter,
+        device.as_ref(),
+        window.as_ref(),
+        presentation_mode,
+        max_frame_latency,
+    )?;
 
     let adapter_info = adapter.get_info();
     let depth_stencil_format = crate::gpu::main_forward_depth_stencil_format(required_features);
@@ -259,7 +260,8 @@ async fn configure_window_gpu_for_adapter(
 
 /// Builds the final [`GpuContext`] from a surface-configured adapter candidate.
 fn assemble_window_context(
-    adapter: &wgpu::Adapter,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     surface: wgpu::Surface<'static>,
     window: Arc<dyn Window>,
     selection_log: WindowAdapterLogFields,
@@ -277,7 +279,7 @@ fn assemble_window_context(
     log_device_capability_summary("GPU", prepared.device.as_ref());
 
     let gpu_profiler = try_gpu_profiler(
-        adapter,
+        &adapter,
         prepared.device.as_ref(),
         &prepared.queue,
         "GPU profiler unavailable: adapter lacks TIMESTAMP_QUERY; \
@@ -308,10 +310,16 @@ fn assemble_window_context(
         mapped_buffer_health: prepared.mapped_buffer_health,
         device_health: prepared.device_health,
         flight_recorder: prepared.flight_recorder,
-        surface: Some(surface),
+        window: Some(WindowSurface::new(
+            window,
+            instance,
+            adapter,
+            surface,
+            &prepared.config,
+            presentation_mode,
+            prepared.supported_present_modes,
+        )),
         config: prepared.config,
-        supported_present_modes: prepared.supported_present_modes,
-        window: Some(window),
     }))
 }
 

@@ -130,9 +130,7 @@ impl GpuContext {
             mapped_buffer_health,
             device_health,
             flight_recorder,
-            surface: None,
             config,
-            supported_present_modes: Vec::new(),
             window: None,
         }))
     }
