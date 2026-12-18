@@ -16,6 +16,7 @@ use wgpu::hal::api::Vulkan as HalVulkan;
 use wgpu::hal::{self, MemoryFlags};
 
 use super::XrWgpuHandles;
+use crate::gpu::driver_thread::XrSwapchain;
 
 /// Two array layers (left / right) for `PRIMARY_STEREO`.
 pub const XR_VIEW_COUNT: u32 = 2;
@@ -73,7 +74,7 @@ pub struct XrStereoSwapchain {
     /// projection layer for `xrEndFrame` while the main thread retains shared ownership
     /// across ticks. The runtime is the sole owner of the underlying `VkImage`s and frees
     /// them on `xrDestroySwapchain`.
-    pub handle: Arc<Mutex<xr::Swapchain<xr::Vulkan>>>,
+    pub handle: Arc<Mutex<XrSwapchain>>,
 }
 
 /// OpenXR depth swapchain format paired with its wgpu attachment format.
@@ -93,7 +94,7 @@ pub struct XrStereoDepthSwapchain {
     /// Selected depth format.
     pub format: XrDepthSwapchainFormat,
     /// Runtime swapchain handle used for acquire/release and depth composition subimages.
-    pub handle: Arc<Mutex<xr::Swapchain<xr::Vulkan>>>,
+    pub handle: Arc<Mutex<XrSwapchain>>,
 }
 
 /// Per-frame wgpu wrapper for an acquired OpenXR swapchain image.
@@ -178,6 +179,9 @@ impl XrStereoDepthSwapchain {
                 mip_count: 1,
             }) {
                 Ok(handle) => handle,
+                Err(error) if super::XrSessionState::is_loss_error(error) => {
+                    return Err(error.into());
+                }
                 Err(error) => {
                     logger::warn!(
                         "OpenXR depth swapchain create failed for format {:?}: {error:?}",
@@ -203,7 +207,7 @@ impl XrStereoDepthSwapchain {
                 images,
                 resolution,
                 format,
-                handle: Arc::new(Mutex::new(handle)),
+                handle: Arc::new(Mutex::new(XrSwapchain::new(handle))),
             });
         }
 
@@ -293,7 +297,7 @@ impl XrStereoSwapchain {
         Ok(Self {
             images,
             resolution,
-            handle: Arc::new(Mutex::new(handle)),
+            handle: Arc::new(Mutex::new(XrSwapchain::new(handle))),
         })
     }
 

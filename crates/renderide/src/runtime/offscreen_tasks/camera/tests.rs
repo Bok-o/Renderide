@@ -10,6 +10,14 @@ use super::result_write::{output_byte_count, pack_rgba8_to_host_buffer};
 use super::*;
 
 #[test]
+fn map_timeout_is_a_camera_task_failure() {
+    assert!(matches!(
+        CameraReadbackError::from(AwaitBufferMapError::Timeout),
+        CameraReadbackError::ReadbackTimeout
+    ));
+}
+
+#[test]
 fn camera_render_tasks_use_master_msaa_policy() {
     assert_eq!(
         RenderPathProfile::camera_readback(ViewPostProcessing::disabled()).sample_count_policy(),

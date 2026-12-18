@@ -24,15 +24,22 @@ impl AppDriver {
         self.poll_ipc_and_window();
         if self.check_external_shutdown(event_loop)
             || self.handle_runtime_exit_requests(event_loop)
-            || self.handle_gpu_device_loss_request(event_loop)
+            || self.handle_gpu_failure_request(event_loop)
         {
             return Err(FrameTickOutcome::ExitRequested);
+        }
+        if self.driver_not_ready() {
+            return Err(FrameTickOutcome::RenderSkipped);
         }
         let one_credit_begin_sent = self.drain_completion_and_try_desktop_one_credit();
         if self.runtime.should_send_begin_frame_before_wait_work() {
             self.lock_step_exchange();
         }
         self.run_asset_integration_phase();
+        if self.driver_not_ready() {
+            self.consume_unrendered_one_credit_submit(one_credit_begin_sent);
+            return Err(FrameTickOutcome::RenderSkipped);
+        }
         Ok(FrameStartupState {
             one_credit_begin_sent,
             vr_active: self.runtime.vr_active(),
@@ -79,10 +86,17 @@ impl AppDriver {
         if !startup.vr_active {
             self.lock_step_exchange();
         }
-        if self.handle_openxr_exit_request(event_loop) {
+        if self.handle_gpu_failure_request(event_loop)
+            || self.handle_openxr_exit_request(event_loop)
+        {
             self.queue_empty_openxr_frame_if_needed(xr_tick);
             self.poll_graceful_shutdown(event_loop);
             return Err(FrameTickOutcome::ExitRequested);
+        }
+        if self.driver_not_ready() {
+            self.consume_unrendered_one_credit_submit(startup.one_credit_begin_sent);
+            self.queue_empty_openxr_frame_if_needed(xr_tick);
+            return Err(FrameTickOutcome::RenderSkipped);
         }
         let one_credit_begin_sent = if startup.vr_active
             && xr_tick.is_some()
@@ -144,14 +158,28 @@ impl AppDriver {
         self.runtime.note_frame_render_attempted();
         let hmd_projection_ended = render_outcome.hmd_projection_ended;
         self.hmd_compositor_paced_last_frame = hmd_projection_ended;
-        if self.handle_gpu_device_loss_request(event_loop) {
+        if self.handle_gpu_failure_request(event_loop)
+            || self.handle_openxr_exit_request(event_loop)
+        {
             if !hmd_projection_ended {
                 self.queue_empty_openxr_frame_if_needed(state.xr_tick);
             }
             self.poll_graceful_shutdown(event_loop);
             return FrameTickOutcome::ExitRequested;
         }
+        if self.driver_not_ready() {
+            if !hmd_projection_ended {
+                self.queue_empty_openxr_frame_if_needed(state.xr_tick);
+            }
+            return FrameTickOutcome::RenderSkipped;
+        }
         self.present_and_diagnostics(state.xr_tick, hmd_projection_ended);
+        if self.handle_gpu_failure_request(event_loop) {
+            return FrameTickOutcome::ExitRequested;
+        }
+        if self.driver_not_ready() {
+            return FrameTickOutcome::RenderSkipped;
+        }
         self.drain_submit_completion_work();
         if state.vr_active || !state.one_credit_begin_sent {
             self.lock_step_exchange();

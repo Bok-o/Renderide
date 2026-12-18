@@ -11,6 +11,9 @@ use thiserror::Error;
 /// Kind of failure observed on the driver thread.
 #[derive(Debug, Error)]
 pub enum DriverErrorKind {
+    /// The submit/present worker unwound before finishing its batch.
+    #[error("GPU driver thread panicked")]
+    WorkerPanicked,
     /// `wgpu::Queue::submit` itself reported an error (reserved for future wgpu versions
     /// that return a `Result` from submit -- current wgpu 29 submit is infallible).
     #[cfg(test)]
@@ -43,7 +46,6 @@ pub(super) struct DriverErrorState {
 impl DriverErrorState {
     /// Records a failure unless one is already pending. Keeps the earliest failure so the
     /// main thread can correlate subsequent cascade failures without losing the root cause.
-    #[cfg(test)]
     pub(super) fn record(&self, err: DriverError) {
         let mut guard = self
             .slot

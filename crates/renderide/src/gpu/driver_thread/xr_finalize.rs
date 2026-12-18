@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 
 use crate::crash_context;
 use crate::gpu::GpuQueueAccessGate;
-use crate::gpu::driver_thread::BlockingCallWatchdog;
+use crate::gpu::driver_thread::{BlockingCallWatchdog, XrSwapchain};
 use crate::gpu::flight_recorder::{GpuFlightCallResult, GpuFlightOpenXrCall, GpuFlightRecorder};
 
 /// Deadline for a single deferred `xrEndFrame` call before the watchdog logs a stall.
@@ -141,7 +141,7 @@ struct XrEmptyFinalizePayload {
 /// Payload for [`XrFinalizeKind::Projection`]. Stored boxed so the enum stays compact.
 pub struct XrProjectionFinalize {
     /// Swapchain whose acquired image we must release before `xrEndFrame`.
-    pub swapchain: Arc<Mutex<xr::Swapchain<xr::Vulkan>>>,
+    pub swapchain: Arc<Mutex<XrSwapchain>>,
     /// Per-frame wgpu wrapper for the acquired OpenXR image.
     ///
     /// Kept in the driver batch until after `Queue::submit` returns so command buffers that
@@ -174,7 +174,7 @@ pub struct XrProjectionFinalize {
 /// Per-frame depth payload attached to a stereo projection layer when supported by OpenXR.
 pub struct XrProjectionDepthFinalize {
     /// Depth swapchain whose acquired image must be released before `xrEndFrame`.
-    pub swapchain: Arc<Mutex<xr::Swapchain<xr::Vulkan>>>,
+    pub swapchain: Arc<Mutex<XrSwapchain>>,
     /// Per-frame wgpu wrapper for the acquired OpenXR depth image.
     pub imported_depth_texture: Option<wgpu::Texture>,
     /// Depth swapchain image index acquired for this frame.
@@ -210,13 +210,42 @@ impl XrCompositionDepthInfo {
     }
 }
 
-/// Convenience for callers that need to consume a pending finalize on shutdown or before
-/// next-frame begin without owning the matching `wait_frame` path.
-///
-/// Returns `Ok` on signal, `Err` on timeout (treated as "driver thread is unresponsive";
-/// callers log and proceed). The 5 s ceiling is the same one used by [`super::DriverThread::flush`].
-pub fn wait_for_finalize(rx: XrFinalizeReceiver) -> Result<(), RecvTimeoutError> {
-    rx.recv_timeout(Duration::from_secs(5))
+/// Consume a completed finalize. Keep the receiver on timeout so the next tick or
+/// shutdown can poll it without treating outstanding work as complete.
+pub fn wait_for_finalize(
+    pending: &mut Option<XrFinalizeReceiver>,
+    timeout: Duration,
+) -> Result<(), RecvTimeoutError> {
+    let Some(rx) = pending.as_ref() else {
+        return Ok(());
+    };
+    let result = rx.recv_timeout(timeout);
+    if result != Err(RecvTimeoutError::Timeout) {
+        *pending = None;
+    }
+    result
+}
+
+/// A delayed end-frame is recoverable. The next frame must wait for the same signal.
+pub(crate) fn wait_for_previous_finalize(
+    pending: &mut Option<XrFinalizeReceiver>,
+    gate: &GpuQueueAccessGate,
+    timeout: Duration,
+) -> Result<(), RecvTimeoutError> {
+    let generation = gate.health.progress_generation();
+    let result = wait_for_finalize(pending, timeout);
+    match result {
+        Err(RecvTimeoutError::Timeout) => {
+            gate.health
+                .note_driver_timeout(super::DriverWait::XrFinalize, generation);
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            gate.health
+                .mark_driver_failed("OpenXR frame finalizer disconnected");
+        }
+        Ok(()) => {}
+    }
+    result
 }
 
 /// Runs deferred OpenXR finalize work on the driver thread after the trailing batch's
@@ -518,7 +547,7 @@ fn set_projection_crash_context(
 /// Releases the OpenXR swapchain image under the queue access gate.
 fn release_swapchain_image_under_gate(
     gate: &GpuQueueAccessGate,
-    swapchain: &Mutex<xr::Swapchain<xr::Vulkan>>,
+    swapchain: &Mutex<XrSwapchain>,
 ) -> Result<(), xr::sys::Result> {
     profiling::scope!("driver::xr_release_image");
     let _gate = gate.lock();
@@ -570,11 +599,11 @@ fn end_frame_projection(
             payload
                 .depth
                 .as_ref()
-                .map(|depth| build_depth_infos(depth, guard))
+                .map(|depth| build_depth_infos(depth, guard.handle()))
         });
         let projection_views = build_projection_views(
             payload,
-            &swapchain_guard,
+            swapchain_guard.handle(),
             [pose0, pose1],
             depth_infos.as_ref(),
         );
@@ -858,7 +887,7 @@ mod tests {
             signal.signal();
         });
         let start = Instant::now();
-        wait_for_finalize(rx).expect("signal arrived");
+        wait_for_finalize(&mut Some(rx), Duration::from_secs(1)).expect("signal arrived");
         assert!(start.elapsed() < Duration::from_secs(1));
         worker.join().expect("worker joined cleanly");
     }
@@ -867,8 +896,24 @@ mod tests {
     fn dropped_signal_returns_disconnected() {
         let (signal, rx) = XrFinalizeSignal::new();
         drop(signal);
-        let err = wait_for_finalize(rx).expect_err("dropped signal");
+        let mut pending = Some(rx);
+        let err = wait_for_finalize(&mut pending, Duration::ZERO).expect_err("dropped signal");
         assert!(matches!(err, RecvTimeoutError::Disconnected));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn timed_out_finalize_remains_pending_until_shutdown_observes_it() {
+        let (signal, rx) = XrFinalizeSignal::new();
+        let mut pending = Some(rx);
+        assert_eq!(
+            wait_for_finalize(&mut pending, Duration::ZERO),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(pending.is_some());
+        signal.signal();
+        assert_eq!(wait_for_finalize(&mut pending, Duration::ZERO), Ok(()));
+        assert!(pending.is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use super::GpuContext;
 use crate::gpu::GpuRetainedResources;
+use crate::gpu::driver_thread::DriverWaitError;
 
 struct SubmitFrameBatchRequest {
     kind: FrameSubmitKind,
@@ -322,8 +323,14 @@ impl GpuContext {
     /// Used by the headless readback path to establish ordering between the rendered
     /// frame's submit (which runs on the driver thread) and the readback copy (which
     /// runs on the main thread). Most code paths never need this.
-    pub fn flush_driver(&self) {
-        self.submission.driver_thread.flush();
+    /// A failed flush must abort the copy to avoid racing a stalled submit.
+    pub fn flush_driver(&self) -> Result<(), DriverWaitError> {
+        self.submission.driver_thread.flush()
+    }
+
+    /// Polls the present barrier without sleeping inside the app's shutdown loop.
+    pub(crate) fn present_pending(&self) -> bool {
+        self.submission.driver_thread.present_pending()
     }
 
     /// Blocks only until the most recently submitted surface-carrying batch has reached
@@ -334,12 +341,14 @@ impl GpuContext {
     /// Unlike [`Self::flush_driver`] this permits non-surface work (submits without a
     /// swapchain texture, [`wgpu::Queue::on_submitted_work_done`] callbacks) to remain
     /// pipelined alongside the next frame's CPU recording.
-    pub fn wait_for_previous_present(&self) {
+    /// A timeout defers acquire or reconfiguration until the worker recovers.
+    pub fn wait_for_previous_present(&self) -> Result<(), DriverWaitError> {
         let start = Instant::now();
-        self.submission.driver_thread.wait_for_previous_present();
+        let presented = self.submission.driver_thread.wait_for_previous_present();
         let wait = start.elapsed();
         self.record_frame_timing_excluded_wait(wait);
         crate::profiling::plot_surface_previous_present_wait_ms(wait);
+        presented
     }
 }
 

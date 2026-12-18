@@ -3,10 +3,8 @@
 //! These helpers are deliberately low-level: layout math, format conversion, and the per-domain
 //! shared-memory write paths stay in [`super::camera`] and [`super::reflection_probe`] because
 //! their shapes diverge (single image vs cubemap mip pyramid). The pieces below are the genuinely
-//! identical bits: alignment math, the wait-for-map handshake, and the SIMD-fast zero fill used
+//! identical bits: alignment math and the SIMD-fast zero fill used
 //! when a failed task must produce a zero result buffer.
-
-use std::time::Duration;
 
 use rayon::prelude::*;
 
@@ -144,49 +142,6 @@ impl LinearTextureReadbackPlan {
             tight[dst_start..dst_end].copy_from_slice(&bytes[src_start..src_end]);
         }
         Ok(tight)
-    }
-}
-
-/// Failure modes for [`await_buffer_map`].
-///
-/// Domain error enums implement `From<AwaitBufferMapError>` so a `?` propagation maps each
-/// variant onto the existing domain-specific variants without changing log strings.
-#[derive(Debug, thiserror::Error)]
-pub(in crate::runtime) enum AwaitBufferMapError {
-    /// `wgpu::Device::poll` returned a device-lost error while pumping the map callback.
-    #[error("device lost during readback poll: {0}")]
-    DeviceLost(String),
-    /// The map callback did not run within the supplied timeout.
-    #[error("map_async timed out")]
-    Timeout,
-    /// `map_async` reported failure or the callback channel disconnected.
-    #[error("map_async failed: {0}")]
-    Map(String),
-}
-
-/// Waits for `slice.map_async(Read, ..)` to complete, polling `device` and timing out via
-/// `timeout`.
-///
-/// Caller is responsible for wrapping the call in a [`profiling::scope!`] so Tracy traces
-/// retain their domain-specific labels.
-pub(in crate::runtime) fn await_buffer_map(
-    slice: wgpu::BufferSlice<'_>,
-    device: &wgpu::Device,
-    timeout: Duration,
-) -> Result<(), AwaitBufferMapError> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| AwaitBufferMapError::DeviceLost(format!("{e:?}")))?;
-    match receiver.recv_timeout(timeout) {
-        Ok(result) => result.map_err(|e| AwaitBufferMapError::Map(format!("{e:?}"))),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(AwaitBufferMapError::Timeout),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AwaitBufferMapError::Map(
-            "map_async callback disconnected".to_owned(),
-        )),
     }
 }
 

@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::gpu::GpuContext;
-use crate::gpu::driver_thread::BlockingCallWatchdog as EndFrameWatchdog;
+use crate::gpu::driver_thread::{BlockingCallWatchdog as EndFrameWatchdog, XrSwapchain};
 use crate::gpu::flight_recorder::{GpuFlightCallResult, GpuFlightOpenXrCall};
 use crate::log_throttle::LogThrottle;
 use crate::render_graph::ExternalFrameTargets;
 use crate::xr::session::XrProjectionFinalizeInput;
-use crate::xr::{XR_COLOR_FORMAT, XrFrameRenderer};
+use crate::xr::{XR_COLOR_FORMAT, XrFrameRenderer, XrSessionState};
 use openxr as xr;
 use parking_lot::Mutex;
 
@@ -23,11 +23,7 @@ use super::resources::{
 };
 use super::types::{OpenxrFrameTick, XrOwnedHmdTargets, XrSessionBundle};
 
-/// Deadline for a single `xrWaitSwapchainImage` call before the watchdog logs a compositor stall.
-///
-/// Observation only: the call keeps its original `xr::Duration::INFINITE` because openxr 0.21
-/// swallows `XR_TIMEOUT_EXPIRED` (returns `Ok(())` identically to success), making a bounded
-/// timeout indistinguishable from a real image release.
+/// Also diagnose runtimes that fail to honor the shorter, finite OpenXR wait.
 const WAIT_IMAGE_WATCHDOG_TIMEOUT: Duration = Duration::from_millis(500);
 /// Throttle for expected HMD submit skips where no OpenXR call failed.
 static HMD_SUBMIT_SKIP_LOG: LogThrottle = LogThrottle::new();
@@ -163,26 +159,28 @@ pub fn try_openxr_hmd_multiview_submit(
     let Some(projection_views) = stereo_views(&tick.views) else {
         return HmdSubmitOutcome::RenderedWithoutProjection;
     };
-    let Some(acquired_image) = acquire_imported_hmd_image(gpu, sc) else {
+    let Some(acquired_image) = acquire_imported_hmd_image(gpu, sc, &mut bundle.handles.xr_session)
+    else {
         return HmdSubmitOutcome::RenderedWithoutProjection;
     };
     let final_copy_cmd = {
-        let Some(targets) = bundle.hmd_targets.as_ref() else {
-            logger::debug!("OpenXR owned HMD targets missing before final copy");
-            log_hmd_submit_failure(HmdSubmitSkipReason::OwnedHmdTargetsMissingAfterResize);
-            return HmdSubmitOutcome::RenderedWithoutProjection;
-        };
         profiling::scope!("xr::hmd_final_copy_encode");
         bundle.mirror_blit.encode_owned_hmd_to_openxr_and_staging(
             gpu,
             extent,
-            targets.color_array_view(),
+            hmd_targets.color_array_view(),
             acquired_image.array_view(),
-            targets.mirror_eye_view(),
+            hmd_targets.mirror_eye_view(),
         )
     };
-    let acquired_depth_image =
-        acquire_imported_hmd_depth_image(gpu, bundle.depth_swapchain.as_ref());
+    let acquired_depth_image = acquire_imported_hmd_depth_image(
+        gpu,
+        bundle.depth_swapchain.as_ref(),
+        &mut bundle.handles.xr_session,
+    );
+    if bundle.handles.xr_session.exit_requested() || gpu.driver_failed() {
+        return HmdSubmitOutcome::RenderedWithoutProjection;
+    }
     let depth_transfer_cmd = acquired_depth_image.as_ref().map(|depth_image| {
         bundle.depth_transfer.encode_hmd_depth_to_openxr(
             gpu,
@@ -294,31 +292,26 @@ fn ensure_hmd_submit_resources(
         return None;
     }
     let _ = ensure_stereo_depth_swapchain(bundle, extent);
-    Some(extent)
+    (!bundle.handles.xr_session.exit_requested()).then_some(extent)
 }
 
 /// Acquires, waits, and imports the current OpenXR stereo swapchain image.
 fn acquire_imported_hmd_image(
     gpu: &GpuContext,
     sc: &XrStereoSwapchain,
+    session: &mut XrSessionState,
 ) -> Option<XrAcquiredSwapchainImage> {
     let image_index = {
         profiling::scope!("xr::swapchain_acquire");
-        match acquire_swapchain_image(gpu, &sc.handle) {
-            Ok(i) => i,
-            Err(e) => {
-                log_hmd_submit_failure_with_error(HmdSubmitSkipReason::SwapchainAcquireFailed, e);
-                return None;
-            }
-        }
+        acquire_swapchain_image(gpu, &sc.handle, session)?
     };
-    if !wait_for_acquired_swapchain_image(gpu, &sc.handle, image_index) {
+    if !wait_for_acquired_swapchain_image(gpu, &sc.handle, image_index, session) {
         return None;
     }
     match sc.import_acquired_image(gpu.device().as_ref(), image_index) {
         Ok(image) => Some(image),
         Err(e) => {
-            let _ = release_swapchain_image(gpu, &sc.handle);
+            release_swapchain_image(gpu, &sc.handle, session);
             log_hmd_submit_failure_with_display_error(
                 HmdSubmitSkipReason::SwapchainImageImportFailed,
                 &e,
@@ -363,25 +356,20 @@ fn multiview_submit_prereq_failure(
 fn acquire_imported_hmd_depth_image(
     gpu: &GpuContext,
     sc: Option<&XrStereoDepthSwapchain>,
+    session: &mut XrSessionState,
 ) -> Option<XrAcquiredDepthSwapchainImage> {
     let sc = sc?;
     let image_index = {
         profiling::scope!("xr::depth_swapchain_acquire");
-        match acquire_swapchain_image(gpu, &sc.handle) {
-            Ok(i) => i,
-            Err(e) => {
-                log_hmd_submit_failure_with_error(HmdSubmitSkipReason::SwapchainAcquireFailed, e);
-                return None;
-            }
-        }
+        acquire_swapchain_image(gpu, &sc.handle, session)?
     };
-    if !wait_for_acquired_swapchain_image(gpu, &sc.handle, image_index) {
+    if !wait_for_acquired_swapchain_image(gpu, &sc.handle, image_index, session) {
         return None;
     }
     match sc.import_acquired_image(gpu.device().as_ref(), image_index) {
         Ok(image) => Some(image),
         Err(e) => {
-            let _ = release_swapchain_image(gpu, &sc.handle);
+            release_swapchain_image(gpu, &sc.handle, session);
             log_hmd_submit_failure_with_display_error(
                 HmdSubmitSkipReason::DepthSwapchainImageImportFailed,
                 &e,
@@ -398,22 +386,18 @@ fn acquire_imported_hmd_depth_image(
 /// thread's `xrReleaseSwapchainImage` for an unrelated frame.
 fn acquire_swapchain_image(
     gpu: &GpuContext,
-    swapchain: &Mutex<xr::Swapchain<xr::Vulkan>>,
-) -> Result<usize, xr::sys::Result> {
+    swapchain: &Mutex<XrSwapchain>,
+    session: &mut XrSessionState,
+) -> Option<usize> {
+    let gate = gpu.gpu_queue_access_gate().lock_bounded()?;
     gpu.gpu_flight_recorder().record_openxr_call_started(
         GpuFlightOpenXrCall::AcquireImage,
         None,
         None,
     );
-    let _gate = gpu.gpu_queue_access_gate().lock();
-    let result = swapchain
-        .lock()
-        .acquire_image()
-        .inspect_err(|e| {
-            logger::warn!("OpenXR swapchain acquire_image failed: {e:?}");
-        })
-        .map(|i| i as usize);
-    let image_index = result.as_ref().ok().map(|i| *i as u32);
+    let result = swapchain.lock().acquire_or_resume();
+    drop(gate);
+    let image_index = result.ok();
     let flight_result = result.as_ref().map_or_else(
         |error| GpuFlightCallResult::failed_debug(*error),
         |_| GpuFlightCallResult::Ok,
@@ -424,7 +408,11 @@ fn acquire_swapchain_image(
         image_index,
         None,
     );
-    result
+    if let Err(error) = result {
+        session.observe_runtime_error(error);
+        log_hmd_submit_failure_with_error(HmdSubmitSkipReason::SwapchainAcquireFailed, error);
+    }
+    image_index.map(|index| index as usize)
 }
 
 /// Releases one OpenXR swapchain image while holding the shared Vulkan queue access gate.
@@ -434,17 +422,23 @@ fn acquire_swapchain_image(
 /// [`crate::gpu::driver_thread::XrFinalizeKind::Projection`].
 fn release_swapchain_image(
     gpu: &GpuContext,
-    swapchain: &Mutex<xr::Swapchain<xr::Vulkan>>,
-) -> Result<(), xr::sys::Result> {
+    swapchain: &Mutex<XrSwapchain>,
+    session: &mut XrSessionState,
+) {
+    let Some(gate) = gpu.gpu_queue_access_gate().lock_bounded() else {
+        return;
+    };
     gpu.gpu_flight_recorder().record_openxr_call_started(
         GpuFlightOpenXrCall::ReleaseImage,
         None,
         None,
     );
-    let _gate = gpu.gpu_queue_access_gate().lock();
-    let result = swapchain.lock().release_image().inspect_err(|e| {
-        logger::warn!("OpenXR swapchain release_image failed: {e:?}");
-    });
+    let result = swapchain.lock().release_image();
+    drop(gate);
+    if let Err(error) = result {
+        session.observe_runtime_error(error);
+        logger::warn!("OpenXR swapchain release_image failed: {error:?}");
+    }
     let flight_result = result.as_ref().map_or_else(
         |error| GpuFlightCallResult::failed_debug(*error),
         |()| GpuFlightCallResult::Ok,
@@ -455,14 +449,14 @@ fn release_swapchain_image(
         None,
         None,
     );
-    result
 }
 
-/// Waits for an acquired OpenXR swapchain image and releases it on failure.
+/// Waits once per tick. Only successfully waited images can be imported or released.
 fn wait_for_acquired_swapchain_image(
     gpu: &GpuContext,
-    swapchain: &Mutex<xr::Swapchain<xr::Vulkan>>,
+    swapchain: &Mutex<XrSwapchain>,
     image_index: usize,
+    session: &mut XrSessionState,
 ) -> bool {
     profiling::scope!("xr::swapchain_wait_image");
     let image_index = Some(image_index as u32);
@@ -490,20 +484,21 @@ fn wait_for_acquired_swapchain_image(
             logger::flush();
         },
     );
-    let res = swapchain.lock().wait_image(xr::Duration::INFINITE);
+    let res = swapchain.lock().wait_image();
     wd.disarm();
     if let Err(e) = res {
+        let result = if e == xr::sys::Result::TIMEOUT_EXPIRED {
+            GpuFlightCallResult::TimedOut("openxr-wait-image-timeout".to_owned())
+        } else {
+            GpuFlightCallResult::failed_debug(e)
+        };
         gpu.gpu_flight_recorder().record_openxr_call_result(
             GpuFlightOpenXrCall::WaitImage,
-            GpuFlightCallResult::failed_debug(e),
+            result,
             image_index,
             None,
         );
-        // OpenXR requires every successful `acquire_image` to be paired with
-        // `release_image`, even when `wait_image` fails. Without this release the
-        // runtime considers the image still in flight and `xrEndFrame` blocks until
-        // the swapchain is destroyed.
-        let _ = release_swapchain_image(gpu, swapchain);
+        session.observe_runtime_error(e);
         log_hmd_submit_failure_with_error(HmdSubmitSkipReason::SwapchainWaitFailed, e);
         return false;
     }

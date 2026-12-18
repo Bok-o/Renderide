@@ -8,12 +8,11 @@
 //! image return to the swapchain pool. Failing to present causes a secondary panic
 //! (`SwapchainAcquireSemaphore` still in use) that masks the original failure.
 //!
-//! [`SwapchainScope`] owns the surface texture and calls `present()` in its [`Drop`]
-//! implementation, providing the guarantee unconditionally. This replaces the tuple-field
-//! drop-order trick that was previously inlined in
-//! `crates/renderide/src/render_graph/compiled/exec.rs`.
+//! [`SwapchainScope`] hands any remaining surface texture to the worker in [`Drop`].
+//! A temporary queue stall must not strand an acquired texture or block the app thread.
 
-use crate::gpu::{GpuContext, GpuQueueAccessGate};
+use crate::gpu::GpuContext;
+use crate::gpu::driver_thread::{DriverSubmitter, SubmitBatch};
 use crate::present::{SurfaceAcquireTrace, SurfaceFrameOutcome, acquire_surface_outcome_traced};
 use crate::render_graph::error::GraphExecuteError;
 
@@ -50,15 +49,14 @@ pub enum SwapchainEnterOutcome {
 /// RAII guard that presents the swapchain surface texture when dropped.
 ///
 /// Callers must keep this value alive for the entire duration of the frame.
-/// The swapchain image is presented in [`Drop`]; errors during drop are silently swallowed
-/// since `present()` has no return value.
+/// An acquired image that was not submitted is queued for presentation in [`Drop`].
 pub struct SwapchainScope {
     /// Held for the frame; presented and taken on drop.
     inner: Option<wgpu::SurfaceTexture>,
     /// Pre-created default view for render-pass attachment.
     backbuffer_view: Option<wgpu::TextureView>,
-    /// Queue gate used by the drop-time fallback present path.
-    queue_gate: Option<GpuQueueAccessGate>,
+    /// Worker used by the drop-time fallback present path.
+    driver: Option<DriverSubmitter>,
 }
 
 impl SwapchainScope {
@@ -67,12 +65,12 @@ impl SwapchainScope {
         Self {
             inner: None,
             backbuffer_view: None,
-            queue_gate: None,
+            driver: None,
         }
     }
 
     /// Wraps an acquired surface texture and creates its default color view.
-    pub fn new(tex: wgpu::SurfaceTexture, queue_gate: GpuQueueAccessGate) -> Self {
+    pub fn new(tex: wgpu::SurfaceTexture, driver: DriverSubmitter) -> Self {
         let view = tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -80,7 +78,7 @@ impl SwapchainScope {
         Self {
             inner: Some(tex),
             backbuffer_view: Some(view),
-            queue_gate: Some(queue_gate),
+            driver: Some(driver),
         }
     }
 
@@ -116,10 +114,13 @@ impl SwapchainScope {
         // main thread reaches this barrier the previous present has typically already
         // completed and the wait is near-instant. With lower frame latency this would become a
         // dominant frame stall, so keep the wait bracketed for profiling.
-        {
+        let presented = {
             profiling::scope!("gpu::wait_previous_present.desktop_graph");
-            gpu.wait_for_previous_present();
+            gpu.wait_for_previous_present()
         };
+        if presented.is_err() {
+            return Ok(SwapchainEnterOutcome::SkipFrame);
+        }
         let outcome = acquire_surface_outcome_traced(gpu, SurfaceAcquireTrace::DesktopGraph)?;
         match outcome {
             SurfaceFrameOutcome::Skip | SurfaceFrameOutcome::Reconfigured => {
@@ -127,7 +128,7 @@ impl SwapchainScope {
             }
             SurfaceFrameOutcome::Acquired(tex) => Ok(SwapchainEnterOutcome::Acquired(Self::new(
                 tex,
-                gpu.gpu_queue_access_gate().clone(),
+                gpu.driver_submitter(),
             ))),
         }
     }
@@ -155,13 +156,8 @@ impl SwapchainScope {
 
 impl Drop for SwapchainScope {
     fn drop(&mut self) {
-        if let Some(tex) = self.inner.take() {
-            if let Some(queue_gate) = self.queue_gate.as_ref() {
-                let _gate = queue_gate.lock();
-                tex.present();
-            } else {
-                tex.present();
-            }
+        if let (Some(tex), Some(driver)) = (self.inner.take(), self.driver.as_ref()) {
+            let _ = driver.submit(SubmitBatch::present_only(tex));
         }
     }
 }

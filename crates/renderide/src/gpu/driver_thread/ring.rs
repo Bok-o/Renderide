@@ -5,29 +5,31 @@
 //! `message_ready` wakes the consumer when the producer pushes a slot. Capacity is set by
 //! the caller (see [`RING_CAPACITY`] in [`super`]).
 //!
-//! The ring also tracks consumer liveness so [`BoundedRing::push`] cannot block forever
-//! after the driver thread has exited (cleanly or via panic). The consumer-side guard
-//! pattern in [`super::worker`] flips the flag and broadcasts on the producer condvar from
-//! its `Drop`.
+//! Closing the ring rejects new work and wakes both sides without having to enqueue a
+//! shutdown sentinel in a potentially full queue. A healthy worker drains accepted work.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-/// How often [`BoundedRing::push`] re-checks consumer liveness while waiting on a full
-/// ring. Short enough that a dead consumer is detected within one frame at typical 60 Hz,
-/// long enough that a live consumer is not woken needlessly.
-const PUSH_LIVENESS_POLL: Duration = Duration::from_millis(16);
+struct RingState<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PushError<T> {
+    Closed(T),
+    TimedOut(T),
+}
 
 /// Bounded blocking FIFO queue tuned for one producer (main thread) and one consumer
 /// (driver thread). Pushes block when full; pops block when empty.
 pub(super) struct BoundedRing<T> {
-    inner: Mutex<VecDeque<T>>,
+    inner: Mutex<RingState<T>>,
     space_available: Condvar,
     message_ready: Condvar,
     capacity: usize,
-    consumer_alive: AtomicBool,
 }
 
 impl<T> BoundedRing<T> {
@@ -35,26 +37,46 @@ impl<T> BoundedRing<T> {
     pub(super) fn new(capacity: usize) -> Self {
         assert!(capacity >= 1, "BoundedRing capacity must be at least 1");
         Self {
-            inner: Mutex::new(VecDeque::with_capacity(capacity)),
+            inner: Mutex::new(RingState {
+                queue: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
             space_available: Condvar::new(),
             message_ready: Condvar::new(),
             capacity,
-            consumer_alive: AtomicBool::new(true),
         }
     }
 
-    /// Marks the consumer side as no longer running and wakes any blocked producer.
-    ///
-    /// Called from the driver-thread guard in [`super::worker`] so that a clean exit or a
-    /// panic both release the producer instead of letting it block on `space_available`.
-    pub(super) fn mark_consumer_dead(&self) {
-        self.consumer_alive.store(false, Ordering::Release);
+    /// Change the predicate under the same lock as push/pop so neither can miss a wakeup.
+    pub(super) fn close(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = true;
         self.space_available.notify_all();
+        self.message_ready.notify_all();
     }
 
-    /// `true` while the consumer side is still draining the ring.
-    pub(super) fn is_consumer_alive(&self) -> bool {
-        self.consumer_alive.load(Ordering::Acquire)
+    /// Distinguish an orderly drain from a worker leaving an open queue.
+    pub(super) fn is_closed(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
+    }
+
+    /// Disconnect queued flush/finalize signals even if producers still own the ring.
+    /// Drop GPU resources outside the mutex.
+    pub(super) fn mark_consumer_dead(&self) {
+        self.close();
+        let abandoned = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut state.queue)
+        };
+        drop(abandoned);
     }
 
     /// Snapshot of how many items are currently queued behind the consumer.
@@ -66,55 +88,66 @@ impl<T> BoundedRing<T> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .queue
             .len()
     }
 
-    /// Pushes `item` into the ring, blocking the caller while the ring is full.
-    ///
-    /// Returns `Err(item)` if the consumer side has been marked dead while we were
-    /// waiting for space -- the caller can then surface this through the existing driver
-    /// error state instead of blocking the main render thread forever. While the ring has
-    /// space the call always succeeds, so callers under normal operation never observe
-    /// `Err`.
-    ///
-    /// On a poisoned mutex the contents are recovered via `into_inner`, matching the rest
-    /// of the project's "log and keep going" policy -- driver failures surface via the
-    /// separate error state rather than thread poisoning.
-    pub(super) fn push(&self, item: T) -> Result<(), T> {
+    #[cfg(test)]
+    pub(super) fn push(&self, item: T, timeout: Duration) -> Result<(), PushError<T>> {
+        self.push_with(item, timeout, 0, || ())
+    }
+
+    /// Assign counters only to accepted work and in FIFO order, before the consumer
+    /// can see the item. The callback must not block or call back into the ring.
+    /// Only frame completion work may use the reserved slots above the normal budget.
+    pub(super) fn push_with<R>(
+        &self,
+        item: T,
+        timeout: Duration,
+        reserved: usize,
+        on_accept: impl FnOnce() -> R,
+    ) -> Result<R, PushError<T>> {
+        let limit = self.capacity + reserved;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.len() >= self.capacity {
-            if !self.is_consumer_alive() {
-                return Err(item);
-            }
-            let (g, _timeout) = self
+        if guard.queue.len() >= limit {
+            (guard, _) = self
                 .space_available
-                .wait_timeout(guard, PUSH_LIVENESS_POLL)
-                .unwrap_or_else(|p| {
-                    let inner = p.into_inner();
-                    (inner.0, inner.1)
-                });
-            guard = g;
+                .wait_timeout_while(guard, timeout, |state| {
+                    !state.closed && state.queue.len() >= limit
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        guard.push_back(item);
+        if guard.closed {
+            return Err(PushError::Closed(item));
+        }
+        if guard.queue.len() >= limit {
+            return Err(PushError::TimedOut(item));
+        }
+        guard.queue.push_back(item);
+        let accepted = on_accept();
         drop(guard);
         self.message_ready.notify_one();
-        Ok(())
+        Ok(accepted)
     }
 
-    /// Pops the next item, blocking the caller while the ring is empty.
-    pub(super) fn pop(&self) -> T {
+    /// Sleeps while idle and returns `None` once the closed queue has drained.
+    pub(super) fn pop(&self) -> Option<T> {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if let Some(item) = guard.pop_front() {
+            if let Some(item) = guard.queue.pop_front() {
                 drop(guard);
-                self.space_available.notify_one();
-                return item;
+                // Producers may have different limits for frame completion work.
+                self.space_available.notify_all();
+                return Some(item);
+            }
+            if guard.closed {
+                return None;
             }
             guard = self
                 .message_ready

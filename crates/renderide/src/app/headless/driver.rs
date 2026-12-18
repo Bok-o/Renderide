@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 
 use crate::crash_context::{self, RenderMode, TargetMode, TickPhase};
 use crate::gpu::GpuContext;
+use crate::gpu::driver_thread::DriverWaitError;
 use crate::ipc::HeadlessParams;
+use crate::log_throttle::LogThrottle;
 use crate::run_error::RunError;
 use crate::runtime::{RendererRuntime, TickOutcome};
 use crate::shared::InputState;
 
 use super::super::bootstrap::{ExternalShutdownCoordinator, GpuStartupConfig};
-use super::super::exit::RunExit;
+use super::super::exit::{ExitReason, RunExit};
 use super::readback;
 use super::schedule::{HeadlessSchedule, HeadlessTickKind};
 
@@ -19,6 +21,7 @@ use super::schedule::{HeadlessSchedule, HeadlessTickKind};
 const HEADLESS_TICK_SLEEP: Duration = Duration::from_millis(5);
 /// Maximum time headless mode waits for cooperative resource shutdown.
 const HEADLESS_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+static HEADLESS_READBACK_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 /// Runs the renderer in headless offscreen mode until shutdown or fatal IPC.
 pub(crate) fn run_headless(
@@ -81,6 +84,13 @@ impl<'a> HeadlessDriver<'a> {
 
     fn run(&mut self) -> Result<RunExit, RunError> {
         loop {
+            if self.gpu.driver_failed() {
+                logger::error!("Headless: GPU driver failed, shutting down renderer");
+                self.gpu
+                    .dump_gpu_flight_recorder_once("driver-thread-error");
+                self.drain_graceful_shutdown();
+                return Ok(ExitReason::GpuDriverFailed.run_exit());
+            }
             if self.external_shutdown_requested() {
                 logger::info!("Headless: external shutdown requested, exiting");
                 self.drain_graceful_shutdown();
@@ -109,6 +119,17 @@ impl<'a> HeadlessDriver<'a> {
     }
 
     fn run_tick(&mut self, kind: HeadlessTickKind) -> TickOutcome {
+        if self.gpu.driver_ready().is_err() {
+            // Continue servicing host shutdown while the worker finishes the previous
+            // frame. Even a lockstep-only tick would otherwise start GPU uploads.
+            self.runtime.poll_ipc();
+            return TickOutcome {
+                shutdown_requested: self.runtime.shutdown_requested(),
+                fatal_error: self.runtime.fatal_error(),
+                render_skipped: true,
+                ..Default::default()
+            };
+        }
         match kind {
             HeadlessTickKind::FullFrame => {
                 profiling::scope!("headless::full_frame");
@@ -152,7 +173,6 @@ impl<'a> HeadlessDriver<'a> {
 
     fn drain_graceful_shutdown(&mut self) {
         profiling::scope!("headless::graceful_shutdown");
-        self.gpu.wait_for_previous_present();
         self.runtime.begin_graceful_shutdown();
 
         let deadline = Instant::now() + HEADLESS_GRACEFUL_SHUTDOWN_TIMEOUT;
@@ -169,7 +189,8 @@ impl<'a> HeadlessDriver<'a> {
     }
 
     fn after_tick(&mut self, kind: HeadlessTickKind, render_skipped: bool) {
-        if kind == HeadlessTickKind::FullFrame && !render_skipped {
+        if kind == HeadlessTickKind::FullFrame && !render_skipped && self.gpu.driver_ready().is_ok()
+        {
             self.maybe_write_frame_png();
         }
         self.runtime
@@ -183,13 +204,18 @@ impl<'a> HeadlessDriver<'a> {
         if self.gpu.headless_color_texture().is_none() {
             return;
         }
-        if let Err(e) =
-            readback::readback_and_write_png_atomically(&self.gpu, &self.params.output_path)
-        {
-            logger::warn!("Headless PNG write failed: {e}");
-        } else {
-            self.frames_written = self.frames_written.saturating_add(1);
-            logger::trace!("Headless wrote PNG #{}", self.frames_written);
+        match readback::readback_and_write_png_atomically(&self.gpu, &self.params.output_path) {
+            Ok(()) => {
+                self.frames_written = self.frames_written.saturating_add(1);
+                logger::trace!("Headless wrote PNG #{}", self.frames_written);
+            }
+            // The driver already logged the timeout. Keep the last PNG until the next frame.
+            Err(readback::HeadlessReadbackError::Driver(DriverWaitError::NotReady)) => {}
+            Err(e) => {
+                if let Some(occurrence) = HEADLESS_READBACK_FAILURE_LOG.should_log(8, 64) {
+                    logger::warn!("Headless PNG write failed: {e} occurrence={occurrence}");
+                }
+            }
         }
     }
 }

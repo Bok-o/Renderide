@@ -6,6 +6,7 @@ use crate::backend::RenderBackend;
 use crate::camera::{HostCameraFrame, ViewId};
 use crate::gpu::GpuContext;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
+use crate::log_throttle::LogThrottle;
 use crate::render_graph::{GraphExecuteError, RenderPathProfile};
 use crate::scene::{
     ReflectionProbeOnChangesRenderRequest, RenderSpaceId, RenderSpaceRead, SceneCoordinator,
@@ -51,6 +52,7 @@ use super::submit_completion::QueuedReflectionProbeRenderTask;
 const RGBA16F_BYTES_PER_PIXEL: usize = 8;
 const RGBA8_BYTES_PER_PIXEL: usize = 4;
 const PROBE_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+static PROBE_READBACK_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProbeOutputFormat {
@@ -174,8 +176,10 @@ enum ReflectionProbeBakeError {
     Graph(#[from] GraphExecuteError),
     #[error("ReflectionProbeRenderTask IBL convolve failed: {0}")]
     Convolve(String),
-    #[error("device lost during ReflectionProbeRenderTask readback poll: {0}")]
-    DeviceLost(String),
+    #[error("ReflectionProbeRenderTask readback skipped: {0}")]
+    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    #[error("ReflectionProbeRenderTask readback poll failed: {0}")]
+    Poll(wgpu::PollError),
     #[error("ReflectionProbeRenderTask map_async timed out")]
     ReadbackTimeout,
     #[error("ReflectionProbeRenderTask map_async failed: {0}")]
@@ -387,11 +391,13 @@ impl RendererRuntime {
                         }
                         Err(error) => {
                             failed = failed.saturating_add(1);
-                            logger::warn!(
-                                "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error}",
-                                queued.render_space_id.0,
-                                queued.task.render_task_id
-                            );
+                            if let Some(occurrence) = PROBE_READBACK_FAILURE_LOG.should_log(8, 64) {
+                                logger::warn!(
+                                    "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error} occurrence={occurrence}",
+                                    queued.render_space_id.0,
+                                    queued.task.render_task_id
+                                );
+                            }
                             zero_probe_task_result(shm, &queued.task);
                             tick_state.pending_reflection_probe_render_results.push(
                                 ReflectionProbeRenderResult {

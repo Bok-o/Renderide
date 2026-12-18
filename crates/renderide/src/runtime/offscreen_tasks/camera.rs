@@ -1,14 +1,15 @@
 //! Host camera render-task queue, offscreen render, GPU readback, and IPC writeback.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use hashbrown::HashSet;
 
 use crate::backend::RenderBackend;
 use crate::camera::{ViewId, camera_render_task_world_matrix, host_camera_frame_for_render_task};
 use crate::gpu::GpuContext;
+use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::render_graph::{
     FrameViewClear, GraphExecuteError, OffscreenWriteTarget, RenderPathProfile, ViewPostProcessing,
 };
@@ -26,10 +27,7 @@ use super::super::frame::schedule::{
 use super::super::frame::view_plan::{
     FrameViewPlan, FrameViewPlanParams, FrameViewPlanTarget, OffscreenTargetHandles,
 };
-use super::readback::{
-    AwaitBufferMapError, LinearTextureReadbackPlan, LinearTextureReadbackPlanError,
-    await_buffer_map,
-};
+use super::readback::{LinearTextureReadbackPlan, LinearTextureReadbackPlanError};
 
 mod alpha_coverage;
 mod camera360;
@@ -41,8 +39,7 @@ mod texture_readback;
 pub(in crate::runtime) use result_write::zero_camera_render_task_results;
 use result_write::{output_byte_count, write_camera_task_result, zero_task_result};
 
-/// Maximum time to wait for the blocking task readback callback after `device.poll`.
-const CAMERA_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+static CAMERA_READBACK_FAILURE_LOG: LogThrottle = LogThrottle::new();
 /// Color attachment format used for CPU camera readback tasks.
 const CAMERA_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Bytes per texel copied from the readback color target.
@@ -145,8 +142,10 @@ pub(super) enum CameraReadbackError {
     SharedMemoryMapFailed,
     #[error("CameraRenderTask render graph failed: {0}")]
     Graph(#[from] GraphExecuteError),
-    #[error("device lost during CameraRenderTask readback poll: {0}")]
-    DeviceLost(String),
+    #[error("CameraRenderTask readback skipped: {0}")]
+    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    #[error("CameraRenderTask readback poll failed: {0}")]
+    Poll(wgpu::PollError),
     #[error("CameraRenderTask map_async timed out")]
     ReadbackTimeout,
     #[error("CameraRenderTask map_async failed: {0}")]
@@ -156,7 +155,7 @@ pub(super) enum CameraReadbackError {
 impl From<AwaitBufferMapError> for CameraReadbackError {
     fn from(err: AwaitBufferMapError) -> Self {
         match err {
-            AwaitBufferMapError::DeviceLost(s) => Self::DeviceLost(s),
+            AwaitBufferMapError::Poll(error) => Self::Poll(error),
             AwaitBufferMapError::Timeout => Self::ReadbackTimeout,
             AwaitBufferMapError::Map(s) => Self::Map(s),
         }
@@ -332,10 +331,12 @@ impl RendererRuntime {
                 Ok(()) => stats.completed = stats.completed.saturating_add(1),
                 Err(error) => {
                     stats.failed = stats.failed.saturating_add(1);
-                    logger::warn!(
-                        "CameraRenderTask readback failed for render_space_id={} task_index={task_index}: {error}",
-                        task.render_space_id
-                    );
+                    if let Some(occurrence) = CAMERA_READBACK_FAILURE_LOG.should_log(8, 64) {
+                        logger::warn!(
+                            "CameraRenderTask readback failed for render_space_id={} task_index={task_index}: {error} occurrence={occurrence}",
+                            task.render_space_id
+                        );
+                    }
                     zero_task_result(shm, &task);
                 }
             }
@@ -546,12 +547,13 @@ fn readback_texture(
         bytes_per_pixel,
         gpu.limits().max_buffer_size(),
     )?;
+    gpu.flush_driver()?;
     let readback = create_readback_buffer(gpu, plan);
     submit_texture_to_buffer_copy(gpu, color_texture, plan, &readback);
     let slice = readback.slice(..);
     {
         profiling::scope!("camera_task::map_readback");
-        await_buffer_map(slice, gpu.device(), CAMERA_READBACK_TIMEOUT)?;
+        await_buffer_map(slice, gpu.device())?;
     }
     let tight = {
         profiling::scope!("camera_task::copy_padded_rows");
@@ -580,7 +582,6 @@ fn submit_texture_to_buffer_copy(
     readback: &wgpu::Buffer,
 ) {
     profiling::scope!("camera_task::gpu_copy");
-    gpu.flush_driver();
     let mut encoder = gpu
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
