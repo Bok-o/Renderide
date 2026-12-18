@@ -40,10 +40,9 @@ pub(crate) fn host_args_have_explicit_output_device(args: &[String]) -> bool {
 /// On Linux, returns `true` when at least one of `DISPLAY` (X11) or `WAYLAND_DISPLAY` (Wayland)
 /// is set in the environment. On other platforms returns `true` unconditionally.
 ///
-/// Used by [`should_prompt_vr_dialog`] to skip the dialog on headless / TTY launches where
-/// GTK cannot open a window and `rfd::MessageDialog::show()` would block forever without
-/// writing any log.
-fn linux_graphical_session_available() -> bool {
+/// The launcher skips the desktop/VR prompt and launch error dialog on headless Linux
+/// systems where GTK cannot open a window and `rfd::MessageDialog::show()` may block.
+pub fn linux_graphical_session_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
