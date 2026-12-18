@@ -44,17 +44,51 @@ Prerequisites: a GPU with a wgpu-supported desktop backend (Vulkan, Metal, Direc
 
 The launcher will start the Resonite host and connect Renderide automatically.
 
-### Windows compatibility
+### Desktop packages
 
-The checked-in IPC types target Resonite `2026.12.17.1160`. If Visual Studio lacks the ATL component and linking fails on `atls.lib`, build with `cargo build --release --locked --no-default-features`. This omits bundled DXC. DirectX 12 can fall back to the slower FXC shader compiler. Launch desktop mode with `.\target\release\renderide.exe -Screen`.
+These builds target the message format in Resonite `2026.12.17.1160`. The packages contain the renderer and launcher. Supply your own Resonite installation with `Renderite.Host.dll`. Keep the launcher, renderer, shaders, XR bindings and platform libraries together in a writable folder.
 
-After a Resonite update, run the following check from the repository root with PowerShell, Rust and the .NET 10 SDK or newer. Supply the folder containing `Renderite.Shared.dll`.
+| Platform | Archive | Desktop launch |
+| --- | --- | --- |
+| Windows x64 | `Renderide-Windows.zip` | `.\renderide.exe -Screen` |
+| Linux x86-64 | `renderide-linux-x86_64.tar.gz` | `./renderide -Screen` |
+| Linux ARM64 | `renderide-linux-aarch64.tar.gz` | `./renderide -Screen` |
+| macOS Intel | `renderide-macos-x86_64.tar.gz` | `./renderide -Screen --resonite-dir "$HOME/Games/ResoniteWindows"` |
+| macOS Apple silicon | `renderide-macos-aarch64.tar.gz` | `./renderide -Screen --resonite-dir "$HOME/Games/ResoniteWindows"` |
+
+On Linux and macOS, download the appropriate artifact from [Unix desktop packages](https://github.com/Bok-o/Renderide/actions/workflows/unix-packages.yml). Unzip the GitHub artifact and extract the inner archive with `tar -xzf <archive>` to preserve executable permissions. Change into the extracted directory before running the launcher. To build your own archive on either OS, run `bash scripts/package-unix.sh` from the repository root. The archive goes into `target/packages/` by default.
+
+Use a native .NET runtime matching the `Microsoft.NETCore.App` version in `Renderite.Host.runtimeconfig.json` (11 for the tested depot). Run `dotnet --list-runtimes` to check. Linux and macOS use a temporary runtime configuration when the Windows depot requests Windows Desktop. The original configuration stays in place. Architecture-specific native Resonite dependencies must also support the machine running the host.
+
+### Windows
+
+If Visual Studio lacks the ATL component and linking fails on `atls.lib`, build with `cargo build --release --locked --no-default-features`. This omits bundled DXC. DirectX 12 can fall back to the slower FXC shader compiler. Launch desktop mode with `.\target\release\renderide.exe -Screen`.
+
+### Linux
+
+Use a Vulkan-capable driver and an active graphical session. On Ubuntu, install `pkg-config libwayland-dev libxkbcommon-dev` before running the launcher tests. The launcher searches Steam libraries, including the default Flatpak Steam library. If the install is elsewhere, pass the directory explicitly.
+
+```bash
+./renderide -Screen --resonite-dir "$HOME/.local/share/Steam/steamapps/common/Resonite"
+```
+
+Run the Linux binary directly. The native host and renderer share queues under `/dev/shm`. Linux VR also requires a system OpenXR loader and runtime.
+
+### Checking the protocol after a Resonite update
+
+Run the appropriate command from the repository root with Rust, rustfmt and the .NET 10 SDK or newer. Supply the folder containing `Renderite.Shared.dll`.
 
 ```powershell
 .\scripts\Test-RenderiteProtocol.ps1 -ResoniteDir 'E:\SteamLibrary\steamapps\common\Resonite'
 ```
 
-The check compares freshly generated Rust code with the checkout before running the C# and Rust packing tests. If the types changed, add `-Update` to replace the generated file, review the diff, and update affected handlers before rebuilding. A successful packing test verifies message layout only.
+```bash
+bash scripts/test-renderite-protocol.sh "$HOME/Games/ResoniteWindows"
+```
+
+The check compares freshly generated Rust code with the checkout before running the C# and Rust packing tests. If the types changed, add `-Update` in PowerShell or `--update` in Bash to replace the generated file. Review the diff and update affected handlers before rebuilding. A successful packing test verifies message layout only.
+
+### Desktop behavior
 
 Render texture readback supports RGBAHalf, RGBAFloat, RGBA32, ARGB32, BGRA32 and RGB24. Readback uses the last completed texture and waits for the GPU. Video texture readback and unsupported formats return failure to the host.
 
@@ -68,7 +102,7 @@ Desktop mode accepts window size and borderless fullscreen changes from Resonite
 
 ### macOS
 
-Renderide runs the Resonite Host from the Windows depot and renders natively through Metal. The launcher accepts an explicit Resonite install path, so local builds and release zips should not need hand-written symlinks or source edits.
+Renderide runs the Resonite Host from the Windows depot and renders natively through Metal. For source builds, install Xcode Command Line Tools and the .NET 10 SDK before running Cargo. The Mac package includes `Renderide.MacOS.dll` and `libRenderideIPC.dylib`. The launcher uses a .NET startup hook for the child host to translate long Cloudtoid semaphore names to the same short names used by the Rust renderer.
 
 1. Install the Windows Resonite depot with SteamCMD:
 
@@ -87,20 +121,16 @@ Renderide runs the Resonite Host from the Windows depot and renders natively thr
 1. Run the launcher with the Windows depot path:
 
    ```bash
-   ./target/release/renderide --resonite-dir "$HOME/Games/ResoniteWindows"
+   ./target/release/renderide -Screen --resonite-dir "$HOME/Games/ResoniteWindows"
    ```
 
-   Release zips use the same argument from the extracted folder:
+   From an extracted package, run
 
    ```bash
-   ./renderide --resonite-dir "$HOME/Games/ResoniteWindows"
+   ./renderide -Screen --resonite-dir "$HOME/Games/ResoniteWindows"
    ```
 
-The macOS release zip contains `renderide`, `renderide-renderer`, `shaders`, `xr`, and the bundled OpenXR loader. If macOS quarantine blocks a downloaded zip, remove the quarantine attribute from the extracted Renderide folder:
-
-```bash
-xattr -dr com.apple.quarantine /path/to/renderide-folder
-```
+The workflow builds unsigned development archives. A working desktop session does not verify OpenXR support on the same machine.
 
 Leave `RENDERIDE_INTERPROCESS_DIR` unset unless every participating Renderide and Host process is configured to the same path. For host-limited framerates, Resonite's forced separation setting can improve throughput, but it is not required for startup.
 

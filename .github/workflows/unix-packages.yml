@@ -29,6 +29,11 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup default stable
+      - name: Install Linux test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         if: runner.os == 'macOS'
         with:
