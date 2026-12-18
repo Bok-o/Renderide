@@ -188,7 +188,7 @@ impl ComputePass for GtaoDepthPrefilterPass {
         };
 
         let params = self.live_params(ctx);
-        let params_buffer = self.pipelines.params.get(ctx.device);
+        let params_buffer = self.pipelines.params.production(ctx.device);
         ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
 
         let frame_uniform_buffer = self.resolve_frame_uniform_buffer(ctx)?;

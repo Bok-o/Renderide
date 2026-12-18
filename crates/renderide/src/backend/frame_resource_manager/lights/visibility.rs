@@ -176,8 +176,13 @@ fn spot_light_bounds(light: &ResolvedLight) -> Option<LightInfluenceBounds> {
         (1.0 - axis.y * axis.y).max(0.0).sqrt(),
         (1.0 - axis.z * axis.z).max(0.0).sqrt(),
     ) * cap_radius;
-    let cap_min = cap_center - radial_extent;
-    let cap_max = cap_center + radial_extent;
+    // The shader clips by radial distance. On each signed world axis the sphere's
+    // extreme is reachable if that direction lies inside the cone. Otherwise the
+    // extreme lies on the rim of the spherical cap or at the apex.
+    let radius = Vec3::splat(range);
+    let cos = Vec3::splat(cos_half);
+    let cap_min = Vec3::select(axis.cmple(-cos), apex - radius, cap_center - radial_extent);
+    let cap_max = Vec3::select(axis.cmpge(cos), apex + radius, cap_center + radial_extent);
     valid_light_bounds(
         Vec3A::from(apex.min(cap_min)),
         Vec3A::from(apex.max(cap_max)),
@@ -531,17 +536,40 @@ mod tests {
     }
 
     #[test]
-    fn spot_light_bounds_use_stable_cone_aabb() {
+    fn spot_light_bounds_include_the_spherical_cap() {
         let mut light = resolved_light(LightType::Spot, Vec3::ZERO, 10.0);
         light.spot_angle = 60.0;
         let bounds = light_influence_bounds(&light).expect("spot bounds");
 
         assert_vec3a_near(bounds.min, Vec3::new(-5.0, -5.0, 0.0), 1e-4);
-        assert_vec3a_near(
-            bounds.max,
-            Vec3::new(5.0, 5.0, 10.0 * 30.0f32.to_radians().cos()),
-            1e-4,
-        );
+        assert_vec3a_near(bounds.max, Vec3::new(5.0, 5.0, 10.0), 1e-4);
+    }
+
+    #[test]
+    fn tilted_spot_bounds_include_axis_extrema_inside_the_cone() {
+        let mut light = resolved_light(LightType::Spot, Vec3::new(1.0, 2.0, 3.0), 10.0);
+        light.world_direction = Vec3::new(-1.0, 1.0, 0.0);
+        light.spot_angle = 110.0;
+        let bounds = light_influence_bounds(&light).expect("spot bounds");
+
+        // Both -X and +Y lie inside the cone, away from its center line and rim.
+        assert!((bounds.min.x + 9.0).abs() < 1e-4);
+        assert!((bounds.max.y - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn visibility_keeps_a_spot_when_only_its_spherical_cap_is_in_view() {
+        let space_id = RenderSpaceId(1);
+        let (scene, _, cull) = test_scene_and_cull(space_id);
+        let mut light = resolved_light(LightType::Spot, Vec3::new(-8.5, 0.0, 0.5), 10.0);
+        light.world_direction = Vec3::X;
+        light.spot_angle = 90.0;
+        // The cone rim is outside the identity frustum, but a point 8 m along +X is lit.
+        let mut lights = vec![light];
+        let stats = filter_resolved_lights_for_view(&scene, space_id, Some(&cull), &mut lights);
+
+        assert_eq!(stats.indexed_lights, 1);
+        assert_eq!(stats.lights_after_cull, 1);
     }
 
     #[test]
