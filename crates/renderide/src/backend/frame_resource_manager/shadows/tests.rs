@@ -189,8 +189,10 @@ fn point_shadow_faces_share_caster_set_slab_range() {
         },
         None,
     )));
-    manager
-        .prepare_shadow_frame_for_views(HostShadowQuality::default(), [(ViewId::Main, &draw_plan)]);
+    manager.prepare_shadow_frame_for_views(
+        HostShadowQuality::default(),
+        [(ViewId::Main, Vec3::ZERO, &draw_plan)],
+    );
 
     let plan = manager.shadow_frame_plan();
     assert_eq!(plan.render_views.len(), POINT_FACE_COUNT as usize);
@@ -230,8 +232,10 @@ fn shadow_planning_excludes_shadow_cast_mode_off_draws() {
         pbs_draw(3, ShadowCastMode::ShadowOnly),
     ]);
 
-    manager
-        .prepare_shadow_frame_for_views(HostShadowQuality::default(), [(ViewId::Main, &draw_plan)]);
+    manager.prepare_shadow_frame_for_views(
+        HostShadowQuality::default(),
+        [(ViewId::Main, Vec3::ZERO, &draw_plan)],
+    );
 
     let plan = manager.shadow_frame_plan();
     assert_eq!(plan.render_views.len(), 1);
@@ -315,8 +319,10 @@ fn shadow_planning_uses_per_light_resolution_and_metadata_bias() {
     lights.push(shadowed_light(LightType::Spot));
     let draw_plan = prefetched_plan(vec![pbs_draw(1, ShadowCastMode::On)]);
 
-    manager
-        .prepare_shadow_frame_for_views(HostShadowQuality::default(), [(ViewId::Main, &draw_plan)]);
+    manager.prepare_shadow_frame_for_views(
+        HostShadowQuality::default(),
+        [(ViewId::Main, Vec3::ZERO, &draw_plan)],
+    );
 
     let plan = manager.shadow_frame_plan();
     assert_eq!(plan.render_views.len(), 2);
@@ -348,8 +354,10 @@ fn shadow_planning_requests_only_custom_resolution_when_all_lights_override() {
         .push(light);
     let draw_plan = prefetched_plan(vec![pbs_draw(1, ShadowCastMode::On)]);
 
-    manager
-        .prepare_shadow_frame_for_views(HostShadowQuality::default(), [(ViewId::Main, &draw_plan)]);
+    manager.prepare_shadow_frame_for_views(
+        HostShadowQuality::default(),
+        [(ViewId::Main, Vec3::ZERO, &draw_plan)],
+    );
 
     let plan = manager.shadow_frame_plan();
     assert_eq!(plan.requested_resolution, 512);
@@ -385,8 +393,10 @@ fn shadow_planning_disables_when_depth_atlas_format_is_not_renderable() {
         .push(light);
     let draw_plan = prefetched_plan(vec![pbs_draw(1, ShadowCastMode::On)]);
 
-    manager
-        .prepare_shadow_frame_for_views(HostShadowQuality::default(), [(ViewId::Main, &draw_plan)]);
+    manager.prepare_shadow_frame_for_views(
+        HostShadowQuality::default(),
+        [(ViewId::Main, Vec3::ZERO, &draw_plan)],
+    );
 
     let plan = manager.shadow_frame_plan();
     assert!(plan.render_views.is_empty());
@@ -398,4 +408,22 @@ fn shadow_planning_disables_when_depth_atlas_format_is_not_renderable() {
     assert_eq!(light.shadow_view_start, 0);
     assert_eq!(light.shadow_view_count, 0);
     assert_eq!(light.shadow_flags, 0);
+}
+
+#[test]
+fn directional_cascades_follow_the_eye_and_use_sub_texel_depth_bias() {
+    let mut light = shadowed_light(LightType::Directional);
+    light.shadow_bias = 0.125;
+    let quality = HostShadowQuality::default();
+    let origin = Vec3::new(1700.0, 11.0, -890.0);
+    for cascade in 0..4 {
+        let matrix = super::shadow_projection_for_light(&light, origin, cascade, 4, quality);
+        let projected = matrix.project_point3(origin);
+        assert!(projected.abs_diff_eq(Vec3::new(0.0, 0.0, 0.5), 0.0001));
+        let metadata =
+            super::gpu_shadow_view_for_light(&light, matrix, 0, 2048, cascade, 4, quality);
+        let bias = metadata.light_params[3];
+        assert_eq!(bias, 0.125 * (cascade + 1) as f32 / (4.0 * 2048.0));
+        assert!(bias * 2.0 * quality.shadow_distance < 0.03);
+    }
 }

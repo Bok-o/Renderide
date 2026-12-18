@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .success()
         {
             return Err(
-                "macOS IPC bridge requires Xcode command line tools and .NET 10 SDK".into(),
+                "macOS IPC bridge requires Xcode command line tools and .NET 11 SDK".into(),
             );
         }
     }

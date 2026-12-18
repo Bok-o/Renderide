@@ -66,7 +66,7 @@ If Visual Studio lacks the ATL component and linking fails on `atls.lib`, build 
 
 ### Linux
 
-Use a Vulkan-capable driver and an active graphical session. On Ubuntu, install `pkg-config libwayland-dev libxkbcommon-dev` before running the launcher tests. The launcher searches Steam libraries, including the default Flatpak Steam library. If the install is elsewhere, pass the directory explicitly.
+The workspace locks winit to `44865be` for the Wayland tablet event fix. Use a Vulkan-capable driver and an active graphical session. On Ubuntu, install `pkg-config libwayland-dev libxkbcommon-dev` before running the launcher tests. The launcher searches Steam libraries, including the default Flatpak Steam library. If the install is elsewhere, pass the directory explicitly.
 
 ```bash
 ./renderide -Screen --resonite-dir "$HOME/.local/share/Steam/steamapps/common/Resonite"
@@ -76,7 +76,7 @@ Run the Linux binary directly. The native host and renderer share queues under `
 
 ### Checking the protocol after a Resonite update
 
-Run the appropriate command from the repository root with Rust, rustfmt and the .NET 10 SDK or newer. Supply the folder containing `Renderite.Shared.dll`.
+Run the appropriate command from the repository root with Rust, rustfmt and the .NET 11 SDK or newer. Supply the folder containing `Renderite.Shared.dll`.
 
 ```powershell
 .\scripts\Test-RenderiteProtocol.ps1 -ResoniteDir 'E:\SteamLibrary\steamapps\common\Resonite'
@@ -92,7 +92,7 @@ The check compares freshly generated Rust code with the checkout before running 
 
 Render texture readback supports RGBAHalf, RGBAFloat, RGBA32, ARGB32, BGRA32 and RGB24. Readback uses the last completed texture and waits for the GPU. Video texture readback and unsupported formats return failure to the host.
 
-Desktop mode accepts window size and borderless fullscreen changes from Resonite. Fullscreen uses the monitor resolution. The host can adjust bloom, ambient occlusion and motion blur for the session. Renderide's local enable switches and VR restrictions still apply. The host's screen-space reflection and antialiasing selections are currently unused.
+Desktop mode accepts window size and borderless fullscreen changes from Resonite. Fullscreen uses the monitor resolution. The host can adjust bloom, ambient occlusion and motion blur for the session. Bloom and shutter strengths scale local controls. For a previously saved configuration, try bloom intensity `0.1` and a motion blur limit of `16` pixels. Check the build ID on the Renderide fork panel or in the bootstrapper log when reporting a problem. Renderide's local enable switches and VR restrictions still apply. The host's screen-space reflection and antialiasing selections are currently unused.
 
 - Enable GPU validation layers in the config HUD to get more detailed error messages for GPU crashes. Requires a restart.
 
@@ -102,7 +102,7 @@ Desktop mode accepts window size and borderless fullscreen changes from Resonite
 
 ### macOS
 
-Renderide runs the Resonite Host from the Windows depot and renders natively through Metal. For source builds, install Xcode Command Line Tools and the .NET 10 SDK before running Cargo. The Mac package includes `Renderide.MacOS.dll` and `libRenderideIPC.dylib`. The launcher uses a .NET startup hook for the child host to translate long Cloudtoid semaphore names to the same short names used by the Rust renderer.
+Renderide runs the Resonite Host from the Windows depot and renders natively through Metal. For source builds, install Xcode Command Line Tools and the .NET 11 SDK before running Cargo. The Mac package includes `Renderide.MacOS.dll` and `libRenderideIPC.dylib`. The launcher uses a .NET startup hook for the child host to translate long Cloudtoid semaphore names to the same short names used by the Rust renderer.
 
 1. Install the Windows Resonite depot with SteamCMD:
 

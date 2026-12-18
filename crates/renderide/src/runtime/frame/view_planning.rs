@@ -614,11 +614,22 @@ impl RendererRuntime {
             CameraPortalMode::Mirror
         };
         let render_context = camera_portal_render_context(mode);
-        let Some(surface_world_matrix) =
-            self.camera_portal_surface_world_matrix(sid, state.mesh_renderer_index, render_context)
+        let Some(surface_world_matrix) = self
+            .camera_portal_surface_world_matrix(sid, state.mesh_renderer_index, render_context)
+            .or_else(|| {
+                // The host can provide a reflection texture before its optional
+                // mesh renderer has a dense index. The portal owns a transform.
+                let node = usize::try_from(entry.transform_id).ok()?;
+                self.scene.world_matrix_for_render_context(
+                    sid,
+                    node,
+                    render_context,
+                    self.host_camera.head_output_transform,
+                )
+            })
         else {
             logger::trace!(
-                "camera portal: invalid mesh renderer index {}; space={sid:?} portal_index={portal_idx}",
+                "camera portal: missing surface transform for mesh renderer {}; space={sid:?} portal_index={portal_idx}",
                 state.mesh_renderer_index
             );
             return None;

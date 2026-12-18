@@ -93,7 +93,10 @@ fn host_effect_overrides_match_live_parameters_without_changing_saved_settings()
     assert_eq!(graph.gtao.intensity, 0.75);
     assert_eq!(live.gtao.intensity, graph.gtao.intensity);
     assert!(!live.motion_blur.enabled);
-    assert_eq!(live.motion_blur.shutter_angle, 1.0);
+    assert_eq!(
+        live.motion_blur.shutter_angle,
+        post.motion_blur.shutter_angle
+    );
     assert_eq!(handle.read().unwrap().post_processing, post);
 }
 
@@ -332,4 +335,24 @@ fn scene_color_format_promotes_unsigned_when_signed_rgb_is_required() {
         effective_scene_color_format(wgpu::TextureFormat::Rg11b10Ufloat, &limits, false),
         wgpu::TextureFormat::Rg11b10Ufloat
     );
+}
+
+#[test]
+fn default_host_effects_preserve_detail_and_local_controls() {
+    let mut backend = RenderBackend::new();
+    let mut post = PostProcessingSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    post.bloom.enabled = true;
+    post.motion_blur.enabled = true;
+    backend.set_host_post_processing(crate::shared::PostProcessingConfig {
+        bloom_intensity: 1.0,
+        motion_blur_intensity: 0.5,
+        ..Default::default()
+    });
+    backend.apply_host_post_processing(&mut post);
+    assert_eq!(post.bloom.intensity, 0.1);
+    assert_eq!(post.motion_blur.shutter_angle, 0.25);
+    assert_eq!(post.motion_blur.effective_max_velocity_pixels(), 16.0);
 }

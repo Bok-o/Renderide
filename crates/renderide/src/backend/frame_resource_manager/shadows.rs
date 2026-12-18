@@ -110,6 +110,7 @@ pub(crate) struct ShadowFramePlan {
 }
 
 struct ShadowPlanningView<'a> {
+    origin: Vec3,
     view_id: ViewId,
     draw_plan: &'a WorldMeshDrawPlan,
 }
@@ -147,7 +148,7 @@ impl FrameResourceManager {
         quality: HostShadowQuality,
         views: I,
     ) where
-        I: IntoIterator<Item = (ViewId, &'a WorldMeshDrawPlan)>,
+        I: IntoIterator<Item = (ViewId, Vec3, &'a WorldMeshDrawPlan)>,
     {
         profiling::scope!("render::prepare_shadow_frame");
         self.clear_shadow_frame();
@@ -162,7 +163,11 @@ impl FrameResourceManager {
         };
         let planning_views = views
             .into_iter()
-            .map(|(view_id, draw_plan)| ShadowPlanningView { view_id, draw_plan })
+            .map(|(view_id, origin, draw_plan)| ShadowPlanningView {
+                view_id,
+                origin,
+                draw_plan,
+            })
             .collect::<Vec<_>>();
         for view in planning_views {
             append_shadow_views_for_view(self, quality, view, &mut plan, max_shadow_views);
@@ -329,7 +334,8 @@ fn append_shadow_views_for_view(
         plan.requested_resolution = plan.requested_resolution.max(resolution);
         for view_offset in 0..view_count {
             let layer = plan.render_views.len().min(u32::MAX as usize) as u32;
-            let view_proj = shadow_projection_for_light(light, view_offset, view_count, quality);
+            let view_proj =
+                shadow_projection_for_light(light, view.origin, view_offset, view_count, quality);
             let visible_groups =
                 visible_shadow_groups_for_view(view_proj, &plan.caster_sets[caster_set_index]);
             plan.metadata.push(gpu_shadow_view_for_light(
@@ -576,7 +582,14 @@ fn gpu_shadow_view_for_light(
                 view_count,
                 quality,
             ),
-            light.shadow_bias.max(0.0),
+            if kind == SHADOW_VIEW_KIND_DIRECTIONAL {
+                // Bias is in shadow texels. Orthographic width / depth span
+                // is the cascade fraction, and the comparison uses [0, 1].
+                let fraction = (view_offset + 1) as f32 / view_count.max(1) as f32;
+                light.shadow_bias.max(0.0) * fraction / resolution.max(1) as f32
+            } else {
+                light.shadow_bias.max(0.0)
+            },
         ],
     }
 }
@@ -634,6 +647,7 @@ fn shadow_kind_for_light(light_type: u32) -> u32 {
 
 fn shadow_projection_for_light(
     light: &crate::gpu::GpuLight,
+    origin: Vec3,
     view_offset: u32,
     view_count: u32,
     quality: HostShadowQuality,
@@ -642,7 +656,7 @@ fn shadow_projection_for_light(
     let direction = safe_dir(Vec3::from_array(light.direction), Vec3::NEG_Z);
     match light.light_type {
         x if x == light_type_u32(LightType::Directional) => {
-            directional_shadow_projection(direction, view_offset, view_count, quality)
+            directional_shadow_projection(direction, origin, view_offset, view_count, quality)
         }
         x if x == light_type_u32(LightType::Spot) => {
             spot_shadow_projection(light, position, direction)
@@ -656,6 +670,7 @@ fn shadow_projection_for_light(
 
 fn directional_shadow_projection(
     direction: Vec3,
+    origin: Vec3,
     view_offset: u32,
     view_count: u32,
     quality: HostShadowQuality,
@@ -663,8 +678,18 @@ fn directional_shadow_projection(
     let distance = quality.shadow_distance.max(1.0);
     let cascade_scale = (view_offset + 1) as f32 / view_count.max(1) as f32;
     let extent = distance * cascade_scale;
-    let eye = -direction * extent;
-    let view = Mat4::look_at_rh(eye, Vec3::ZERO, light_up(direction));
+    // Keep the depth span symmetric about the active eye, including for
+    // reflections and offscreen cameras far from the world origin.
+    let center = if origin.is_finite() {
+        origin
+    } else {
+        Vec3::ZERO
+    };
+    let view = Mat4::look_to_rh(
+        center - direction * distance,
+        direction,
+        light_up(direction),
+    );
     let proj = Mat4::orthographic_rh(-extent, extent, -extent, extent, 0.0, distance * 2.0);
     proj * view
 }

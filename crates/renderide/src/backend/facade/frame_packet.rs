@@ -145,7 +145,7 @@ impl RenderBackend {
     /// Prepares realtime shadow assignments and atlas render views for the sorted view draw plans.
     pub(crate) fn prepare_shadow_frame_for_views<'a, I>(&mut self, views: I)
     where
-        I: IntoIterator<Item = (crate::camera::ViewId, &'a WorldMeshDrawPlan)>,
+        I: IntoIterator<Item = (crate::camera::ViewId, glam::Vec3, &'a WorldMeshDrawPlan)>,
     {
         self.frame_services
             .frame_resources

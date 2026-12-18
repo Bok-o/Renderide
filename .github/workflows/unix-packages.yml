@@ -24,6 +24,7 @@ jobs:
             github.ref_name == 'build/desktop/macos' && '["macos-26","macos-15-intel"]' ||
             '["ubuntu-24.04","ubuntu-24.04-arm","macos-26","macos-15-intel"]') }}
     env:
+      RENDERIDE_BUILD_ID: ${{ github.sha }}
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
@@ -40,14 +41,14 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         if: runner.os == 'macOS'
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "11.0.x"
       - name: Check managed and native semaphore interoperability
         if: runner.os == 'macOS'
         run: |
           bash platform/macos/build.sh "$RUNNER_TEMP/ipc"
           dotnet build platform/macos/test/QueueTest.csproj -c Release
           DOTNET_STARTUP_HOOKS="$RUNNER_TEMP/ipc/Renderide.MacOS.dll" \
-            dotnet platform/macos/test/bin/Release/net10.0/YellowDogMan.Cloudtoid.Interprocess.dll
+            dotnet platform/macos/test/bin/Release/net11.0/YellowDogMan.Cloudtoid.Interprocess.dll
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: unix-${{ matrix.runner }}

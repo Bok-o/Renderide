@@ -240,7 +240,10 @@ impl RenderBackend {
             return;
         };
         if cfg.bloom_intensity.is_finite() {
-            post.bloom.intensity = cfg.bloom_intensity.max(0.0);
+            // Froox defaults to 1.0. Treat that as unity gain on the local
+            // bloom, not a request to replace all highlight detail.
+            post.bloom.intensity =
+                (post.bloom.intensity * cfg.bloom_intensity.max(0.0)).clamp(0.0, 1.0);
             post.bloom.enabled &= post.bloom.intensity > 0.0;
         }
         if cfg.ambient_occlusion_intensity.is_finite() {
@@ -248,7 +251,8 @@ impl RenderBackend {
             post.gtao.enabled &= post.gtao.intensity > 0.0;
         }
         if cfg.motion_blur_intensity.is_finite() {
-            post.motion_blur.shutter_angle = cfg.motion_blur_intensity.clamp(0.0, 1.0);
+            post.motion_blur.shutter_angle = post.motion_blur.effective_shutter_angle()
+                * cfg.motion_blur_intensity.clamp(0.0, 1.0);
             post.motion_blur.enabled &= post.motion_blur.shutter_angle > 0.0;
         }
     }

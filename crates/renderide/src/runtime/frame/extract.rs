@@ -261,7 +261,13 @@ impl SubmitFrame<'_> {
                 .plans()
                 .iter()
                 .zip(self.view_draws.iter())
-                .map(|(view, draws)| (view.view_id, &draws.shadow_casters)),
+                .map(|(view, draws)| {
+                    (
+                        view.view_id,
+                        view.host_camera.view_origin_world(),
+                        &draws.shadow_casters,
+                    )
+                }),
         );
         let mut visible_deform_keys = visible_mesh_deform_keys_from_draw_plans(&self.view_draws);
         visible_deform_keys.extend(backend.frame_resources().shadow_mesh_deform_keys());

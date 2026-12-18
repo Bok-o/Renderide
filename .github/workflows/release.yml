@@ -191,7 +191,7 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         if: runner.os == 'macOS'
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "11.0.x"
 
       - name: Verify release signing keys
         shell: pwsh
@@ -217,6 +217,7 @@ jobs:
         env:
           RENDERIDE_RELEASE_CHANNEL: github-ci
           RENDERIDE_RELEASE_TAG: ${{ needs.select-commit.outputs.tag }}
+          RENDERIDE_BUILD_ID: ${{ needs.select-commit.outputs.sha }}
           RENDERIDE_RELEASE_COMMIT: ${{ needs.select-commit.outputs.sha }}
           RENDERIDE_RELEASE_PLATFORM: ${{ matrix.platform }}
           RENDERIDE_RELEASE_PUBLIC_KEY_HEX: ${{ vars.RENDERIDE_RELEASE_PUBLIC_KEY_HEX }}

@@ -55,7 +55,7 @@ jobs:
             clippy_features: "--all-features"
           - os: windows-latest
             clippy_features: ""
-          - os: macos-latest
+          - os: macos-15-intel
             clippy_features: ""
 
     steps:
@@ -72,14 +72,17 @@ jobs:
             mesa-vulkan-drivers vulkan-tools \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 
+      # Keep warnings-as-errors checks reproducible. The package workflow
+      # separately builds and tests on current stable Rust.
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.96.0
           components: rustfmt, clippy
 
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         if: runner.os == 'macOS'
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "11.0.x"
 
       - name: Enable sccache (Windows)
         if: runner.os == 'Windows'
@@ -165,14 +168,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0"
+          dotnet-version: "11.0.x"
           # Restores NuGet global-packages folder between runs (keyed on dependency manifests).
           cache: true
           cache-dependency-path: |

@@ -104,8 +104,8 @@ fn radial_shadow_compare_depth(light: ft::GpuLight, world_pos: vec3<f32>) -> f32
     return clamp(length(world_pos - light.position.xyz) / range, 0.0, 1.0);
 }
 
-fn projected_shadow_compare_depth(light: ft::GpuLight, shadow_view: ft::GpuShadowView, ndc: vec3<f32>) -> f32 {
-    let bias = max(light.shadow_bias, shadow_view.light_params.w);
+fn projected_shadow_compare_depth(shadow_view: ft::GpuShadowView, ndc: vec3<f32>) -> f32 {
+    let bias = max(0.0, shadow_view.light_params.w);
     return clamp(ndc.z - bias, 0.0, 1.0);
 }
 
@@ -233,7 +233,7 @@ fn shadow_layer_visibility(light: ft::GpuLight, view_index: u32, world_pos: vec3
     if (radial_shadow) {
         compare_depth = radial_shadow_compare_depth(light, biased_world_pos);
     } else {
-        compare_depth = projected_shadow_compare_depth(light, shadow_view, ndc);
+        compare_depth = projected_shadow_compare_depth(shadow_view, ndc);
     }
     return sample_shadow_visibility(light, shadow_view, uv, layer, compare_depth);
 }

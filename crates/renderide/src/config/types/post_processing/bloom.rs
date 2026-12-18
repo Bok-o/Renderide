@@ -73,7 +73,7 @@ impl Default for BloomSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            intensity: 0.5,
+            intensity: 0.1,
             low_frequency_boost: 0.5,
             low_frequency_boost_curvature: 1.0,
             high_pass_frequency: 0.5,

@@ -38,6 +38,8 @@ impl HudWindow for FeedbackWindow {
     fn body(&self, ui: &imgui::Ui, _data: Self::Data<'_>, _state: &mut Self::State) {
         ui.dummy([CONTENT_WIDTH, 0.0]);
         link_button(ui, "Bok-o/Renderide", FORK_URL);
+        let commit = option_env!("RENDERIDE_BUILD_ID").unwrap_or("local");
+        ui.text(format!("Build {}", commit.get(..8).unwrap_or(commit)));
     }
 }
 

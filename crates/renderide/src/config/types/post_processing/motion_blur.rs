@@ -65,7 +65,7 @@ impl Default for MotionBlurSettings {
             allow_vr: false,
             shutter_angle: 0.5,
             sample_count: 16,
-            max_velocity_pixels: 256.0,
+            max_velocity_pixels: 16.0,
         }
     }
 }

@@ -13,7 +13,8 @@ fn point_and_spot_shadow_receivers_use_radial_distance_compare() -> io::Result<(
         "length(world_pos - light.position.xyz) / range",
         "!radial_shadow && (ndc.z < 0.0 || ndc.z > 1.0)",
         "compare_depth = radial_shadow_compare_depth(light, biased_world_pos);",
-        "compare_depth = projected_shadow_compare_depth(light, shadow_view, ndc);",
+        "compare_depth = projected_shadow_compare_depth(shadow_view, ndc);",
+        "let bias = max(0.0, shadow_view.light_params.w);",
     ] {
         assert!(
             src.contains(required),

@@ -616,3 +616,22 @@ fn prepared_view_helpers_prefer_eye_world_position_over_head_output() {
         "explicit camera view still wins over eye_world_position"
     );
 }
+
+#[test]
+fn mirror_without_a_renderer_index_uses_the_portal_transform() {
+    let mut runtime = build_runtime();
+    let sid = RenderSpaceId(3);
+    seed_view_task_space(&mut runtime.scene, sid, true);
+    let state = CameraPortalState {
+        mesh_renderer_index: -1,
+        plane_normal: glam::Vec3::NEG_Z,
+        ..camera_portal_state(17)
+    };
+    runtime.scene.test_push_camera_portal(sid, 0, 0, state);
+    let task = runtime
+        .camera_portal_view_task(sid, 0)
+        .expect("mirror task");
+    assert_eq!(task.surface_world_matrix, glam::Mat4::IDENTITY);
+    assert_eq!(task.render_texture_id, 17);
+    assert_eq!(task.mode, CameraPortalMode::Mirror);
+}

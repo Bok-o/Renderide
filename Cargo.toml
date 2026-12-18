@@ -1,4 +1,8 @@
 # Root Cargo.toml (Workspace Level)
+# Wayland tablet event handling (winit #4493) is missing from beta.2.
+[patch.crates-io]
+winit = { git = "https://github.com/rust-windowing/winit", rev = "44865be79dfe1f9595f766b21895ecb985d777d8" }
+
 [workspace]
 resolver = "3"
 members = [
