@@ -247,7 +247,8 @@ impl RenderBackend {
             post.bloom.enabled &= post.bloom.intensity > 0.0;
         }
         if cfg.ambient_occlusion_intensity.is_finite() {
-            post.gtao.intensity = cfg.ambient_occlusion_intensity.max(0.0);
+            post.gtao.intensity =
+                (post.gtao.intensity * cfg.ambient_occlusion_intensity.max(0.0)).clamp(0.0, 8.0);
             post.gtao.enabled &= post.gtao.intensity > 0.0;
         }
         if cfg.motion_blur_intensity.is_finite() {

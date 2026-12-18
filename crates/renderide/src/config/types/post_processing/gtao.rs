@@ -37,7 +37,7 @@ pub struct GtaoSettings {
     pub radius_meters: f32,
     /// Radius scale tuned to compensate for screen-space bias in the horizon search.
     pub radius_multiplier: f32,
-    /// AO strength exponent applied to the occlusion factor (1.0 = physical, >1 darker).
+    /// Local AO strength. Multiplies the host intensity and final visibility power.
     pub intensity: f32,
     /// Screen-space cap on the search radius (pixels) to avoid GPU cache trashing on near
     /// geometry.
@@ -87,7 +87,8 @@ impl Default for GtaoSettings {
             resolution_divisor: 1,
             radius_meters: 1.0,
             radius_multiplier: 1.457,
-            intensity: 1.0,
+            // With unity host gain, keep the combined visibility exponent near linear (1.1).
+            intensity: 0.5,
             max_pixel_radius: 256.0,
             step_count: 4,
             falloff_range: 1.0,
