@@ -8,22 +8,22 @@
 #import renderide::mesh::transform as mt
 
 struct UvVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
 }
 
 struct ClipVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
 }
 
 struct UvColorVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
 }
 
 struct WorldVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec4<f32>,
@@ -32,7 +32,7 @@ struct WorldVertexOutput {
 }
 
 struct WorldUv2VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec4<f32>,
@@ -42,7 +42,7 @@ struct WorldUv2VertexOutput {
 }
 
 struct WorldUv4VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec4<f32>,
@@ -54,7 +54,7 @@ struct WorldUv4VertexOutput {
 }
 
 struct WorldColorVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_n: vec3<f32>,
     @location(2) world_t: vec4<f32>,
@@ -64,7 +64,7 @@ struct WorldColorVertexOutput {
 }
 
 struct WorldObjectVertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) object_pos: vec3<f32>,
     @location(2) world_n: vec3<f32>,

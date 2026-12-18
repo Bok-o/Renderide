@@ -681,6 +681,28 @@ fn count_font_atlas_lod_bias_samples(src: &str) -> usize {
         .count()
 }
 
+#[test]
+fn gtao_and_mesh_depth_writers_keep_clip_position_invariant() -> io::Result<()> {
+    for path in [
+        "passes/backend/gtao_view_normals.wgsl",
+        "passes/backend/world_mesh_depth_prepass.wgsl",
+        "modules/mesh/vertex.wgsl",
+        "modules/xiexe/toon2/base.wgsl",
+        "materials/toonstandard.wgsl",
+    ] {
+        let src = source_file(manifest_dir().join("shaders").join(path))?;
+        let positions = src.matches("@builtin(position) clip_pos:").count();
+        assert!(positions > 0, "missing clip position in {path}");
+        assert_eq!(
+            positions,
+            src.matches("@invariant @builtin(position) clip_pos:")
+                .count(),
+            "GTAO requires identical rasterized depth in {path}"
+        );
+    }
+    Ok(())
+}
+
 #[path = "shader_module_audit/camera360.rs"]
 mod camera360;
 #[path = "shader_module_audit/hygiene.rs"]
