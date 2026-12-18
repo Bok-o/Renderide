@@ -97,6 +97,8 @@ pub(crate) fn classify_renderer_command(cmd: &RendererCommand) -> RendererComman
         RendererCommand::SetCubemapData(_) => ("SetCubemapData", Running),
         RendererCommand::SetCubemapResult(_) => ("SetCubemapResult", Running),
         RendererCommand::UnloadCubemap(_) => ("UnloadCubemap", Running),
+        RendererCommand::TextureReadbackTask(_) => ("TextureReadbackTask", Running),
+        RendererCommand::TextureReadbackResult(_) => ("TextureReadbackResult", Running),
         RendererCommand::SetRenderTextureFormat(_) => ("SetRenderTextureFormat", Running),
         RendererCommand::RenderTextureResult(_) => ("RenderTextureResult", Running),
         RendererCommand::UnloadRenderTexture(_) => ("UnloadRenderTexture", Running),
@@ -404,6 +406,14 @@ mod tests {
         assert_tag(
             RendererCommand::UnloadCubemap(UnloadCubemap::default()),
             "UnloadCubemap",
+        );
+        assert_tag(
+            RendererCommand::TextureReadbackTask(TextureReadbackTask::default()),
+            "TextureReadbackTask",
+        );
+        assert_tag(
+            RendererCommand::TextureReadbackResult(TextureReadbackResult::default()),
+            "TextureReadbackResult",
         );
         assert_tag(
             RendererCommand::SetRenderTextureFormat(SetRenderTextureFormat::default()),

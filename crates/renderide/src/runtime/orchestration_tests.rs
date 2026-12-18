@@ -629,7 +629,7 @@ fn ipc_init_invalid_shared_memory_prefix_is_fatal_before_init_received() {
 }
 
 #[test]
-fn ipc_init_finalize_then_running_dispatch_unhandled() {
+fn ipc_init_finalize_then_running_dispatch_display_settings() {
     let mut rt = test_runtime_ipc_shape();
     rt.handle_ipc_command(RendererCommand::RendererInitData(test_renderer_init_data()));
     rt.handle_ipc_command(RendererCommand::RendererInitFinalizeData(
@@ -640,7 +640,18 @@ fn ipc_init_finalize_then_running_dispatch_unhandled() {
     rt.handle_ipc_command(RendererCommand::PostProcessingConfig(
         PostProcessingConfig::default(),
     ));
-    assert_eq!(rt.unhandled_ipc_command_event_total(), before + 1);
+    rt.handle_ipc_command(RendererCommand::ResolutionConfig(
+        crate::shared::ResolutionConfig {
+            resolution: IVec2::new(1280, 720),
+            fullscreen: false,
+        },
+    ));
+    assert_eq!(rt.unhandled_ipc_command_event_total(), before);
+    assert_eq!(
+        rt.take_pending_resolution().unwrap().resolution,
+        IVec2::new(1280, 720)
+    );
+    assert!(rt.take_pending_resolution().is_none());
 }
 
 #[test]

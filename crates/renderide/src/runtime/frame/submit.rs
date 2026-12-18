@@ -40,6 +40,10 @@ impl RendererRuntime {
             }
         }
         lockstep::trace_duplicate_frame_index_if_interesting(data.frame_index, prev_frame_index);
+        let mut data = data;
+        self.tick_state
+            .submit_completion_work
+            .queue_texture_readbacks(std::mem::take(&mut data.readback_tasks));
         self.process_frame_submit(data, received_at);
     }
 

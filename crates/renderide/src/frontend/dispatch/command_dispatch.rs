@@ -120,10 +120,16 @@ pub(crate) enum RunningCommandEffect {
     LightsBufferRendererSubmission(LightsBufferRendererSubmission),
     /// Host-sent lights consumed ACK, currently ignored.
     LightsBufferRendererConsumed,
+    /// Read pixels from a resident texture.
+    TextureReadbackTask(crate::shared::TextureReadbackTask),
     /// Host-sent render-texture result, currently ignored.
     RenderTextureResult,
     /// Host engine-ready lifecycle ACK received after init, currently ignored.
     RendererEngineReady,
+    /// Host desktop surface size and fullscreen request.
+    ResolutionConfig(crate::shared::ResolutionConfig),
+    /// Host post-processing overrides for this session.
+    PostProcessingConfig(crate::shared::PostProcessingConfig),
     /// Host desktop display/framerate config.
     DesktopConfig(DesktopConfig),
     /// Host rendering quality config.
@@ -200,8 +206,17 @@ pub(crate) fn dispatch_running_command(cmd: RendererCommand) -> RunningCommandEf
         RendererCommand::LightsBufferRendererConsumed(_) => {
             RunningCommandEffect::LightsBufferRendererConsumed
         }
-        RendererCommand::RenderTextureResult(_) => RunningCommandEffect::RenderTextureResult,
+        RendererCommand::TextureReadbackTask(task) => {
+            RunningCommandEffect::TextureReadbackTask(task)
+        }
+        RendererCommand::TextureReadbackResult(_) | RendererCommand::RenderTextureResult(_) => {
+            RunningCommandEffect::RenderTextureResult
+        }
         RendererCommand::RendererEngineReady(_) => RunningCommandEffect::RendererEngineReady,
+        RendererCommand::ResolutionConfig(cfg) => RunningCommandEffect::ResolutionConfig(cfg),
+        RendererCommand::PostProcessingConfig(cfg) => {
+            RunningCommandEffect::PostProcessingConfig(cfg)
+        }
         RendererCommand::DesktopConfig(cfg) => RunningCommandEffect::DesktopConfig(cfg),
         RendererCommand::QualityConfig(cfg) => RunningCommandEffect::QualityConfig(cfg),
         RendererCommand::RenderDecouplingConfig(cfg) => {
@@ -362,8 +377,8 @@ mod tests {
 
     #[test]
     fn decodes_unhandled_commands_with_stable_tag() {
-        match dispatch_running_command(RendererCommand::PostProcessingConfig(Default::default())) {
-            RunningCommandEffect::Unhandled { tag } => assert_eq!(tag, "PostProcessingConfig"),
+        match dispatch_running_command(RendererCommand::SetTaskbarProgress(Default::default())) {
+            RunningCommandEffect::Unhandled { tag } => assert_eq!(tag, "SetTaskbarProgress"),
             other => panic!("unexpected effect: {other:?}"),
         }
     }

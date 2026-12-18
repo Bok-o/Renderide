@@ -113,6 +113,7 @@ pub struct RenderBackend {
     skin_weight_mode: SkinWeightMode,
     /// Host-owned realtime shadow quality used for shadow planning.
     shadow_quality: HostShadowQuality,
+    host_post_processing: Option<crate::shared::PostProcessingConfig>,
     /// Whether this backend is attached to a headless offscreen target.
     headless: bool,
 }
@@ -141,6 +142,7 @@ impl RenderBackend {
             renderer_settings: None,
             skin_weight_mode: SkinWeightMode::Unlimited,
             shadow_quality: HostShadowQuality::default(),
+            host_post_processing: None,
             headless: false,
         }
     }
@@ -215,13 +217,40 @@ impl RenderBackend {
         self.renderer_settings
             .as_ref()
             .and_then(|h| h.read().ok())
-            .map(|s| LivePostProcessingSettings {
-                gtao: s.post_processing.gtao,
-                bloom: s.post_processing.bloom,
-                motion_blur: s.post_processing.motion_blur,
-                auto_exposure: s.post_processing.auto_exposure,
+            .map(|s| {
+                let mut post = s.post_processing.clone();
+                self.apply_host_post_processing(&mut post);
+                LivePostProcessingSettings {
+                    gtao: post.gtao,
+                    bloom: post.bloom,
+                    motion_blur: post.motion_blur,
+                    auto_exposure: post.auto_exposure,
+                }
             })
             .unwrap_or_default()
+    }
+
+    /// Host controls effect strengths while local feature switches and VR restrictions still apply.
+    pub(crate) fn set_host_post_processing(&mut self, cfg: crate::shared::PostProcessingConfig) {
+        self.host_post_processing = Some(cfg);
+    }
+
+    fn apply_host_post_processing(&self, post: &mut crate::config::PostProcessingSettings) {
+        let Some(cfg) = &self.host_post_processing else {
+            return;
+        };
+        if cfg.bloom_intensity.is_finite() {
+            post.bloom.intensity = cfg.bloom_intensity.max(0.0);
+            post.bloom.enabled &= post.bloom.intensity > 0.0;
+        }
+        if cfg.ambient_occlusion_intensity.is_finite() {
+            post.gtao.intensity = cfg.ambient_occlusion_intensity.max(0.0);
+            post.gtao.enabled &= post.gtao.intensity > 0.0;
+        }
+        if cfg.motion_blur_intensity.is_finite() {
+            post.motion_blur.shutter_angle = cfg.motion_blur_intensity.clamp(0.0, 1.0);
+            post.motion_blur.enabled &= post.motion_blur.shutter_angle > 0.0;
+        }
     }
 
     /// Snapshot of the live command-recording mode for the current frame.

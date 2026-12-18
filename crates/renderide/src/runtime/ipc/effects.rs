@@ -171,6 +171,10 @@ impl RendererRuntime {
             RunningCommandEffect::LightsBufferRendererConsumed => {
                 logger::trace!("runtime: lights_buffer_renderer_consumed from host (ignored)");
             }
+            RunningCommandEffect::TextureReadbackTask(task) => self
+                .tick_state
+                .submit_completion_work
+                .queue_texture_readbacks([task]),
             RunningCommandEffect::RenderTextureResult => {
                 logger::trace!(
                     "runtime: render_texture_result from host (ignored; renderer is source)"
@@ -181,6 +185,12 @@ impl RendererRuntime {
                     "runtime: renderer_engine_ready from host; enabling strict frame lockstep"
                 );
                 self.frontend.on_renderer_engine_ready();
+            }
+            RunningCommandEffect::ResolutionConfig(cfg) => {
+                self.config.pending_resolution = Some(cfg);
+            }
+            RunningCommandEffect::PostProcessingConfig(cfg) => {
+                self.backend.set_host_post_processing(cfg);
             }
             RunningCommandEffect::DesktopConfig(cfg) => self.apply_desktop_config(cfg),
             RunningCommandEffect::QualityConfig(cfg) => self.apply_quality_config(cfg),

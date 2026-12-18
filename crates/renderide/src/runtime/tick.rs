@@ -87,6 +87,7 @@ impl RendererRuntime {
         self.maintain_nonblocking_gpu_jobs(gpu);
         self.drain_reflection_probe_render_tasks(gpu);
         self.drain_camera_render_tasks(gpu);
+        self.drain_texture_readbacks(gpu);
     }
 
     /// Computes the current one-credit lock-step pipeline decision.
@@ -310,6 +311,11 @@ impl RendererRuntime {
         self.frontend.enqueue_video_clock_errors(video_clock_errors);
         self.frontend
             .pre_frame_one_credit(inputs, self.submit_completion_work_drained())
+    }
+
+    /// Consumes the latest host desktop resolution request once a window exists.
+    pub(crate) fn take_pending_resolution(&mut self) -> Option<crate::shared::ResolutionConfig> {
+        self.config.pending_resolution.take()
     }
 
     /// Drains pending host window policy after [`Self::poll_ipc`].

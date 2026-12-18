@@ -3481,6 +3481,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
+ "half",
  "hashbrown 0.17.1",
  "image",
  "imgui",

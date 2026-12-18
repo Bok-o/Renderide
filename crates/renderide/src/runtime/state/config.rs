@@ -63,6 +63,8 @@ pub(in crate::runtime) struct RuntimeConfigState {
     config_save_path: PathBuf,
     /// When true, ImGui and config save helpers must not overwrite `config.toml`.
     suppress_renderer_config_disk_writes: bool,
+    /// Most recent resize request waiting for the desktop window.
+    pub(in crate::runtime) pending_resolution: Option<crate::shared::ResolutionConfig>,
     /// Optional host frame-pacing overrides from the latest [`DesktopConfig`].
     host_desktop_caps: HostDesktopFramePacingCaps,
     /// Effective host skinning quality mode from the latest [`QualityConfig`].
@@ -81,6 +83,7 @@ impl RuntimeConfigState {
             settings,
             config_save_path,
             suppress_renderer_config_disk_writes: false,
+            pending_resolution: None,
             host_desktop_caps: HostDesktopFramePacingCaps::default(),
             host_skin_weight_mode: SkinWeightMode::Unlimited,
             host_shadow_quality: HostShadowQuality::default(),

@@ -1,6 +1,21 @@
 use super::*;
 use crate::shared::{BodyNode, TouchControllerModel, TouchControllerState};
 
+#[test]
+fn frame_controller_uses_tracking_grip_trigger_and_thumb_contact() {
+    let mut state = crate::shared::FrameControllerState {
+        grip: 0.75,
+        trigger: 0.25,
+        left_x_touch: true,
+        ..Default::default()
+    };
+    assert!(extract_curl_inputs(&VRControllerState::FrameControllerState(state.clone())).is_none());
+    state.is_tracking = true;
+    let inputs = extract_curl_inputs(&VRControllerState::FrameControllerState(state)).unwrap();
+    assert!(inputs.thumb);
+    assert_eq!((inputs.grip, inputs.trigger), (0.75, 0.25));
+}
+
 fn touch_controller(
     side: Chirality,
     is_tracking: bool,

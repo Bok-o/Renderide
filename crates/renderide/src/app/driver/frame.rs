@@ -250,6 +250,12 @@ impl AppDriver {
         super::tick_phase_trace("poll_ipc_and_window");
         self.runtime.poll_ipc();
         self.apply_pending_window_icons();
+        if let Some(target) = self.target.as_mut()
+            && let Some(cfg) = self.runtime.take_pending_resolution()
+        {
+            target.apply_resolution(cfg);
+            self.input.set_fullscreen(target.is_fullscreen());
+        }
 
         if let Some(output_state) = self.runtime.take_pending_output_state() {
             self.apply_host_vr_haptics(&output_state);

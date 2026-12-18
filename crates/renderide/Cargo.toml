@@ -26,6 +26,13 @@ name = "roundtrip"
 path = "src/bin/roundtrip.rs"
 
 [features]
+default = ["static-dxc"]
+# Bundle DXC into the binary so wgpu's `Dx12Compiler::Auto` picks the static DXC instead of
+# falling back to FXC. FXC compiles average ~46 ms (max ~474 ms) and serialise the render thread
+# via `materials::pipeline_single_flight_wait`; DXC is multi-threaded and ~5-10x faster, so
+# first-touch panel pipelines stop stalling the frame.
+static-dxc = ["wgpu/static-dxc"]
+
 ## Enables Tracy profiling integration. When active, `profiling::scope!` macros emit CPU spans
 ## to the Tracy client, frame marks appear in the Tracy GUI timeline, and `wgpu-profiler` inserts
 ## GPU timestamp queries around render-graph passes, manual GPU passes, copies, readbacks, and
@@ -90,6 +97,7 @@ naga = { version = "29.0", features = ["wgsl-in", "wgsl-out", "termcolor"] }
 unity-asset = "0.2"
 unity-asset-binary = "0.2"
 wgpu = "29.0"
+half = "2.7"
 winit = "0.31.0-beta.2"
 ash = "0.38"
 openxr = { version = "0.21", default-features = false, features = ["loaded"] }
@@ -124,13 +132,6 @@ url = "2.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "29.0", features = ["vulkan-portability"] }
-
-# Bundle DXC into the binary so wgpu's `Dx12Compiler::Auto` picks the static DXC instead of
-# falling back to FXC. FXC compiles average ~46 ms (max ~474 ms) and serialise the render thread
-# via `materials::pipeline_single_flight_wait`; DXC is multi-threaded and ~5-10x faster, so
-# first-touch panel pipelines stop stalling the frame.
-[target.'cfg(target_os = "windows")'.dependencies]
-wgpu = { version = "29.0", features = ["static-dxc"] }
 
 [dev-dependencies]
 jobserver = "0.1"

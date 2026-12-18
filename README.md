@@ -54,6 +54,22 @@ Prerequisites: a GPU with a wgpu-supported desktop backend (Vulkan, Metal, Direc
 
 The launcher will start the Resonite host and connect Renderide automatically.
 
+### Windows compatibility
+
+The checked-in IPC types target Resonite `2026.12.17.1160`. If Visual Studio lacks the ATL component and linking fails on `atls.lib`, build with `cargo build --release --locked --no-default-features`. This omits bundled DXC. DirectX 12 can fall back to the slower FXC shader compiler. Launch desktop mode with `.\target\release\renderide.exe -Screen`.
+
+After a Resonite update, run the following check from the repository root with PowerShell, Rust and the .NET 10 SDK or newer. Supply the folder containing `Renderite.Shared.dll`.
+
+```powershell
+.\scripts\Test-RenderiteProtocol.ps1 -ResoniteDir 'E:\SteamLibrary\steamapps\common\Resonite'
+```
+
+The check compares freshly generated Rust code with the checkout before running the C# and Rust packing tests. If the types changed, add `-Update` to replace the generated file, review the diff, and update affected handlers before rebuilding. A successful packing test verifies message layout only.
+
+Render texture readback supports RGBAHalf, RGBAFloat, RGBA32, ARGB32, BGRA32 and RGB24. Readback uses the last completed texture and waits for the GPU. Video texture readback and unsupported formats return failure to the host.
+
+Desktop mode accepts window size and borderless fullscreen changes from Resonite. Fullscreen uses the monitor resolution. The host can adjust bloom, ambient occlusion and motion blur for the session. Renderide's local enable switches and VR restrictions still apply. The host's screen-space reflection and antialiasing selections are currently unused.
+
 - Enable GPU validation layers in the config HUD to get more detailed error messages for GPU crashes. Requires a restart.
 
 - Logs are timestamped files under a selected logs root. Source builds normally resolve the active repository and write renderer logs to `logs/renderer/`. Installed release binaries fall back to the current user's platform log root: `$XDG_STATE_HOME/renderide/logs` or `~/.local/state/renderide/logs` on Linux, `~/Library/Logs/Renderide` on macOS, and `%LOCALAPPDATA%\Renderide\logs` on Windows. Set `RENDERIDE_LOGS_ROOT` to choose the root explicitly; component logs then live under `renderer/`, `bootstrapper/`, `host/`, `renderer-test/`, and `SharedTypeGenerator/`. The Renderer config HUD also shows the selected log folder and includes an "Open log folder" button.

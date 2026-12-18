@@ -71,6 +71,32 @@ fn limits_with_format_usage(
     )
 }
 
+#[test]
+fn host_effect_overrides_match_live_parameters_without_changing_saved_settings() {
+    let mut backend = RenderBackend::new();
+    let mut post = PostProcessingSettings::default();
+    post.bloom.enabled = true;
+    post.gtao.enabled = true;
+    post.motion_blur.enabled = false;
+    let handle = settings_handle(post.clone());
+    backend.renderer_settings = Some(handle.clone());
+    backend.set_host_post_processing(crate::shared::PostProcessingConfig {
+        bloom_intensity: 0.0,
+        ambient_occlusion_intensity: 0.75,
+        motion_blur_intensity: 2.0,
+        ..Default::default()
+    });
+    let graph = backend.effective_post_processing_settings_for_graph(&post, desktop_requirements());
+    let live = backend.live_post_processing_settings();
+    assert!(!graph.bloom.enabled);
+    assert!(!live.bloom.enabled);
+    assert_eq!(graph.gtao.intensity, 0.75);
+    assert_eq!(live.gtao.intensity, graph.gtao.intensity);
+    assert!(!live.motion_blur.enabled);
+    assert_eq!(live.motion_blur.shutter_angle, 1.0);
+    assert_eq!(handle.read().unwrap().post_processing, post);
+}
+
 /// First sync builds the graph and stores the live signature.
 #[test]
 fn first_sync_builds_graph_and_records_signature() {

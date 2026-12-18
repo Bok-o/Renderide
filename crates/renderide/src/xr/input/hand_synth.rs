@@ -152,6 +152,15 @@ fn curl_inputs_from_source(src: ControllerCurlSource) -> Option<ControllerCurlIn
 /// boolean is coerced to `0.0` / `1.0` before clamping.
 fn extract_curl_inputs(controller: &VRControllerState) -> Option<ControllerCurlInputs> {
     match controller {
+        VRControllerState::FrameControllerState(s) => curl_inputs_from_source(curl_source!(
+            s,
+            grip = s.grip,
+            thumb = s.thumbstick_touch
+                || s.down_a_touch
+                || s.right_b_touch
+                || s.left_x_touch
+                || s.up_y_touch
+        )),
         VRControllerState::TouchControllerState(s) => curl_inputs_from_source(curl_source!(
             s,
             grip = s.grip,

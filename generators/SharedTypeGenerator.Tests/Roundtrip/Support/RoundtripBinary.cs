@@ -7,8 +7,8 @@ namespace SharedTypeGenerator.Tests.Roundtrip.Support;
 /// <summary>Locates the Rust <c>roundtrip</c> test binary and runs it with safe stream draining.</summary>
 public static class RoundtripBinary
 {
-    /// <summary>Executable name (no extension) under <c>target/*/roundtrip</c>.</summary>
-    public const string DefaultBinaryName = "roundtrip";
+    /// <summary>Platform-specific executable name under each Cargo profile directory.</summary>
+    public static readonly string DefaultBinaryName = "roundtrip" + (OperatingSystem.IsWindows() ? ".exe" : "");
 
     /// <summary>Default wall-clock budget for the child process.</summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(30);

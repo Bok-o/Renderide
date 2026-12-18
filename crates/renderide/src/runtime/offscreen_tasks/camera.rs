@@ -36,6 +36,7 @@ mod camera360;
 mod result_write;
 #[cfg(test)]
 mod tests;
+mod texture_readback;
 
 pub(in crate::runtime) use result_write::zero_camera_render_task_results;
 use result_write::{output_byte_count, write_camera_task_result, zero_task_result};
@@ -531,10 +532,18 @@ fn readback_camera_task_texture(
     gpu: &mut GpuContext,
     color_texture: &wgpu::Texture,
 ) -> Result<Vec<u8>, CameraReadbackError> {
+    readback_texture(gpu, color_texture, RGBA8_BYTES_PER_PIXEL as u32)
+}
+
+fn readback_texture(
+    gpu: &mut GpuContext,
+    color_texture: &wgpu::Texture,
+    bytes_per_pixel: u32,
+) -> Result<Vec<u8>, CameraReadbackError> {
     profiling::scope!("camera_task::gpu_copy_and_map");
     let plan = LinearTextureReadbackPlan::new(
         color_texture.size(),
-        RGBA8_BYTES_PER_PIXEL as u32,
+        bytes_per_pixel,
         gpu.limits().max_buffer_size(),
     )?;
     let readback = create_readback_buffer(gpu, plan);

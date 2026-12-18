@@ -16,6 +16,7 @@ pub(in crate::runtime) struct QueuedReflectionProbeRenderTask {
 #[derive(Default)]
 pub(in crate::runtime) struct SubmitCompletionWorkQueue {
     camera_render_tasks: Vec<CameraRenderTask>,
+    texture_readbacks: Vec<crate::shared::TextureReadbackTask>,
     reflection_probe_render_tasks: Vec<QueuedReflectionProbeRenderTask>,
 }
 
@@ -27,7 +28,23 @@ impl SubmitCompletionWorkQueue {
 
     /// Returns `true` when no host-submit blocker remains queued.
     pub(in crate::runtime) fn is_empty(&self) -> bool {
-        self.camera_render_tasks.is_empty() && self.reflection_probe_render_tasks.is_empty()
+        self.texture_readbacks.is_empty()
+            && self.camera_render_tasks.is_empty()
+            && self.reflection_probe_render_tasks.is_empty()
+    }
+
+    /// Preserve submission order across frame batches and standalone commands.
+    pub(in crate::runtime) fn queue_texture_readbacks(
+        &mut self,
+        tasks: impl IntoIterator<Item = crate::shared::TextureReadbackTask>,
+    ) {
+        self.texture_readbacks.extend(tasks);
+    }
+
+    pub(in crate::runtime) fn take_texture_readbacks(
+        &mut self,
+    ) -> Vec<crate::shared::TextureReadbackTask> {
+        std::mem::take(&mut self.texture_readbacks)
     }
 
     /// Number of host camera readback tasks waiting for GPU processing.
@@ -87,6 +104,25 @@ mod tests {
     use crate::shared::{CameraRenderTask, FrameSubmitData, ReflectionProbeRenderTask};
 
     use super::SubmitCompletionWorkQueue;
+
+    #[test]
+    fn texture_requests_block_completion_and_drain_in_order() {
+        let mut queue = SubmitCompletionWorkQueue::new();
+        let request = |readback_task_id| crate::shared::TextureReadbackTask {
+            readback_task_id,
+            ..Default::default()
+        };
+        queue.queue_texture_readbacks([request(3), request(1)]);
+        queue.queue_texture_readbacks([request(2)]);
+        assert!(!queue.is_empty());
+        let ids: Vec<_> = queue
+            .take_texture_readbacks()
+            .into_iter()
+            .map(|task| task.readback_task_id)
+            .collect();
+        assert_eq!(ids, [3, 1, 2]);
+        assert!(queue.is_empty());
+    }
 
     #[test]
     fn empty_queue_has_no_submit_blockers() {

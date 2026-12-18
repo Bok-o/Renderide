@@ -135,6 +135,31 @@ impl RenderTarget {
         self.window.set_fullscreen(fullscreen);
     }
 
+    /// Host sizes are physical pixels. Borderless mode uses the monitor extent.
+    pub(super) fn apply_resolution(&mut self, cfg: crate::shared::ResolutionConfig) {
+        if head_output_device_wants_openxr(self.output_device) {
+            return;
+        }
+        if self.is_fullscreen() != cfg.fullscreen {
+            self.set_borderless_fullscreen(cfg.fullscreen);
+        }
+        if cfg.fullscreen || cfg.resolution.min_element() <= 0 {
+            return;
+        }
+        let max = self.gpu.limits().max_texture_dimension_2d();
+        let size = winit::dpi::PhysicalSize::new(
+            (cfg.resolution.x as u32).min(max),
+            (cfg.resolution.y as u32).min(max),
+        );
+        if self.window.surface_size() != size
+            && let Some(actual) = self.window.request_surface_size(size.into())
+            && actual.width > 0
+            && actual.height > 0
+        {
+            self.reconfigure_physical_size(actual.width, actual.height);
+        }
+    }
+
     /// Active GPU context.
     pub(super) fn gpu(&self) -> &GpuContext {
         &self.gpu

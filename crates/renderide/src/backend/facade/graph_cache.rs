@@ -54,6 +54,7 @@ impl RenderBackend {
         requirements: ViewFamilyGraphRequirements,
     ) -> PostProcessingSettings {
         let mut effective = settings.clone();
+        self.apply_host_post_processing(&mut effective);
         if !requirements.any_post_processing {
             effective.enabled = false;
             return effective;
