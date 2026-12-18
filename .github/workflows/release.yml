@@ -188,6 +188,11 @@ jobs:
           rustup show active-toolchain
           cargo metadata --locked --no-deps --format-version 1 >/dev/null
 
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        if: runner.os == 'macOS'
+        with:
+          dotnet-version: "10.0.x"
+
       - name: Verify release signing keys
         shell: pwsh
         env:
@@ -248,6 +253,7 @@ jobs:
                 exit 1
               fi
               cp "${macos_loader}" "${dist}/"
+              cp "${src}/Renderide.MacOS.dll" "${src}/libRenderideIPC.dylib" "${dist}/"
               ;;
           esac
           DIST="${dist}" python3 - <<'PY'
@@ -258,7 +264,7 @@ jobs:
 
           files = ["renderide", "renderide-renderer", "xr", "shaders"]
           if os.environ["PLATFORM"].startswith("macos-"):
-              files.append("libopenxr_loader.dylib")
+              files.extend(["libopenxr_loader.dylib", "Renderide.MacOS.dll", "libRenderideIPC.dylib"])
           manifest = {
               "schema": 1,
               "channel": "github-ci",

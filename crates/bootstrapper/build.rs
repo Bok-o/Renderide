@@ -10,6 +10,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build_support");
     emit_release_metadata();
     remove_stale_bootstrapper_artifacts();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
+        let profile = build_support::stale_bootstrapper_artifacts::artifact_dir_from_out_dir(&out)
+            .ok_or("missing profile directory")?;
+        for file in [
+            "build.sh",
+            "StartupHook.cs",
+            "Renderide.MacOS.csproj",
+            "semaphore.c",
+        ] {
+            println!("cargo:rerun-if-changed=../../platform/macos/{file}");
+        }
+        if !std::process::Command::new("bash")
+            .arg("../../platform/macos/build.sh")
+            .arg(profile)
+            .status()?
+            .success()
+        {
+            return Err(
+                "macOS IPC bridge requires Xcode command line tools and .NET 10 SDK".into(),
+            );
+        }
+    }
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         use embed_manifest::{embed_manifest, new_manifest};
         embed_manifest(new_manifest("Renderide.Bootstrapper"))?;

@@ -468,6 +468,8 @@ pub(super) fn required_bundle_entries(platform: &str) -> Vec<BundleEntry> {
             entries.push(BundleEntry::directory("xr"));
             entries.push(BundleEntry::directory("shaders"));
             entries.push(BundleEntry::file("libopenxr_loader.dylib", false));
+            entries.push(BundleEntry::file("Renderide.MacOS.dll", false));
+            entries.push(BundleEntry::file("libRenderideIPC.dylib", false));
         }
         _ => {}
     }

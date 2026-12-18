@@ -71,6 +71,19 @@ pub fn spawn_host(
             host_dll
         );
         let mut cmd = Command::new(&dotnet);
+        #[cfg(target_os = "macos")]
+        {
+            let bridge = config.renderite_directory.join("Renderide.MacOS.dll");
+            let mut hooks = vec![bridge];
+            if let Some(existing) = std::env::var_os("DOTNET_STARTUP_HOOKS") {
+                hooks
+                    .extend(std::env::split_paths(&existing).filter(|p| !p.as_os_str().is_empty()));
+            }
+            cmd.env(
+                "DOTNET_STARTUP_HOOKS",
+                std::env::join_paths(hooks).map_err(std::io::Error::other)?,
+            );
+        }
         let runtime_config = if cfg!(any(target_os = "linux", target_os = "macos")) {
             prepare_native_host_runtime_config(&resonite_dir)?
         } else {

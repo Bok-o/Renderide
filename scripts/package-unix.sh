@@ -27,7 +27,7 @@ install -m 755 "$src/renderide" "$src/renderide-renderer" "$dest/"
 cp -R "$src/shaders" "$src/xr" "$dest/"
 cp README.md LICENSE "$dest/"
 if [[ $os == macos ]]; then
-    cp "$src/libopenxr_loader.dylib" "$dest/"
+    cp "$src/libopenxr_loader.dylib" "$src/Renderide.MacOS.dll" "$src/libRenderideIPC.dylib" "$dest/"
 fi
 test -s "$dest/xr/actions.toml"
 test -n "$(find "$dest/shaders" -name '*.wgsl' -print -quit)"
