@@ -15,7 +15,7 @@ const MAX_PENDING_WINDOW_ICON_REQUESTS: usize = 8;
 
 /// IPC scratch state that is not part of transport ownership.
 pub(in crate::runtime) struct RuntimeIpcState {
-    /// In-flight shader uploads whose resolution is running on the rayon pool.
+    /// In-flight shader uploads waiting for bundle resolution.
     pub(in crate::runtime) pending_shader_resolutions:
         Vec<crate::runtime::ipc::shader_material::PendingShaderResolution>,
     /// Start of the host finalization wait, independent of progress and keepalive traffic.

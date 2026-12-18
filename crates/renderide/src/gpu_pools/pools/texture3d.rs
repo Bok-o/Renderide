@@ -153,7 +153,7 @@ impl GpuTexture3d {
         limits: &GpuLimits,
         fmt: &SetTexture3DFormat,
     ) -> Option<Texture3dAllocationDesc> {
-        let wgpu_format = resolve_texture3d_wgpu_format(device, fmt);
+        let wgpu_format = resolve_texture3d_wgpu_format(device.features(), fmt);
         texture3d_allocation_desc(limits, fmt, wgpu_format)
     }
 

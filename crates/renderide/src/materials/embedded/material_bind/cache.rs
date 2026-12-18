@@ -126,7 +126,9 @@ pub(crate) struct MaterialBindCacheKey {
     pub(super) texture_bind_signature: u64,
     /// Distinguishes direct, untracked offscreen, and host render-texture write targets.
     pub(super) offscreen_write_target: OffscreenWriteTarget,
-    /// Bumps whenever the shared material uniform arena reallocates to a new GPU buffer.
+    /// Variants of one material can select different arena buffers at the same generation.
+    pub(super) uniform_arena_shard: usize,
+    /// Bumps whenever this shard reallocates its GPU buffer.
     pub(super) uniform_arena_generation: u64,
 }
 

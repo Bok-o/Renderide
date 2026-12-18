@@ -31,6 +31,7 @@ impl RendererRuntime {
             RunningCommandEffect::ShaderUpload(u) => {
                 shader_material::on_shader_upload(
                     &mut self.ipc_state.pending_shader_resolutions,
+                    &mut self.backend,
                     u,
                 );
             }

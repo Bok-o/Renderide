@@ -10,6 +10,18 @@ use super::super::limits::admit_descriptor_payload_len;
 static DEFERRED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 static REJECTED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 
+/// Before device attach, use the uncompressed fallback to detect profile changes that
+/// can invalidate deferred data. Once attached, use the same features as the allocator.
+pub(super) fn texture_storage_matches<F>(
+    device: Option<&wgpu::Device>,
+    old: &F,
+    new: &F,
+    resolve: fn(wgpu::Features, &F) -> wgpu::TextureFormat,
+) -> bool {
+    let features = device.map_or_else(wgpu::Features::empty, wgpu::Device::features);
+    resolve(features, old) == resolve(features, new)
+}
+
 pub(super) fn warn_rejected_upload(kind: &str, asset_id: i32, reason: &str) {
     if let Some(occurrence) = REJECTED_UPLOAD_LOG.should_log(4, 128) {
         logger::warn!(

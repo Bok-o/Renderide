@@ -238,6 +238,14 @@ pub(crate) fn build_embedded_uniform_bytes_with_material_defaults(
                     };
                 write_f32x4_at(&mut buf, field, &v);
             }
+            ReflectedUniformScalarKind::Mat4x4 => {
+                if let Some(MaterialPropertyValue::Float4x4(matrix)) = store.get_merged(lookup, pid)
+                {
+                    // BatchParser::next_matrix preserves the host RenderMatrix4x4 layout
+                    // (glam::Mat4, index = column * 4 + row). WGSL uses the same four vec4 columns.
+                    write_f32x4_array_at(&mut buf, field, matrix.as_chunks::<4>().0);
+                }
+            }
             ReflectedUniformScalarKind::F32 => {
                 let v = if let Some(storage_v_inverted) =
                     storage_v_inverted_for_field(field_name, reflected, ids, store, lookup, tex_ctx)

@@ -53,6 +53,7 @@ pub(crate) use mesh_upload_batch::MeshUploadStagingBatch;
 use particle_task::{PointBuildResult, TrailBuildResult};
 use pending::PendingAssetUploads;
 use pools::ResidentAssetPools;
+pub(crate) use reliable_ack::send_shader_upload_result;
 pub use uploads::{
     attach_flush_pending_asset_uploads, on_desktop_texture_properties_update,
     on_gaussian_splat_config, on_gaussian_splat_upload_encoded, on_gaussian_splat_upload_raw,
@@ -178,6 +179,8 @@ pub struct AssetTransferQueue {
     pub(crate) video: VideoAssetRuntime,
     /// Cooperative uploads drained by [`drain_asset_tasks`] / [`drain_asset_tasks_unbounded`].
     pub(crate) integrator: AssetIntegrator,
+    /// Latest shader upload or unload per asset, including unresolved bundles.
+    shader_upload_generations: HashMap<i32, u64>,
     /// Latest accepted host mesh upload generation per asset.
     mesh_upload_generations: HashMap<i32, u64>,
     /// Latest accepted Texture2D format generation per asset.
@@ -225,6 +228,16 @@ impl AssetTransferQueue {
         self.integrator
             .enqueue_delayed_removal(integrator::RetiredAssetResource::Mesh(Box::new(mesh)));
         true
+    }
+
+    /// Supersedes both background shader resolution and queued route installation.
+    pub(crate) fn advance_shader_generation(&mut self, asset_id: i32) -> u64 {
+        next_asset_generation(&mut self.shader_upload_generations, asset_id)
+    }
+
+    /// Whether this shader upload still owns the host id.
+    pub(crate) fn shader_generation_is_current(&self, asset_id: i32, generation: u64) -> bool {
+        self.shader_upload_generations.get(&asset_id).copied() == Some(generation)
     }
 
     /// Starts a host mesh upload generation and returns its monotonic token.
@@ -828,6 +841,7 @@ impl AssetTransferQueue {
             gpu: AssetGpuRuntime::default(),
             video: VideoAssetRuntime::default(),
             integrator: AssetIntegrator::default(),
+            shader_upload_generations: HashMap::new(),
             mesh_upload_generations: HashMap::new(),
             texture_upload_generations: HashMap::new(),
             texture3d_upload_generations: HashMap::new(),

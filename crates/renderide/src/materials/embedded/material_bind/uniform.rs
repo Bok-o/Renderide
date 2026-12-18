@@ -35,6 +35,7 @@ pub(super) struct MaterialUniformArenaSlotBinding {
     pub(super) buffer: Arc<wgpu::Buffer>,
     pub(super) dynamic_offset: u32,
     pub(super) size: NonZeroU64,
+    pub(super) shard_index: usize,
     pub(super) buffer_generation: u64,
 }
 
@@ -204,13 +205,18 @@ impl MaterialUniformArenaAllocator {
 
 /// Shared GPU buffer plus slot allocator for embedded material uniform constants.
 pub(super) struct MaterialUniformArena {
+    shard_index: usize,
     device: Arc<wgpu::Device>,
     allocator: MaterialUniformArenaAllocator,
     buffer: Arc<wgpu::Buffer>,
 }
 
 impl MaterialUniformArena {
-    pub(super) fn new(device: Arc<wgpu::Device>, limits: Arc<crate::gpu::GpuLimits>) -> Self {
+    pub(super) fn new(
+        shard_index: usize,
+        device: Arc<wgpu::Device>,
+        limits: Arc<crate::gpu::GpuLimits>,
+    ) -> Self {
         let alignment = u64::from(limits.min_uniform_buffer_offset_alignment()).max(1);
         let max_bytes = limits.max_buffer_size().min(u64::from(u32::MAX));
         let initial = align_up(
@@ -223,6 +229,7 @@ impl MaterialUniformArena {
             initial,
         ));
         Self {
+            shard_index,
             device,
             allocator: MaterialUniformArenaAllocator::new(initial, max_bytes, alignment),
             buffer,
@@ -262,6 +269,7 @@ impl MaterialUniformArena {
                 buffer: self.buffer.clone(),
                 dynamic_offset,
                 size: resolved.size,
+                shard_index: self.shard_index,
                 buffer_generation: resolved.buffer_generation,
             },
             resolved.needs_write,

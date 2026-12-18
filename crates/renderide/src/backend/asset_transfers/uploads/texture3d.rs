@@ -1,5 +1,6 @@
 //! Texture3D format/properties/data IPC and cooperative [`super::super::texture3d_task::Texture3dUploadTask`] integration.
 
+use crate::assets::texture::resolve_texture3d_wgpu_format;
 use crate::gpu_pools::GpuTexture3d;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
 use crate::shared::{
@@ -14,7 +15,8 @@ use super::super::texture3d_task::Texture3dUploadTask;
 use super::PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD;
 use super::allocations::flush_pending_texture3d_allocations;
 use super::texture_common::{
-    TextureUploadAdmission, admit_texture_upload_data, warn_rejected_upload,
+    TextureUploadAdmission, admit_texture_upload_data, texture_storage_matches,
+    warn_rejected_upload,
 };
 
 fn complete_texture3d_upload(ipc: Option<&mut DualQueueIpc>, asset_id: i32) {
@@ -47,11 +49,9 @@ pub fn on_set_texture_3d_format(
 ) {
     let id = f.asset_id;
     let mut ipc = ipc;
-    let format_generation_changed = queue
-        .catalogs
-        .texture3d_formats
-        .get(&id)
-        .is_none_or(|old| !texture_3d_format_shape_matches(old, &f));
+    let format_generation_changed = queue.catalogs.texture3d_formats.get(&id).is_none_or(|old| {
+        !texture_3d_format_shape_matches(old, &f, queue.gpu.gpu_device.as_deref())
+    });
     if format_generation_changed {
         queue.begin_texture3d_upload_generation(id);
     }
@@ -112,6 +112,10 @@ pub fn on_set_texture_3d_format(
         return;
     };
     let existed_before = queue.pools.texture3d_pool.insert(tex);
+    if existed_before && !format_generation_changed {
+        // The resident allocation differed even though the two catalog rows agreed.
+        queue.begin_texture3d_upload_generation(id);
+    }
     replay_pending_texture3d_uploads_for_asset(queue, id, ipc.as_deref_mut());
     send_texture_3d_result(
         ipc,
@@ -337,16 +341,23 @@ fn pending_texture3d_upload_is_stale(
     })
 }
 
-fn texture_3d_format_shape_matches(a: &SetTexture3DFormat, b: &SetTexture3DFormat) -> bool {
+fn texture_3d_format_shape_matches(
+    a: &SetTexture3DFormat,
+    b: &SetTexture3DFormat,
+    device: Option<&wgpu::Device>,
+) -> bool {
     a.width == b.width
         && a.height == b.height
         && a.depth == b.depth
         && a.mipmap_count == b.mipmap_count
         && a.format == b.format
+        && (a.profile == b.profile
+            || texture_storage_matches(device, a, b, resolve_texture3d_wgpu_format))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::shared::ColorProfile;
     use crate::shared::buffer::SharedMemoryBufferDescriptor;
     use crate::shared::{TextureFilterMode, TextureFormat, TextureWrapMode};
 
@@ -435,6 +446,34 @@ mod tests {
 
         assert_eq!(queue.pending.pending_texture3d_uploads.len(), 1);
         assert_eq!(queue.pending.pending_texture3d_uploads[0].data.asset_id, 9);
+    }
+
+    #[test]
+    fn profile_change_invalidates_only_uploads_for_different_storage() {
+        let mut queue = AssetTransferQueue::new();
+        let set_profile = |queue: &mut AssetTransferQueue, profile| {
+            on_set_texture_3d_format(
+                queue,
+                SetTexture3DFormat {
+                    profile,
+                    ..format(9)
+                },
+                None,
+            );
+            queue
+                .current_texture3d_upload_generation(9)
+                .expect("generation")
+        };
+        let linear = set_profile(&mut queue, ColorProfile::Linear);
+        on_set_texture_3d_data(&mut queue, data(9), None, None);
+
+        let srgb = set_profile(&mut queue, ColorProfile::SRGB);
+        assert!(!queue.texture3d_upload_generation_is_current(9, linear));
+        replay_pending_texture3d_uploads_for_asset(&mut queue, 9, None);
+        assert!(queue.pending.pending_texture3d_uploads.is_empty());
+
+        assert_eq!(set_profile(&mut queue, ColorProfile::SRGBAlpha), srgb);
+        assert_ne!(set_profile(&mut queue, ColorProfile::Linear), srgb);
     }
 
     #[test]
