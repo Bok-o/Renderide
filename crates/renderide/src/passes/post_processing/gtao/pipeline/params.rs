@@ -1,4 +1,4 @@
-//! GTAO shader parameter packing and shared uniform buffer.
+//! GTAO shader parameter packing and stage-specific uniform buffers.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -102,20 +102,95 @@ impl GtaoParamsGpu {
     }
 }
 
-/// Process-wide `GtaoParams` uniform buffer, shared across the pipeline caches.
+/// The frame upload batch runs before any passes execute. Only stages with identical
+/// parameters can share a buffer, even when the render graph orders their draws.
 #[derive(Default)]
-pub(in crate::passes::post_processing::gtao) struct GtaoParamsBuffer {
-    buffer: OnceGpu<wgpu::Buffer>,
+pub(in crate::passes::post_processing::gtao) struct GtaoParamsBuffers {
+    production: OnceGpu<wgpu::Buffer>,
+    denoise: OnceGpu<wgpu::Buffer>,
+    apply: OnceGpu<wgpu::Buffer>,
 }
 
-impl GtaoParamsBuffer {
-    /// Returns the resident GTAO params buffer, creating it on first use.
-    pub(in crate::passes::post_processing::gtao) fn get(
+impl GtaoParamsBuffers {
+    /// The depth prefilter and main pass use the same production parameters.
+    pub(in crate::passes::post_processing::gtao) fn production(
         &self,
         device: &wgpu::Device,
     ) -> &wgpu::Buffer {
-        self.buffer.get_or_create(|| {
+        self.production.get_or_create(|| {
             create_uniform_buffer(device, "gtao-params", size_of::<GtaoParamsGpu>() as u64)
         })
+    }
+
+    /// All intermediate iterations use one fifth of the configured blur strength.
+    pub(in crate::passes::post_processing::gtao) fn denoise(
+        &self,
+        device: &wgpu::Device,
+        settings: GtaoSettings,
+    ) -> (&wgpu::Buffer, GtaoParamsGpu) {
+        let buffer = self.denoise.get_or_create(|| {
+            create_uniform_buffer(
+                device,
+                "gtao-denoise-params",
+                size_of::<GtaoParamsGpu>() as u64,
+            )
+        });
+        let beta = settings.denoise_blur_beta.max(0.0) / 5.0;
+        (buffer, GtaoParamsGpu::from_settings(settings, beta, false))
+    }
+
+    /// The final composite uses full strength or raw AO when denoising is disabled.
+    pub(in crate::passes::post_processing::gtao) fn apply(
+        &self,
+        device: &wgpu::Device,
+        settings: GtaoSettings,
+    ) -> (&wgpu::Buffer, GtaoParamsGpu) {
+        let buffer = self.apply.get_or_create(|| {
+            create_uniform_buffer(
+                device,
+                "gtao-apply-params",
+                size_of::<GtaoParamsGpu>() as u64,
+            )
+        });
+        let beta = if settings.denoise_passes == 0 {
+            0.0
+        } else {
+            settings.denoise_blur_beta.max(0.0)
+        };
+        (buffer, GtaoParamsGpu::from_settings(settings, beta, true))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_gtao_uploads_keep_intermediate_and_final_parameters_separate() {
+        let (device, _queue) = wgpu::Device::noop(&Default::default());
+        let buffers = GtaoParamsBuffers::default();
+        let mut settings = GtaoSettings {
+            denoise_passes: 2,
+            denoise_blur_beta: 1.2,
+            ..Default::default()
+        };
+        let production = buffers.production(&device);
+        let (intermediate, denoise) = buffers.denoise(&device, settings);
+        let (composite, apply) = buffers.apply(&device, settings);
+
+        assert_ne!(production, intermediate);
+        assert_ne!(production, composite);
+        assert_ne!(intermediate, composite);
+        assert!((denoise.denoise_blur_beta - 0.24).abs() < f32::EPSILON);
+        assert_eq!(denoise.final_apply, 0);
+        assert_eq!(apply.denoise_blur_beta, 1.2);
+        assert_eq!(apply.final_apply, 1);
+
+        // Cached bind groups must stay valid when live settings change.
+        settings.denoise_passes = 0;
+        let (raw_buffer, raw) = buffers.apply(&device, settings);
+        assert_eq!(raw_buffer, composite);
+        assert_eq!(raw.denoise_blur_beta, 0.0);
+        assert_eq!(raw.final_apply, 1);
     }
 }

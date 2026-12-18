@@ -164,9 +164,6 @@ impl RasterPass for GtaoMainPass {
             .blackboard
             .get::<GtaoSettingsSlot>()
             .map_or(self.settings, |slot| slot.0);
-        // Production stage doesn't run the bilateral kernel; `denoise_blur_beta = 0` and
-        // `final_apply = 0` keep the shared UBO unambiguous (the production shader doesn't
-        // read either field but the apply / denoise shaders share the layout).
         let [mip0, mip1, mip2, mip3, mip4] = self.resources.view_depth_mips;
         let view_depth_mip0 = graph_resources.transient_texture(mip0).ok_or_else(|| {
             missing_pass_resource(self.name(), format_args!("missing view_depth {mip0:?}"))
@@ -186,7 +183,7 @@ impl RasterPass for GtaoMainPass {
         let view_depth_mip_count = VIEW_DEPTH_MIP_COUNT;
         let params = GtaoParamsGpu::from_settings(live, 0.0, false)
             .with_view_depth_mip_count(view_depth_mip_count);
-        let params_buffer = self.pipelines.params.get(ctx.device);
+        let params_buffer = self.pipelines.params.production(ctx.device);
         ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
 
         let Some(view_normals_tex) = graph_resources.transient_texture(self.resources.view_normals)

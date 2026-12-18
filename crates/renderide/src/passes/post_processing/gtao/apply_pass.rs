@@ -10,7 +10,7 @@
 
 use std::num::NonZeroU32;
 
-use super::pipeline::{GtaoParamsGpu, GtaoPipelines};
+use super::pipeline::GtaoPipelines;
 use crate::passes::helpers::{
     color_attachment, missing_pass_resource, read_fragment_sampled_texture,
 };
@@ -124,16 +124,7 @@ impl RasterPass for GtaoOpaqueCompositePass {
             .blackboard
             .get::<GtaoSettingsSlot>()
             .map_or(self.settings, |slot| slot.0);
-        // `denoise_passes == 0` zeroes the kernel and collapses the apply shader to a raw AO
-        // multiply (still scaled-up via OCCLUSION_TERM_SCALE in-shader); otherwise the apply
-        // pass uses the full configured blur strength.
-        let beta = if live.denoise_passes == 0 {
-            0.0
-        } else {
-            live.denoise_blur_beta.max(0.0)
-        };
-        let params = GtaoParamsGpu::from_settings(live, beta, true);
-        let params_buffer = self.pipelines.params.get(ctx.device);
+        let (params_buffer, params) = self.pipelines.params.apply(ctx.device, live);
         ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
 
         let pipeline = self.pipelines.apply.pipeline(

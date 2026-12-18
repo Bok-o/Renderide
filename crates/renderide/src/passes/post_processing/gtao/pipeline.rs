@@ -13,16 +13,14 @@
 //! - [`GtaoApplyPipelineCache`] -- final-apply pass that folds the denoise kernel into in-place
 //!   opaque HDR modulation through multiplicative destination-color blending.
 //!
-//! Each cache holds mono + multiview variants. One process-wide `GtaoParams` uniform buffer
-//! is shared across all three caches and rewritten per-record from the live
-//! [`crate::config::GtaoSettings`] with stage-appropriate `denoise_blur_beta` / `final_apply`
-//! values (see the per-stage `record` paths in `main_pass.rs`, `denoise_pass.rs`,
-//! `apply_pass.rs`).
+//! Each cache holds mono + multiview variants. Production, intermediate denoise, and final
+//! apply each bind a stable uniform buffer populated from the live [`crate::config::GtaoSettings`].
 //!
 //! WGSL is sourced from the runtime shader package; the build script auto-
 //! discovers `shaders/passes/post/*.wgsl` and emits one `<name>_default` / `<name>_multiview`
 //! pair per source.
 
+mod bind_groups;
 mod params;
 
 use std::sync::Arc;
@@ -32,22 +30,16 @@ use crate::gpu::bind_layout::{
     fragment_filterable_d2_array_entry, storage_texture_layout_entry, texture_layout_entry,
     uniform_buffer_layout_entry,
 };
-use crate::gpu_resource::{BindGroupMap, OnceGpu, RenderPipelineMap};
+use crate::gpu_resource::{OnceGpu, RenderPipelineMap};
 use crate::render_graph::gpu_cache::{
     FullscreenPipelineVariantDesc, FullscreenShaderVariants, create_d2_array_view,
     create_wgsl_shader_module, fullscreen_pipeline_variant, stereo_mask_or_template,
 };
+use bind_groups::{BindGroupKey, BindGroups, texture_bytes};
 pub(super) use params::{
-    AO_TERM_FORMAT, EDGES_FORMAT, GtaoParamsBuffer, GtaoParamsGpu, VIEW_DEPTH_FORMAT,
+    AO_TERM_FORMAT, EDGES_FORMAT, GtaoParamsBuffers, GtaoParamsGpu, VIEW_DEPTH_FORMAT,
     VIEW_DEPTH_MIP_COUNT,
 };
-
-/// Upper bound for cached bind groups per cache before the cache is flushed.
-///
-/// Expected occupancy is one entry per active view (desktop / HMD / each secondary RT camera).
-/// The cap protects against unbounded growth when views cycle during resize / MSAA / camera
-/// churn.
-const MAX_CACHED_BIND_GROUPS: usize = 16;
 
 // ---- main (AO production) pipeline cache ----------------------------------
 
@@ -59,6 +51,16 @@ struct GtaoMainBindGroupKey {
     frame_uniforms: wgpu::Buffer,
     view_depth_mip_count: u32,
     multiview_stereo: bool,
+}
+
+impl BindGroupKey for GtaoMainBindGroupKey {
+    // One 4K mono set of RGBA16F normals and five R32F depth levels costs about 105 MiB.
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+    fn texture_bytes(&self) -> u64 {
+        texture_bytes(&self.view_normals_texture)
+            + self.view_depth_mips.iter().map(texture_bytes).sum::<u64>()
+    }
 }
 
 /// Runtime resources used to build or fetch a `gtao_main` bind group.
@@ -76,24 +78,13 @@ pub(super) struct GtaoMainBindGroupResources<'a> {
 }
 
 /// Cache and bind-group layout for `gtao_main` (AO production pass).
+#[derive(Default)]
 pub(super) struct GtaoMainPipelineCache {
     bind_group_layout_mono: OnceGpu<wgpu::BindGroupLayout>,
     bind_group_layout_stereo: OnceGpu<wgpu::BindGroupLayout>,
     pipeline_mono: OnceGpu<Arc<wgpu::RenderPipeline>>,
     pipeline_stereo: OnceGpu<Arc<wgpu::RenderPipeline>>,
-    bind_groups: BindGroupMap<GtaoMainBindGroupKey>,
-}
-
-impl Default for GtaoMainPipelineCache {
-    fn default() -> Self {
-        Self {
-            bind_group_layout_mono: OnceGpu::default(),
-            bind_group_layout_stereo: OnceGpu::default(),
-            pipeline_mono: OnceGpu::default(),
-            pipeline_stereo: OnceGpu::default(),
-            bind_groups: BindGroupMap::with_max_entries(MAX_CACHED_BIND_GROUPS),
-        }
-    }
+    bind_groups: BindGroups<GtaoMainBindGroupKey>,
 }
 
 impl GtaoMainPipelineCache {
@@ -463,31 +454,30 @@ fn prefilter_view_dimension(multiview_stereo: bool) -> wgpu::TextureViewDimensio
 
 // ---- denoise (intermediate) pipeline cache --------------------------------
 
-/// Cache key for [`GtaoDenoisePipelineCache::bind_groups`].
+/// Denoise and apply have the same input shape, with independent caches and uniforms.
 #[derive(Clone, Eq, Hash, PartialEq)]
-struct GtaoDenoiseBindGroupKey {
+struct GtaoFilterBindGroupKey {
     ao_term: wgpu::Texture,
     ao_edges: wgpu::Texture,
     multiview_stereo: bool,
 }
 
+impl BindGroupKey for GtaoFilterBindGroupKey {
+    // Two 4K mono ping-pong inputs, each including the packed edges.
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    fn texture_bytes(&self) -> u64 {
+        texture_bytes(&self.ao_term) + texture_bytes(&self.ao_edges)
+    }
+}
+
 /// Cache and bind-group layout for `gtao_denoise` (intermediate denoise pass).
+#[derive(Default)]
 pub(super) struct GtaoDenoisePipelineCache {
     bind_group_layout: OnceGpu<wgpu::BindGroupLayout>,
     pipeline_mono: RenderPipelineMap<wgpu::TextureFormat>,
     pipeline_multiview: RenderPipelineMap<wgpu::TextureFormat>,
-    bind_groups: BindGroupMap<GtaoDenoiseBindGroupKey>,
-}
-
-impl Default for GtaoDenoisePipelineCache {
-    fn default() -> Self {
-        Self {
-            bind_group_layout: OnceGpu::default(),
-            pipeline_mono: RenderPipelineMap::default(),
-            pipeline_multiview: RenderPipelineMap::default(),
-            bind_groups: BindGroupMap::with_max_entries(MAX_CACHED_BIND_GROUPS),
-        }
-    }
+    bind_groups: BindGroups<GtaoFilterBindGroupKey>,
 }
 
 impl GtaoDenoisePipelineCache {
@@ -537,7 +527,7 @@ impl GtaoDenoisePipelineCache {
         ao_edges: &wgpu::Texture,
         params_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        let key = GtaoDenoiseBindGroupKey {
+        let key = GtaoFilterBindGroupKey {
             ao_term: ao_term.clone(),
             ao_edges: ao_edges.clone(),
             multiview_stereo,
@@ -583,34 +573,13 @@ struct GtaoApplyPipelineKey {
     sample_count: u32,
 }
 
-/// Cache key for [`GtaoApplyPipelineCache::bind_groups`].
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct GtaoApplyBindGroupKey {
-    /// AO term texture sampled by the final bilateral kernel.
-    ao_term: wgpu::Texture,
-    /// Packed edge texture sampled by the final bilateral kernel.
-    ao_edges: wgpu::Texture,
-    /// Whether the texture views bind both stereo array layers.
-    multiview_stereo: bool,
-}
-
 /// Cache and bind-group layout for `gtao_apply` (opaque final-apply pass).
+#[derive(Default)]
 pub(super) struct GtaoApplyPipelineCache {
     bind_group_layout: OnceGpu<wgpu::BindGroupLayout>,
     pipeline_mono: RenderPipelineMap<GtaoApplyPipelineKey>,
     pipeline_multiview: RenderPipelineMap<GtaoApplyPipelineKey>,
-    bind_groups: BindGroupMap<GtaoApplyBindGroupKey>,
-}
-
-impl Default for GtaoApplyPipelineCache {
-    fn default() -> Self {
-        Self {
-            bind_group_layout: OnceGpu::default(),
-            pipeline_mono: RenderPipelineMap::default(),
-            pipeline_multiview: RenderPipelineMap::default(),
-            bind_groups: BindGroupMap::with_max_entries(MAX_CACHED_BIND_GROUPS),
-        }
-    }
+    bind_groups: BindGroups<GtaoFilterBindGroupKey>,
 }
 
 impl GtaoApplyPipelineCache {
@@ -679,7 +648,7 @@ impl GtaoApplyPipelineCache {
         ao_edges: &wgpu::Texture,
         params_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
-        let key = GtaoApplyBindGroupKey {
+        let key = GtaoFilterBindGroupKey {
             ao_term: ao_term.clone(),
             ao_edges: ao_edges.clone(),
             multiview_stereo,
@@ -778,7 +747,7 @@ fn gtao_multiply_blend_state() -> wgpu::BlendState {
     }
 }
 
-/// Bundles the pipeline caches plus the shared GTAO params UBO so callers can grab
+/// Bundles the pipeline caches plus the stage-specific GTAO uniform buffers so callers can grab
 /// them from a single process-wide singleton (see `gtao_pipelines()` in the parent module).
 #[derive(Default)]
 pub(super) struct GtaoPipelines {
@@ -786,5 +755,5 @@ pub(super) struct GtaoPipelines {
     pub(super) main: GtaoMainPipelineCache,
     pub(super) denoise: GtaoDenoisePipelineCache,
     pub(super) apply: GtaoApplyPipelineCache,
-    pub(super) params: GtaoParamsBuffer,
+    pub(super) params: GtaoParamsBuffers,
 }

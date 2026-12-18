@@ -9,7 +9,7 @@
 
 use std::num::NonZeroU32;
 
-use super::pipeline::{GtaoParamsGpu, GtaoPipelines};
+use super::pipeline::GtaoPipelines;
 use crate::passes::helpers::{
     color_attachment, missing_pass_resource, read_fragment_sampled_texture,
 };
@@ -112,11 +112,7 @@ impl RasterPass for GtaoDenoisePass {
             .blackboard
             .get::<GtaoSettingsSlot>()
             .map_or(self.settings, |slot| slot.0);
-        // Split requested blur energy: intermediate uses `beta / 5`, final uses `beta`.
-        // Two iterations at full beta would over-smooth.
-        let params =
-            GtaoParamsGpu::from_settings(live, live.denoise_blur_beta.max(0.0) / 5.0, false);
-        let params_buffer = self.pipelines.params.get(ctx.device);
+        let (params_buffer, params) = self.pipelines.params.denoise(ctx.device, live);
         ctx.write_buffer(params_buffer, 0, bytemuck::bytes_of(&params));
 
         let pipeline = self
