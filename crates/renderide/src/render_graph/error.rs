@@ -163,6 +163,10 @@ pub enum GraphExecuteError {
     #[error("no frame graph configured on render backend")]
     NoFrameGraph,
 
+    /// The driver did not accept the recorded command buffers.
+    #[error("GPU driver rejected render graph submission")]
+    SubmitRejected,
+
     /// Surface acquisition or recovery failed after retry.
     #[error(transparent)]
     Present(#[from] PresentClearError),
@@ -326,6 +330,7 @@ pub(crate) fn graph_error_kind(error: &GraphExecuteError) -> crate::crash_contex
 
     match error {
         GraphExecuteError::NoFrameGraph => GraphErrorKind::NoFrameGraph,
+        GraphExecuteError::SubmitRejected => GraphErrorKind::Other,
         GraphExecuteError::Present(_) => GraphErrorKind::Present,
         GraphExecuteError::DepthTarget(_) => GraphErrorKind::DepthTarget,
         GraphExecuteError::MissingSwapchainView => GraphErrorKind::MissingSwapchainView,

@@ -3,6 +3,7 @@
 use crate::ipc::SharedMemoryAccessor;
 use crate::log_throttle::LogThrottle;
 use crate::shared::CameraRenderTask;
+use crate::shared::buffer::SharedMemoryBufferDescriptor;
 
 use super::super::MAX_CAPTURE_RESULT_BYTES;
 use super::super::readback::par_fill_zeros;
@@ -143,20 +144,23 @@ pub(in crate::runtime) fn zero_camera_render_task_results(
     profiling::scope!("camera_task::zero_results");
     tasks
         .iter()
-        .filter(|task| !zero_task_result(shm, task))
+        .filter(|task| !zero_task_result(shm, &task.result_data))
         .count()
 }
 
-pub(super) fn zero_task_result(shm: &mut SharedMemoryAccessor, task: &CameraRenderTask) -> bool {
+pub(super) fn zero_task_result(
+    shm: &mut SharedMemoryAccessor,
+    result: &SharedMemoryBufferDescriptor,
+) -> bool {
     profiling::scope!("camera_task::zero_result");
-    let ok = (1..=MAX_CAPTURE_RESULT_BYTES).contains(&task.result_data.length)
-        && shm.access_mut_bytes(&task.result_data, par_fill_zeros);
+    let ok = (1..=MAX_CAPTURE_RESULT_BYTES).contains(&result.length)
+        && shm.access_mut_bytes(result, par_fill_zeros);
     if !ok && ZERO_RESULT_LOG.should_log(4, 128).is_some() {
         logger::warn!(
-            "CameraRenderTask zero-fill failed for result buffer_id={} offset={} length={} cap={MAX_CAPTURE_RESULT_BYTES}",
-            task.result_data.buffer_id,
-            task.result_data.offset,
-            task.result_data.length
+            "Readback zero-fill failed for result buffer_id={} offset={} length={} cap={MAX_CAPTURE_RESULT_BYTES}",
+            result.buffer_id,
+            result.offset,
+            result.length
         );
     }
     ok

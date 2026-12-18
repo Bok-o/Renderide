@@ -6,8 +6,9 @@ use hashbrown::HashSet;
 
 use crate::backend::RenderBackend;
 use crate::camera::{ViewId, camera_render_task_world_matrix, host_camera_frame_for_render_task};
+use crate::gpu::driver_thread::{DriverWaitError, SubmitToken};
 use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
-use crate::gpu::{GpuContext, GpuLimits};
+use crate::gpu::{FrameSubmitKind, GpuContext, GpuLimits, GpuRetainedResources};
 use crate::ipc::SharedMemoryAccessor;
 use crate::log_throttle::LogThrottle;
 use crate::render_graph::{
@@ -152,8 +153,10 @@ pub(super) enum CameraReadbackError {
     SharedMemoryMapFailed,
     #[error("CameraRenderTask render graph failed: {0}")]
     Graph(#[from] GraphExecuteError),
+    #[error("GPU driver rejected camera readback submission")]
+    SubmitRejected,
     #[error("CameraRenderTask readback skipped: {0}")]
-    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    Driver(#[from] DriverWaitError),
     #[error("CameraRenderTask readback poll failed: {0}")]
     Poll(wgpu::PollError),
     #[error("CameraRenderTask map_async timed out")]
@@ -388,7 +391,7 @@ impl RendererRuntime {
                             task.render_space_id
                         );
                     }
-                    zero_task_result(shm, &task);
+                    zero_task_result(shm, &task.result_data);
                 }
             }
             let remaining = total.saturating_sub(index.saturating_add(1));
@@ -429,10 +432,11 @@ fn render_camera_task(ctx: CameraTaskRenderCtx<'_>) -> Result<(), CameraReadback
         ctx.frame_time_seconds,
     )?;
     render_camera_task_offscreen(ctx.gpu, ctx.backend, ctx.scene, planned.plan)?;
+    let mut commands = CameraReadbackCommands::new(ctx.gpu);
     if planned.output_format.needs_alpha_coverage_repair() {
-        alpha_coverage::apply_camera_task_alpha_coverage(ctx.gpu, &planned.targets);
+        alpha_coverage::apply_camera_task_alpha_coverage(ctx.gpu, &mut commands, &planned.targets);
     }
-    let rgba = readback_camera_task_texture(ctx.gpu, planned.targets.color_texture.as_ref())?;
+    let rgba = readback_camera_task_texture(ctx.gpu, commands, &planned.targets)?;
     write_camera_task_result(
         ctx.shm,
         ctx.task,
@@ -572,15 +576,41 @@ fn render_camera_task_offscreen(
     .map_err(CameraReadbackError::Graph)
 }
 
+/// Dependent passes and the final copy share a single driver submission behind the graph.
+struct CameraReadbackCommands {
+    encoder: wgpu::CommandEncoder,
+    retained: GpuRetainedResources,
+}
+
+impl CameraReadbackCommands {
+    fn new(gpu: &GpuContext) -> Self {
+        Self {
+            encoder: gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("renderide-camera-task-readback"),
+                }),
+            retained: GpuRetainedResources::new(),
+        }
+    }
+}
+
 fn readback_camera_task_texture(
     gpu: &mut GpuContext,
-    color_texture: &wgpu::Texture,
+    commands: CameraReadbackCommands,
+    targets: &CameraTaskTargets,
 ) -> Result<Vec<u8>, CameraReadbackError> {
-    readback_texture(gpu, color_texture, RGBA8_BYTES_PER_PIXEL as u32)
+    readback_texture(
+        gpu,
+        commands,
+        &targets.color_texture,
+        RGBA8_BYTES_PER_PIXEL as u32,
+    )
 }
 
 fn readback_texture(
     gpu: &mut GpuContext,
+    mut commands: CameraReadbackCommands,
     color_texture: &wgpu::Texture,
     bytes_per_pixel: u32,
 ) -> Result<Vec<u8>, CameraReadbackError> {
@@ -590,9 +620,28 @@ fn readback_texture(
         bytes_per_pixel,
         gpu.limits().max_buffer_size(),
     )?;
-    gpu.flush_driver()?;
     let readback = create_readback_buffer(gpu, plan);
-    submit_texture_to_buffer_copy(gpu, color_texture, plan, &readback);
+    encode_texture_to_buffer_copy(gpu, &mut commands.encoder, color_texture, plan, &readback);
+    let command_buffer = {
+        profiling::scope!("CommandEncoder::finish::camera_task_readback");
+        commands.encoder.finish()
+    };
+    // The worker can still own this batch if the bounded flush times out.
+    commands.retained.retain_texture(color_texture.clone());
+    commands.retained.retain_buffer(readback.clone());
+    let token = gpu.submit_frame_batch_with_retained_resources(
+        FrameSubmitKind::BackgroundGpuWork,
+        vec![command_buffer],
+        None,
+        None,
+        Vec::new(),
+        commands.retained,
+    );
+    await_readback_submit(
+        token,
+        |token| gpu.is_submit_done(token),
+        || gpu.flush_driver(),
+    )?;
     let slice = readback.slice(..);
     {
         profiling::scope!("camera_task::map_readback");
@@ -607,6 +656,22 @@ fn readback_texture(
     Ok(tight)
 }
 
+/// Mapping must start after the copy reaches Queue::submit. The map then waits for GPU completion.
+fn await_readback_submit(
+    token: Option<SubmitToken>,
+    is_done: impl Fn(SubmitToken) -> bool,
+    flush: impl FnOnce() -> Result<(), DriverWaitError>,
+) -> Result<(), CameraReadbackError> {
+    let token = token.ok_or(CameraReadbackError::SubmitRejected)?;
+    if !is_done(token) {
+        flush()?;
+        if !is_done(token) {
+            return Err(DriverWaitError::NotReady.into());
+        }
+    }
+    Ok(())
+}
+
 fn create_readback_buffer(gpu: &GpuContext, plan: LinearTextureReadbackPlan) -> wgpu::Buffer {
     let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
         label: Some("renderide-camera-task-readback"),
@@ -618,21 +683,17 @@ fn create_readback_buffer(gpu: &GpuContext, plan: LinearTextureReadbackPlan) -> 
     buffer
 }
 
-fn submit_texture_to_buffer_copy(
+fn encode_texture_to_buffer_copy(
     gpu: &mut GpuContext,
+    encoder: &mut wgpu::CommandEncoder,
     color_texture: &wgpu::Texture,
     plan: LinearTextureReadbackPlan,
     readback: &wgpu::Buffer,
 ) {
     profiling::scope!("camera_task::gpu_copy");
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("renderide-camera-task-readback"),
-        });
     let copy_query = gpu
         .gpu_profiler_mut()
-        .map(|p| p.begin_query("camera_task::texture_to_buffer_copy", &mut encoder));
+        .map(|p| p.begin_query("camera_task::texture_to_buffer_copy", encoder));
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: color_texture,
@@ -649,12 +710,7 @@ fn submit_texture_to_buffer_copy(
     if let Some(query) = copy_query
         && let Some(prof) = gpu.gpu_profiler_mut()
     {
-        prof.end_query(&mut encoder, query);
-        prof.resolve_queries(&mut encoder);
+        prof.end_query(encoder, query);
+        prof.resolve_queries(encoder);
     }
-    let command_buffer = {
-        profiling::scope!("CommandEncoder::finish::camera_task_readback");
-        encoder.finish()
-    };
-    gpu.queue().submit(std::iter::once(command_buffer));
 }

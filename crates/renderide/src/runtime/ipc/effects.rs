@@ -180,7 +180,7 @@ impl RendererRuntime {
             RunningCommandEffect::TextureReadbackTask(task) => self
                 .tick_state
                 .submit_completion_work
-                .queue_texture_readbacks([task]),
+                .queue_texture_readbacks(self.backend.render_texture_pool(), [task]),
             RunningCommandEffect::RenderTextureResult => {
                 logger::trace!(
                     "runtime: render_texture_result from host (ignored; renderer is source)"

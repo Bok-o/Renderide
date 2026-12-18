@@ -11,6 +11,83 @@ use super::result_write::{output_byte_count, pack_rgba8_to_host_buffer};
 use super::*;
 
 #[test]
+fn readback_waits_for_the_busy_driver_to_submit_both_graph_and_copy() {
+    use crate::gpu::GpuQueueAccessGate;
+    use crate::gpu::driver_thread::{DriverSubmitKind, DriverThread, SubmitBatch};
+
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let gate = GpuQueueAccessGate::new();
+    let driver = DriverThread::new(
+        Arc::new(queue),
+        gate.clone(),
+        Default::default(),
+        Default::default(),
+    )
+    .expect("spawn driver");
+    let enqueue = |submit_kind| {
+        let encoder = device.create_command_encoder(&Default::default());
+        driver
+            .submit(SubmitBatch {
+                submit_kind,
+                command_buffers: vec![encoder.finish()],
+                retained_resources: GpuRetainedResources::new(),
+                surface_texture: None,
+                on_submitted_work_done: Vec::new(),
+                frame_timing: None,
+                frame_bracket_readback: None,
+                wait: None,
+                xr_finalize: None,
+                frame_seq: 0,
+            })
+            .expect("accepted batch")
+    };
+    // Hold the same gate as an upload so neither submission can race ahead of the test.
+    let busy = gate.lock();
+    let graph = enqueue(DriverSubmitKind::PrimaryRender);
+    let copy = enqueue(DriverSubmitKind::BackgroundGpuWork);
+    assert!(!driver.is_submit_done(graph));
+    assert!(!driver.is_submit_done(copy));
+    await_readback_submit(
+        Some(copy),
+        |token| driver.is_submit_done(token),
+        || {
+            drop(busy);
+            driver.flush()
+        },
+    )
+    .expect("copy submitted during flush");
+    assert!(driver.is_submit_done(graph));
+    assert!(driver.is_submit_done(copy));
+    await_readback_submit(
+        Some(copy),
+        |token| driver.is_submit_done(token),
+        || panic!("completed copy should not wait on later batches"),
+    )
+    .expect("copy already submitted");
+}
+
+#[test]
+fn readback_rejects_missing_and_incomplete_submissions_before_mapping() {
+    let rejected = await_readback_submit(
+        None,
+        |_| panic!("no token was issued"),
+        || panic!("a flush cannot recover a rejected submission"),
+    );
+    assert!(matches!(rejected, Err(CameraReadbackError::SubmitRejected)));
+
+    let copy = SubmitToken::new(2);
+    let pending = await_readback_submit(Some(copy), |_| false, || Ok(()));
+    assert!(matches!(
+        pending,
+        Err(CameraReadbackError::Driver(DriverWaitError::NotReady))
+    ));
+    for error in [DriverWaitError::NotReady, DriverWaitError::Failed] {
+        let failed = await_readback_submit(Some(copy), |_| false, || Err(error));
+        assert!(matches!(failed, Err(CameraReadbackError::Driver(e)) if e == error));
+    }
+}
+
+#[test]
 fn map_timeout_is_a_camera_task_failure() {
     assert!(matches!(
         CameraReadbackError::from(AwaitBufferMapError::Timeout),
