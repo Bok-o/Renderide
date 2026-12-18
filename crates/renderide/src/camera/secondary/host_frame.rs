@@ -16,7 +16,6 @@ const CAMERA_CONTROLLER_ORTHOGRAPHIC_SIZE_MIN: f32 = 1e-6;
 const CAMERA_CONTROLLER_ORTHOGRAPHIC_SIZE_MAX: f32 = 1e6;
 const CAMERA_CONTROLLER_NEAR_CLIP_MIN: f32 = 1e-4;
 const CAMERA_CONTROLLER_CLIP_MAX: f32 = 1e6;
-const CAMERA_CONTROLLER_FAR_ABOVE_NEAR_MIN: f32 = 1e-4;
 
 /// Builds a [`HostCameraFrame`] for rendering through a secondary camera to a render texture.
 pub fn host_camera_frame_for_render_texture(
@@ -49,10 +48,7 @@ fn camera_controller_transform_scale(flags: u16, matrix: Mat4) -> f32 {
 }
 
 fn camera_controller_transform_scale_from_lossy(lossy_scale: Vec3) -> f32 {
-    let mut scale = (lossy_scale.x + lossy_scale.y + lossy_scale.z) * 0.333_333_34;
-    if scale.is_nan() {
-        scale = 0.0;
-    }
+    let scale = (lossy_scale.x + lossy_scale.y + lossy_scale.z) * 0.333_333_34;
     camera_controller_clamp(
         scale,
         CAMERA_CONTROLLER_SCALE_MIN,
@@ -66,14 +62,12 @@ fn camera_controller_clip_planes(state: &CameraState, transform_scale: f32) -> C
         CAMERA_CONTROLLER_NEAR_CLIP_MIN,
         CAMERA_CONTROLLER_CLIP_MAX,
     );
-    let far_min =
-        CAMERA_CONTROLLER_NEAR_CLIP_MIN.max(near_clip + CAMERA_CONTROLLER_FAR_ABOVE_NEAR_MIN);
     let far_clip = camera_controller_clamp(
         state.far_clip * transform_scale,
-        far_min,
+        2.0 * CAMERA_CONTROLLER_NEAR_CLIP_MIN,
         CAMERA_CONTROLLER_CLIP_MAX,
     );
-    CameraClipPlanes::new(near_clip, far_clip)
+    CameraClipPlanes::ordered_capped(near_clip, far_clip, CAMERA_CONTROLLER_CLIP_MAX)
 }
 
 fn camera_controller_orthographic_size(state: &CameraState, transform_scale: f32) -> f32 {
@@ -85,12 +79,10 @@ fn camera_controller_orthographic_size(state: &CameraState, transform_scale: f32
 }
 
 fn camera_controller_clamp(value: f32, min: f32, max: f32) -> f32 {
-    if value < min {
+    if value.is_nan() {
         min
-    } else if value > max {
-        max
     } else {
-        value
+        value.clamp(min, max)
     }
 }
 
@@ -130,6 +122,45 @@ mod tests {
         assert_eq!(ortho.half_height, 1e-6);
         assert!((out.near_clip() - 1e-4).abs() < 1e-8);
         assert!((out.far_clip() - 2e-4).abs() < 1e-8);
+    }
+
+    #[test]
+    fn secondary_clip_planes_remain_ordered_after_rounding_scaling_and_capping() {
+        for (near_clip, far_clip, scale) in [
+            (2048.0, 2048.0, 1.0),
+            (1024.0, 10.0, 2.0),
+            (1e6, 2e6, 1.0),
+            (1e6, 2e6, 5.0),
+            (f32::NAN, f32::NAN, 1.0),
+            (f32::INFINITY, f32::NEG_INFINITY, 1.0),
+        ] {
+            for projection in [
+                CameraProjection::Perspective,
+                CameraProjection::Orthographic,
+            ] {
+                let state = CameraState {
+                    projection,
+                    flags: 1 << 1,
+                    near_clip,
+                    far_clip,
+                    ..Default::default()
+                };
+                let frame = host_camera_frame_for_render_texture(
+                    &HostCameraFrame::default(),
+                    &state,
+                    (640, 480),
+                    Mat4::from_scale(Vec3::splat(scale)),
+                );
+                assert!(frame.clip.near >= super::CAMERA_CONTROLLER_NEAR_CLIP_MIN);
+                assert!(frame.clip.far <= super::CAMERA_CONTROLLER_CLIP_MAX);
+                assert!(frame.clip.far >= frame.clip.near.next_up());
+                assert_eq!(
+                    frame.clip,
+                    CameraClipPlanes::ordered(frame.clip.near, frame.clip.far)
+                );
+                assert!(frame.explicit_view.expect("camera view").proj.is_finite());
+            }
+        }
     }
 
     #[test]

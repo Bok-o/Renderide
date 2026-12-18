@@ -315,8 +315,8 @@ mod tests {
     const SLOT_B: HistorySlotId = HistorySlotId::new("test_b");
 
     /// Builds a secondary-camera view id for history-registry tests.
-    fn secondary_view(render_space_id: i32, renderable_index: i32) -> ViewId {
-        ViewId::secondary_camera(RenderSpaceId(render_space_id), renderable_index)
+    fn secondary_view(render_space_id: i32, instance_id: u64) -> ViewId {
+        ViewId::secondary_camera(RenderSpaceId(render_space_id), instance_id)
     }
 
     #[test]

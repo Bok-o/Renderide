@@ -8,9 +8,9 @@
 //!    (rayon-parallel above the existing threshold), uploads the per-draw slab and frame
 //!    uniforms via the graph upload sink, and stores the prepared state in
 //!    [`WorldMeshForwardPlanSlot`] before any graph pass records.
-//! 2. [`WorldMeshForwardDepthPrepass`] -- **[`RasterPass`]** that clears and fills depth for
+//! 2. [`WorldMeshForwardDepthPrepass`] -- **[`RasterPass`]** that initializes and fills depth for
 //!    conservative opaque draws.
-//! 3. [`WorldMeshForwardOpaquePass`] -- **[`RasterPass`]** that clears HDR color, loads the
+//! 3. [`WorldMeshForwardOpaquePass`] -- **[`RasterPass`]** that clears or seeds HDR color, loads the
 //!    prepass depth attachment, records pre-skybox opaque and alpha-test phases, then records the
 //!    skybox/background.
 //! 4. [`WorldMeshForwardGtaoDepthResolvePass`] -- optional **[`EncoderPass`]** that resolves
@@ -84,7 +84,8 @@ pub use transparent_sequence::WorldMeshForwardTransparentSequencePass;
 
 use std::num::NonZeroU32;
 
-use crate::graph_inputs::{MsaaViewsSlot, PerViewFramePlanSlot};
+use crate::gpu::camera_target_blit::CameraTargetBlit;
+use crate::graph_inputs::{CameraTargetLoadSlot, MsaaViewsSlot, PerViewFramePlanSlot};
 use crate::render_graph::context::{EncoderPassCtx, RasterPassCtx};
 use crate::render_graph::error::{RenderPassError, SetupError};
 use crate::render_graph::gpu_cache::stereo_mask_or_template;
@@ -524,6 +525,7 @@ impl RasterPass for WorldMeshForwardOpaquePass {
 
     fn setup(&mut self, b: &mut PassBuilder<'_>) -> Result<(), SetupError> {
         b.read_blackboard::<PerViewFramePlanSlot>();
+        b.read_optional_blackboard::<CameraTargetLoadSlot>();
         b.read_optional_blackboard::<WorldMeshForwardPlanSlot>();
         b.write_blackboard::<WorldMeshForwardPlanSlot>();
         {
@@ -582,6 +584,16 @@ impl RasterPass for WorldMeshForwardOpaquePass {
         profiling::scope!("world_mesh_forward::opaque_record");
         let frame = &ctx.frame;
 
+        // Restore even for an empty overlay. The HDR transient can have been used
+        // by an unrelated view, and compose replaces the whole camera viewport.
+        if let Some(load) = ctx.blackboard.get::<CameraTargetLoadSlot>() {
+            CameraTargetBlit {
+                color_format: Some(frame.view.scene_color_format),
+                depth_format: frame.view.depth_texture.format(),
+                sample_count: frame.view.sample_count,
+            }
+            .draw(ctx.device, rpass, &load.color_seed, load.source_offset);
+        }
         let Some(mut prepared) = ctx.blackboard.take::<WorldMeshForwardPlanSlot>() else {
             return Ok(());
         };

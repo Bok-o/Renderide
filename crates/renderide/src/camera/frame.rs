@@ -22,7 +22,7 @@ pub(crate) fn apply_frame_submit_fields(host_camera: &mut HostCameraFrame, data:
             (parameters.projection == CameraProjection::Orthographic).then(|| {
                 OrthographicProjectionSpec::new(
                     parameters.orthographic_size,
-                    CameraClipPlanes::new(parameters.near_clip.max(0.01), parameters.far_clip),
+                    super::camera_render_task_clip(parameters),
                 )
             })
         })

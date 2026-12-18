@@ -120,13 +120,13 @@ pub(in crate::render_graph::compiled) fn resolve_color_attachments<'a>(
     Ok(color_attachments)
 }
 
-/// Resolves the raster pass template's depth/stencil attachment with caller-selected stencil ops.
-pub(in crate::render_graph::compiled) fn resolve_depth_attachment_with_stencil<'a>(
-    pass_name: &str,
+/// Resolves the first raster pass's per-view load operations and the template's stores.
+pub(in crate::render_graph::compiled) fn resolve_depth_attachment<'a>(
+    pass: &PassNode,
     template: &RenderPassTemplate,
     graph_resources: &'a GraphResolvedResources,
     sample_count: u32,
-    stencil_ops: Option<wgpu::Operations<u32>>,
+    ctx: &RasterPassCtx<'_, '_>,
 ) -> Result<Option<wgpu::RenderPassDepthStencilAttachment<'a>>, GraphExecuteError> {
     profiling::scope!("graph::raster::resolve_depth_attachment");
     let Some(depth) = &template.depth_stencil_attachment else {
@@ -135,36 +135,19 @@ pub(in crate::render_graph::compiled) fn resolve_depth_attachment_with_stencil<'
     let target = resolve_attachment_target(depth.target, sample_count);
     let view = graph_resources.texture_view(target).ok_or_else(|| {
         GraphExecuteError::MissingGraphAttachment {
-            pass: pass_name.to_owned(),
+            pass: pass.name().to_owned(),
             resource: format!("{target:?}"),
         }
     })?;
+    let mut depth_ops = depth.depth.resolve(sample_count);
+    if let PassNode::Raster(raster) = pass {
+        depth_ops.load = raster.depth_load_override(ctx, depth);
+    }
     Ok(Some(wgpu::RenderPassDepthStencilAttachment {
         view,
-        depth_ops: Some(depth.depth.resolve(sample_count)),
-        stencil_ops,
+        depth_ops: Some(depth_ops),
+        stencil_ops: pass.stencil_ops_override(ctx, depth),
     }))
-}
-
-/// Resolves the raster pass template's depth/stencil attachment, if any, to a live view.
-fn resolve_depth_attachment<'a>(
-    pass: &PassNode,
-    template: &RenderPassTemplate,
-    graph_resources: &'a GraphResolvedResources,
-    sample_count: u32,
-    ctx: &RasterPassCtx<'_, '_>,
-) -> Result<Option<wgpu::RenderPassDepthStencilAttachment<'a>>, GraphExecuteError> {
-    let stencil_ops = template
-        .depth_stencil_attachment
-        .as_ref()
-        .and_then(|depth| pass.stencil_ops_override(ctx, depth));
-    resolve_depth_attachment_with_stencil(
-        pass.name(),
-        template,
-        graph_resources,
-        sample_count,
-        stencil_ops,
-    )
 }
 
 /// Builds the attachment template used when compatible raster passes are materialized together.

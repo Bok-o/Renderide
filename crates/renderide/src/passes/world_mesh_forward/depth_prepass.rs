@@ -1,6 +1,6 @@
 //! Generic safe-opaque world-mesh depth prepass.
 //!
-//! This pass clears and fills the main forward depth attachment before color shading. It mirrors
+//! This pass initializes and fills the forward depth attachment before color shading. It mirrors
 //! only conservative opaque draws so missing coverage falls back to the normal forward pass.
 
 use std::num::NonZeroU32;
@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 
 use crate::embedded_shaders::embedded_wgsl;
+use crate::gpu::camera_target_blit::CameraTargetBlit;
 use crate::gpu_resource::{OnceGpu, RenderPipelineMap};
-use crate::graph_inputs::PerViewFramePlanSlot;
+use crate::graph_inputs::{CameraTargetLoadSlot, PerViewFramePlanSlot};
 use crate::materials::{
     RasterFrontFace, RasterPipelineKind, RasterPrimitiveTopology, ShadowCasterPolicy,
     embedded_stem_depth_prepass_pass, materialized_pass_for_blend_mode,
@@ -19,7 +20,9 @@ use crate::mesh_deform::PER_DRAW_UNIFORM_STRIDE;
 use crate::render_graph::context::RasterPassCtx;
 use crate::render_graph::error::{RenderPassError, SetupError};
 use crate::render_graph::gpu_cache::stereo_mask_or_template;
-use crate::render_graph::pass::{PassBuilder, RasterPass, RenderPassTemplate};
+use crate::render_graph::pass::{
+    DepthAttachmentTemplate, PassBuilder, RasterPass, RenderPassTemplate,
+};
 use crate::render_graph::resources::{
     BufferAccess, ImportedBufferHandle, ImportedTextureHandle, StorageAccess, TextureHandle,
 };
@@ -501,6 +504,7 @@ impl RasterPass for WorldMeshForwardDepthPrepass {
 
     fn setup(&mut self, b: &mut PassBuilder<'_>) -> Result<(), SetupError> {
         b.read_blackboard::<PerViewFramePlanSlot>();
+        b.read_optional_blackboard::<CameraTargetLoadSlot>();
         b.read_optional_blackboard::<WorldMeshForwardPlanSlot>();
         {
             let mut r = b.raster();
@@ -525,6 +529,16 @@ impl RasterPass for WorldMeshForwardDepthPrepass {
         Ok(())
     }
 
+    fn depth_load_override(
+        &self,
+        ctx: &RasterPassCtx<'_, '_>,
+        depth: &DepthAttachmentTemplate,
+    ) -> wgpu::LoadOp<f32> {
+        ctx.blackboard
+            .get::<CameraTargetLoadSlot>()
+            .map_or(depth.depth.load, |load| load.depth_load)
+    }
+
     fn multiview_mask_override(
         &self,
         ctx: &RasterPassCtx<'_, '_>,
@@ -545,6 +559,16 @@ impl RasterPass for WorldMeshForwardDepthPrepass {
         profiling::scope!("world_mesh_forward::depth_prepass_record");
         let frame = &ctx.frame;
 
+        if let Some(load) = ctx.blackboard.get::<CameraTargetLoadSlot>()
+            && let Some(source) = &load.depth_seed
+        {
+            CameraTargetBlit {
+                color_format: None,
+                depth_format: frame.view.depth_texture.format(),
+                sample_count: frame.view.sample_count,
+            }
+            .draw(ctx.device, rpass, source, load.source_offset);
+        }
         let Some(prepared) = ctx.blackboard.get::<WorldMeshForwardPlanSlot>() else {
             return Ok(());
         };

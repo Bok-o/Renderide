@@ -39,6 +39,7 @@ fn seed_view_task_space(scene: &mut SceneCoordinator, id: RenderSpaceId, active:
 
 fn secondary_camera_entry(render_texture_asset_id: i32, depth: f32) -> CameraRenderableEntry {
     CameraRenderableEntry {
+        instance_id: 1,
         renderable_index: 0,
         transform_id: 0,
         state: CameraState {
@@ -433,15 +434,34 @@ fn main_view_uses_headless_profile_for_headless_output() {
 /// Secondary view identity follows camera identity even when cameras share a render target.
 #[test]
 fn secondary_camera_view_ids_do_not_alias_shared_render_targets() {
-    let first = secondary_camera_view_id(RenderSpaceId(9), 12, 0);
-    let second = secondary_camera_view_id(RenderSpaceId(9), 13, 1);
-    let fallback = secondary_camera_view_id(RenderSpaceId(9), -1, 2);
+    let mut registry = crate::backend::ViewResourceRegistry::new();
+    let id = |entry: &CameraRenderableEntry| secondary_camera_view_id(RenderSpaceId(9), entry);
+    let first = secondary_camera_entry(42, 0.0);
+    let mut second = CameraRenderableEntry {
+        instance_id: 2,
+        renderable_index: 1,
+        ..secondary_camera_entry(42, 1.0)
+    };
+    let retained = id(&second);
+    assert_ne!(id(&first), retained);
+    assert!(
+        registry
+            .sync_active_views([id(&first), retained])
+            .is_empty()
+    );
 
-    assert_ne!(first, second);
-    assert_ne!(first, fallback);
+    // The second camera moves into the first row and a new camera reuses its old row.
+    second.renderable_index = 0;
+    let added = CameraRenderableEntry {
+        instance_id: 3,
+        renderable_index: 1,
+        ..secondary_camera_entry(42, 2.0)
+    };
+    assert_eq!(id(&second), retained);
+    assert_ne!(id(&added), retained);
     assert_eq!(
-        fallback,
-        ViewId::SecondaryCamera(crate::camera::SecondaryCameraId::new(RenderSpaceId(9), 2))
+        registry.sync_active_views([id(&second), id(&added)]),
+        vec![id(&first)]
     );
 }
 

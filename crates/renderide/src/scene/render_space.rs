@@ -191,6 +191,8 @@ pub(in crate::scene) struct RenderSpaceState {
     pub(in crate::scene) lod_groups: Vec<LodGroupEntry>,
     /// Host camera components (secondary cameras, render texture targets).
     pub(in crate::scene) cameras: Vec<CameraRenderableEntry>,
+    /// Next camera identity in this space, independent of reused dense rows.
+    pub(in crate::scene) next_camera_instance_id: u64,
     /// Host camera portal components.
     pub(in crate::scene) camera_portals: Vec<CameraPortalEntry>,
     /// Host reflection probe components.
@@ -290,6 +292,7 @@ impl Default for RenderSpaceState {
             next_mesh_renderer_instance_id: MeshRendererInstanceId(1),
             lod_groups: Vec::new(),
             cameras: Vec::new(),
+            next_camera_instance_id: 1,
             camera_portals: Vec::new(),
             reflection_probes: Vec::new(),
             billboard_render_buffers: Vec::new(),

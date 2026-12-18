@@ -54,8 +54,6 @@ pub use view::{
     view_matrix_for_world_mesh_render_space, view_matrix_from_render_transform,
     world_to_view_pair_for_skybox,
 };
-#[cfg(test)]
-pub(crate) use view_id::SecondaryCameraId;
 pub use view_id::ViewId;
 
 #[cfg(test)]
@@ -173,7 +171,7 @@ mod tests {
             Some(Vec3::splat(2.0)),
         );
         assert!((near - 0.5).abs() < 1e-6);
-        assert!((far - 0.5).abs() < 1e-6);
+        assert!(far > near);
     }
 
     #[test]

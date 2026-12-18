@@ -69,6 +69,15 @@ pub trait RasterPass: Send + Sync {
         template.multiview_mask
     }
 
+    /// Selects the initial depth load when the same graph serves different camera clear modes.
+    fn depth_load_override(
+        &self,
+        _ctx: &RasterPassCtx<'_, '_>,
+        depth: &DepthAttachmentTemplate,
+    ) -> wgpu::LoadOp<f32> {
+        depth.depth.load
+    }
+
     /// Optional: runtime stencil ops override for the depth/stencil attachment.
     ///
     /// Defaults to the stencil ops baked into the compiled template.

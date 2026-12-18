@@ -5,6 +5,7 @@ use openxr::Fovf;
 
 use crate::shared::HeadOutputDevice;
 
+use super::geometry::CameraClipPlanes;
 use super::view::filter_scale_legacy;
 
 /// Minimum desktop vertical FOV in **degrees** after clamping.
@@ -34,7 +35,7 @@ pub fn clamp_desktop_fov_degrees(degrees: f32) -> f32 {
 /// Clip-plane adjustment derived from head output device and root scale.
 ///
 /// The head output scales only the near plane by the active user/root scale. The far plane remains
-/// in host view units after its minimum clamp.
+/// in host view units unless it must move out to stay beyond the scaled near plane.
 pub fn effective_head_output_clip_planes(
     near_clip: f32,
     far_clip: f32,
@@ -47,10 +48,14 @@ pub fn effective_head_output_clip_planes(
         0.001
     };
     let filtered_root_scale = filter_scale_legacy(root_scale.unwrap_or(Vec3::ONE));
-    (
-        near_clip.max(near_min) * filtered_root_scale.x,
-        far_clip.max(0.5),
-    )
+    let near = if near_clip.is_finite() {
+        near_clip.max(near_min)
+    } else {
+        near_min
+    };
+    let scaled_near = (near * filtered_root_scale.x).min(f32::MAX);
+    let clip = CameraClipPlanes::ordered(scaled_near, far_clip.max(0.5));
+    (clip.near, clip.far)
 }
 
 /// Reverse-Z perspective projection (column-major [`Mat4`], same coefficients as the historical nalgebra path).
@@ -84,8 +89,10 @@ fn reverse_z_perspective_from_scales(
     near: f32,
     far: f32,
 ) -> Mat4 {
+    let CameraClipPlanes { near, far } = CameraClipPlanes::ordered(near, far);
     let z2 = near / (far - near);
-    let z3 = (far * near) / (far - near);
+    // Divide first so two large but finite distances cannot overflow their product.
+    let z3 = near * (far / (far - near));
     Mat4::from_cols(
         Vec4::new(x_scale, 0.0, 0.0, 0.0),
         Vec4::new(0.0, y_scale, 0.0, 0.0),
@@ -126,6 +133,7 @@ pub fn reverse_z_perspective_openxr_fov(fov: &Fovf, near: f32, far: f32) -> Mat4
 
 /// Reverse-Z orthographic projection (`half_width`, `half_height` in view space).
 pub fn reverse_z_orthographic(half_width: f32, half_height: f32, near: f32, far: f32) -> Mat4 {
+    let CameraClipPlanes { near, far } = CameraClipPlanes::ordered(near, far);
     let range = far - near;
     let z_scale = 1.0 / range;
     let z_offset = far / range;
@@ -182,6 +190,51 @@ mod effective_clip_plane_tests {
             effective_head_output_clip_planes(0.1, 50.0, HeadOutputDevice::Screen, Some(scale));
         assert!((n - 0.1).abs() < 1e-5);
         assert!((f - 50.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scaled_near_plane_cannot_collapse_or_invert_the_depth_range() {
+        for scale in [1000.0, 2000.0] {
+            let (near, far) = effective_head_output_clip_planes(
+                0.1,
+                100.0,
+                HeadOutputDevice::Screen,
+                Some(Vec3::splat(scale)),
+            );
+            assert_eq!(near, 0.1 * scale);
+            assert!(far.is_finite() && far >= near.next_up());
+            assert!(super::reverse_z_perspective(1.0, 1.0, near, far).is_finite());
+        }
+    }
+
+    #[test]
+    fn invalid_host_distances_and_extreme_scales_stay_projectable() {
+        for (near, far, scale) in [
+            (f32::NAN, f32::NAN, f32::NAN),
+            (f32::INFINITY, f32::NEG_INFINITY, 1.0),
+            (0.1, f32::INFINITY, f32::INFINITY),
+            (2.0, 100.0, f32::MAX),
+            (f32::MAX, f32::MAX, 1.0),
+        ] {
+            let (near, far) = effective_head_output_clip_planes(
+                near,
+                far,
+                HeadOutputDevice::Screen,
+                Some(Vec3::splat(scale)),
+            );
+            assert!(near.is_finite() && near > 0.0);
+            assert!(far.is_finite() && far > near);
+            assert!(super::reverse_z_perspective(1.0, 1.0, near, far).is_finite());
+            assert!(super::reverse_z_orthographic(1.0, 1.0, near, far).is_finite());
+        }
+        let (near, far) = effective_head_output_clip_planes(
+            f32::INFINITY,
+            f32::NAN,
+            HeadOutputDevice::Screen360,
+            Some(Vec3::splat(2.0)),
+        );
+        assert_eq!(near, 0.5);
+        assert!(far > near);
     }
 }
 
@@ -277,6 +330,31 @@ mod projection_math_tests {
         assert!(project_depth(&m, -far).abs() < 1e-5);
         assert!((m.x_axis.x - 0.5).abs() < 1e-6);
         assert!((m.y_axis.y - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn direct_projection_inputs_cannot_produce_a_degenerate_depth_row() {
+        let fov = Fovf {
+            angle_left: -0.82,
+            angle_right: 0.68,
+            angle_down: -0.53,
+            angle_up: 0.74,
+        };
+        for (near, far) in [
+            (2048.0, 2048.0),
+            (1.0, 0.0),
+            (f32::NAN, f32::INFINITY),
+            (1e25, 1e30),
+        ] {
+            for matrix in [
+                reverse_z_perspective(1.0, FRAC_PI_2, near, far),
+                reverse_z_perspective_openxr_fov(&fov, near, far),
+                reverse_z_orthographic(1.0, 1.0, near, far),
+            ] {
+                assert!(matrix.is_finite());
+                assert!(matrix.z_axis.z > 0.0 && matrix.w_axis.z > 0.0);
+            }
+        }
     }
 
     /// Fullscreen skybox ray reconstruction must invert asymmetric OpenXR skew with a plus sign.

@@ -40,7 +40,7 @@ use crate::scene::{
     SceneMeshRendererRead, SceneReflectionProbeRead, SceneSpaceRead, SceneTransformRead,
     SkinnedMeshRenderer, StaticMeshRenderer, TrailRenderBufferEntry, WorldMeshSceneRead,
 };
-use crate::shared::{LayerType, RenderSH2, RenderingContext};
+use crate::shared::{CameraClearMode, LayerType, RenderSH2, RenderingContext};
 
 /// Cloned references to the shared clustered-light storage buffers.
 #[derive(Clone)]
@@ -359,6 +359,54 @@ pub trait GraphAssetResources: Send + Sync {
 blackboard_slot! {
     /// Blackboard slot for per-view HUD data collected during recording and merged on the main thread.
     pub PerViewHudOutputsSlot => PerViewHudOutputs,
+}
+
+blackboard_slot! {
+    /// Prior target contents needed by an offscreen overlay camera.
+    pub(crate) CameraTargetLoadSlot => CameraTargetLoad,
+}
+
+/// The color attachment is always transient HDR. Depth can be loaded directly
+/// only when the camera renders into the original single-sample depth attachment.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CameraTargetLoad<T = wgpu::Texture> {
+    pub(crate) color_seed: T,
+    pub(crate) depth_seed: Option<T>,
+    pub(crate) depth_load: wgpu::LoadOp<f32>,
+    /// Offset from scratch coordinates into the host render texture, in storage pixels.
+    pub(crate) source_offset: [i32; 2],
+}
+
+impl<T: Clone> CameraTargetLoad<T> {
+    /// A missing plan uses the normal clears. Only host render textures have
+    /// previous camera contents. Main views and one-shot captures use fresh targets.
+    pub(crate) fn plan(
+        write_target: OffscreenWriteTarget,
+        mode: CameraClearMode,
+        (color, depth): (&T, &T),
+        partial_host: Option<(&T, &T, (u32, u32))>,
+        sample_count: u32,
+    ) -> Option<Self> {
+        write_target.host_render_texture_asset_id()?;
+        // A partial viewport's scratch attachments may belong to any previous view.
+        // Read the same host rectangle that receives the result after composition.
+        let (color, depth, (x, y)) = partial_host.unwrap_or((color, depth, (0, 0)));
+        let clear_depth = wgpu::LoadOp::Clear(crate::gpu::MAIN_FORWARD_DEPTH_CLEAR);
+        let (depth_load, depth_seed) = match mode {
+            CameraClearMode::Skybox | CameraClearMode::Color => return None,
+            CameraClearMode::Depth => (clear_depth, None),
+            CameraClearMode::Nothing if partial_host.is_some() || sample_count > 1 => {
+                (clear_depth, Some(depth.clone()))
+            }
+            CameraClearMode::Nothing => (wgpu::LoadOp::Load, None),
+        };
+        Some(Self {
+            color_seed: color.clone(),
+            depth_seed,
+            depth_load,
+            source_offset: [x as i32, y as i32],
+        })
+    }
 }
 
 blackboard_slot! {
@@ -765,8 +813,65 @@ pub struct GraphPassFrame<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameViewClear, OffscreenWriteTarget, RenderTextureSelfSampling, ViewWinding};
+    use super::{
+        CameraTargetLoad, FrameViewClear, OffscreenWriteTarget, RenderTextureSelfSampling,
+        ViewWinding,
+    };
     use crate::shared::{CameraClearMode, CameraState};
+
+    #[test]
+    fn camera_clear_modes_select_color_and_depth_loads() {
+        let plan = |mode, origin: Option<(u32, u32)>, samples| {
+            let target = if origin.is_some() {
+                (&"scratch color", &"scratch depth")
+            } else {
+                (&"host color", &"host depth")
+            };
+            CameraTargetLoad::plan(
+                OffscreenWriteTarget::host_render_texture(42),
+                mode,
+                target,
+                origin.map(|xy| (&"host color", &"host depth", xy)),
+                samples,
+            )
+        };
+        let clear = wgpu::LoadOp::Clear(crate::gpu::MAIN_FORWARD_DEPTH_CLEAR);
+        for origin in [None, Some((0, 0)), Some((40, 72))] {
+            for samples in [1, 4] {
+                assert_eq!(plan(CameraClearMode::Skybox, origin, samples), None);
+                assert_eq!(plan(CameraClearMode::Color, origin, samples), None);
+                let depth = plan(CameraClearMode::Depth, origin, samples).expect("color restore");
+                assert_eq!(depth.color_seed, "host color");
+                assert_eq!(depth.depth_load, clear);
+                assert_eq!(depth.depth_seed, None);
+                let (x, y) = origin.unwrap_or_default();
+                assert_eq!(depth.source_offset, [x as i32, y as i32]);
+
+                let nothing = plan(CameraClearMode::Nothing, origin, samples).expect("overlay");
+                assert_eq!(nothing.color_seed, "host color");
+                assert_eq!(nothing.source_offset, depth.source_offset);
+                if origin.is_none() && samples == 1 {
+                    assert_eq!(nothing.depth_load, wgpu::LoadOp::Load);
+                    assert_eq!(nothing.depth_seed, None);
+                } else {
+                    assert_eq!(nothing.depth_load, clear);
+                    assert_eq!(nothing.depth_seed, Some("host depth"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn main_views_and_one_shot_captures_never_sample_previous_attachments() {
+        for target in [OffscreenWriteTarget::None, OffscreenWriteTarget::Untracked] {
+            for mode in [CameraClearMode::Depth, CameraClearMode::Nothing] {
+                assert_eq!(
+                    CameraTargetLoad::plan(target, mode, (&1, &2), None, 1),
+                    None
+                );
+            }
+        }
+    }
 
     #[test]
     fn offscreen_write_target_separates_projection_and_self_sampling() {

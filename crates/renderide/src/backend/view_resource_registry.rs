@@ -67,8 +67,8 @@ mod tests {
     use crate::scene::RenderSpaceId;
 
     /// Builds a secondary-camera view id for registry tests.
-    fn secondary_view(render_space_id: i32, renderable_index: i32) -> ViewId {
-        ViewId::secondary_camera(RenderSpaceId(render_space_id), renderable_index)
+    fn secondary_view(render_space_id: i32, instance_id: u64) -> ViewId {
+        ViewId::secondary_camera(RenderSpaceId(render_space_id), instance_id)
     }
 
     /// Sync returns views that disappeared from the previous active set.
@@ -90,10 +90,10 @@ mod tests {
     fn repeated_create_and_unload_stays_bounded() {
         let mut registry = ViewResourceRegistry::new();
 
-        for renderable_index in 0..128 {
-            let view = secondary_view(42, renderable_index);
+        for instance_id in 0..128 {
+            let view = secondary_view(42, instance_id);
             let retired = registry.sync_active_views([ViewId::Main, view]);
-            if renderable_index == 0 {
+            if instance_id == 0 {
                 assert!(retired.is_empty());
             } else {
                 assert_eq!(retired.len(), 1);
