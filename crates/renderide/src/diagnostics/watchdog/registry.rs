@@ -1,8 +1,7 @@
 //! Heartbeat slots and the [`Heartbeat`] / [`WatchdogPause`] handles handed to watched threads.
 //!
-//! Pet is a single relaxed atomic store of the calling thread's monotonic offset (~5 ns); pause
-//! is one atomic increment / decrement on a counter the watchdog thread checks before reporting
-//! hitches or hangs.
+//! Each pet publishes the calling thread's monotonic offset. A pause suppresses watchdog
+//! reports until its guard refreshes the deadline and decrements the suspension count.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -73,6 +72,13 @@ impl HeartbeatSlot {
         // u64 nanoseconds wraps after ~584 years of process uptime; ignored.
         self.epoch.elapsed().as_nanos() as u64
     }
+
+    #[inline]
+    fn pet(&self) {
+        // Reserve zero for NEVER_REPORTED even if the clock hasn't advanced since registration.
+        self.last_pet_ns
+            .store(self.now_ns().max(1), Ordering::Release);
+    }
 }
 
 /// Process-wide registry of heartbeat slots, owned by the watchdog and shared with watched
@@ -120,7 +126,7 @@ impl HeartbeatRegistry {
     }
 }
 
-/// Handle returned to a watched thread. Cheap [`Self::pet`] (one relaxed atomic store).
+/// Handle returned to a watched thread. Cheap [`Self::pet`] (one atomic store).
 ///
 /// Heartbeats are not [`Clone`]: each watched thread owns its own handle. To gate a region as a
 /// legitimate long stall, call [`Self::pause`] and hold the resulting [`WatchdogPause`] guard.
@@ -139,10 +145,7 @@ impl Heartbeat {
     /// safe to invoke every frame.
     #[inline]
     pub fn pet(&self) {
-        let now = self.slot.now_ns();
-        // `Release` so the watchdog's `Acquire` load on the same atomic sees a fresh value
-        // ordered after any work the watched thread did before petting.
-        self.slot.last_pet_ns.store(now, Ordering::Release);
+        self.slot.pet();
     }
 
     /// Begin a region in which the watchdog should ignore this slot. Returns a guard whose
@@ -165,6 +168,9 @@ pub struct WatchdogPause {
 
 impl Drop for WatchdogPause {
     fn drop(&mut self) {
+        // Publish a fresh heartbeat before the watchdog can observe an unpaused slot.
+        // Otherwise the first poll after a legitimate long wait can immediately abort.
+        self.slot.pet();
         self.slot.suspend_count.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -245,6 +251,17 @@ mod tests {
     fn make_slot(hitch: Duration, hang: Duration) -> Arc<HeartbeatSlot> {
         let registry = HeartbeatRegistry::new();
         registry.register("test", 0, 0, hitch, hang)
+    }
+
+    impl Heartbeat {
+        /// Exercise a driver tick with a real slot without starting the watchdog thread.
+        pub(crate) fn assert_petted_during(tick: impl FnOnce(&Self)) {
+            let slot = make_slot(Duration::ZERO, Duration::ZERO);
+            slot.last_pet_ns.store(0, Ordering::Release);
+            tick(&Self::from_slot(Arc::clone(&slot)));
+            assert_ne!(slot.last_pet_ns.load(Ordering::Acquire), 0);
+            assert_eq!(slot.suspend_count.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]
@@ -330,6 +347,24 @@ mod tests {
         slot.last_pet_ns.store(1, Ordering::Release);
         let eval = evaluate_slot(&slot, 30 * 1_000_000_000);
         assert_eq!(eval, SlotEvaluation::Quiet);
+    }
+
+    #[test]
+    fn long_wait_restarts_the_hang_deadline_before_resuming() {
+        let mut slot = make_slot(Duration::ZERO, Duration::from_nanos(1));
+        Arc::get_mut(&mut slot).unwrap().epoch -= Duration::from_secs(1);
+        let heartbeat = Heartbeat::from_slot(Arc::clone(&slot));
+        let pause = heartbeat.pause();
+        slot.last_pet_ns.store(0, Ordering::Release);
+        let before_resume = slot.now_ns();
+        drop(pause);
+        let resumed = slot.last_pet_ns.load(Ordering::Acquire);
+        assert!(resumed >= before_resume);
+        assert_eq!(evaluate_slot(&slot, resumed), SlotEvaluation::Quiet);
+        assert!(matches!(
+            evaluate_slot(&slot, resumed + 1),
+            SlotEvaluation::Hang { .. }
+        ));
     }
 
     #[test]

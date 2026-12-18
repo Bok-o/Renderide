@@ -85,6 +85,7 @@ impl GpuLimits {
             supports_float32_filterable: features.contains(wgpu::Features::FLOAT32_FILTERABLE),
             texture_compression_features: features
                 & (wgpu::Features::TEXTURE_COMPRESSION_BC
+                    | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
                     | wgpu::Features::TEXTURE_COMPRESSION_ETC2
                     | wgpu::Features::TEXTURE_COMPRESSION_ASTC),
             max_per_draw_slab_slots,

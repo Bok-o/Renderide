@@ -39,6 +39,33 @@ pub(super) struct MipUploadFormatCtx {
     pub needs_rgba8_decode: bool,
 }
 
+impl MipUploadFormatCtx {
+    /// Mip offsets and lengths use the host format. Narrow float channels only after slicing
+    /// the host payload, so subsequent levels and cubemap faces retain their original offsets.
+    pub(super) fn copy_or_convert_float_pixels(
+        self,
+        src: &[u8],
+    ) -> Result<Vec<u8>, TextureUploadError> {
+        use crate::shared::TextureFormat as Host;
+        use wgpu::TextureFormat as Gpu;
+
+        let channels = match (self.fmt_format, self.wgpu_format) {
+            (Host::RFloat, Gpu::R16Float) => 1,
+            (Host::RGFloat, Gpu::Rg16Float) => 2,
+            (Host::RGBAFloat | Host::ARGBFloat, Gpu::Rgba16Float) => 4,
+            _ => return Ok(src.to_vec()),
+        };
+        if !src.len().is_multiple_of(channels * size_of::<f32>()) {
+            return Err(TextureUploadError::from("incomplete float texture texel"));
+        }
+        let mut dst = Vec::with_capacity(src.len() / 2);
+        for &bytes in src.as_chunks::<4>().0 {
+            dst.extend_from_slice(&half::f16::from_f32(f32::from_le_bytes(bytes)).to_le_bytes());
+        }
+        Ok(dst)
+    }
+}
+
 /// CPU-side bytes for one mip plus the storage-orientation flag.
 ///
 /// The renderer uploads host texture bytes as-is (Unity V=0 bottom). For host-uploaded 2D
@@ -259,7 +286,7 @@ pub(super) fn mip_src_to_upload_pixels(
         }
         Ok(mip_src.to_vec())
     } else {
-        Ok(mip_src.to_vec())
+        ctx.copy_or_convert_float_pixels(mip_src)
     };
     bytes_result.map(MipUploadPixels::host)
 }
@@ -274,6 +301,61 @@ mod tests {
         upload_uses_storage_v_inversion, valid_mip_prefix_len,
     };
     use crate::shared::{SetTexture2DData, TextureFormat};
+
+    #[test]
+    fn float_mips_convert_to_filterable_half_storage_only_when_needed() {
+        let src = [1.0f32, -2.0, 0.5, 4.0].map(f32::to_le_bytes).concat();
+        let expected = [0x3c00u16, 0xc000, 0x3800, 0x4400]
+            .map(u16::to_le_bytes)
+            .concat();
+        for (host, half, float, channels) in [
+            (
+                TextureFormat::RFloat,
+                wgpu::TextureFormat::R16Float,
+                wgpu::TextureFormat::R32Float,
+                1,
+            ),
+            (
+                TextureFormat::RGFloat,
+                wgpu::TextureFormat::Rg16Float,
+                wgpu::TextureFormat::Rg32Float,
+                2,
+            ),
+            (
+                TextureFormat::RGBAFloat,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureFormat::Rgba32Float,
+                4,
+            ),
+            (
+                TextureFormat::ARGBFloat,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureFormat::Rgba32Float,
+                4,
+            ),
+        ] {
+            let convert = |gpu, bytes: &[u8], label| {
+                mip_src_to_upload_pixels(
+                    MipUploadFormatCtx {
+                        asset_id: 1,
+                        fmt_format: host,
+                        wgpu_format: gpu,
+                        needs_rgba8_decode: false,
+                    },
+                    4 / channels,
+                    1,
+                    false,
+                    bytes,
+                    label,
+                )
+            };
+            for label in [MipUploadLabel::texture2d(0), MipUploadLabel::cubemap(3, 0)] {
+                assert_eq!(convert(half, &src, label).unwrap().bytes, expected);
+                assert_eq!(convert(float, &src, label).unwrap().bytes, src);
+                assert!(convert(half, &src[..15], label).is_err());
+            }
+        }
+    }
 
     #[test]
     fn relative_mip_starts_need_no_rebase() {

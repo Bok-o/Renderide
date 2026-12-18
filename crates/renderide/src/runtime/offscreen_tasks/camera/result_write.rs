@@ -1,12 +1,36 @@
 //! Host-format conversion and shared-memory writing for completed camera render tasks.
 
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::shared::CameraRenderTask;
 
+use super::super::MAX_CAPTURE_RESULT_BYTES;
 use super::super::readback::par_fill_zeros;
 use super::{CameraReadbackError, CameraTaskExtent, CameraTaskOutputFormat, RGBA8_BYTES_PER_PIXEL};
 
-const MAX_CAMERA_RESULT_DESCRIPTOR_BYTES: i32 = 256 * 1024 * 1024;
+static ZERO_RESULT_LOG: LogThrottle = LogThrottle::new();
+
+/// Validate the host window both at planning time and immediately before mapping it.
+pub(super) fn validate_camera_result(
+    extent: CameraTaskExtent,
+    output_format: CameraTaskOutputFormat,
+    descriptor_length: i32,
+) -> Result<usize, CameraReadbackError> {
+    let required = output_byte_count(extent, output_format)?;
+    let actual = usize::try_from(descriptor_length).unwrap_or(0);
+    let max = MAX_CAPTURE_RESULT_BYTES as usize;
+    if required > max || actual > max {
+        return Err(CameraReadbackError::ResultTooLarge {
+            required,
+            actual,
+            max,
+        });
+    }
+    if actual < required {
+        return Err(CameraReadbackError::ResultDescriptorTooSmall { required, actual });
+    }
+    Ok(required)
+}
 
 pub(super) fn write_camera_task_result(
     shm: &mut SharedMemoryAccessor,
@@ -16,13 +40,7 @@ pub(super) fn write_camera_task_result(
     rgba: &[u8],
 ) -> Result<(), CameraReadbackError> {
     profiling::scope!("camera_task::shared_memory_write");
-    let required = output_byte_count(extent, output_format)?;
-    if task.result_data.length > MAX_CAMERA_RESULT_DESCRIPTOR_BYTES {
-        return Err(CameraReadbackError::ResultDescriptorTooSmall {
-            required,
-            actual: 0,
-        });
-    }
+    let required = validate_camera_result(extent, output_format, task.result_data.length)?;
     let mut result = Err(CameraReadbackError::SharedMemoryMapFailed);
     let mapped = shm.access_mut_bytes(&task.result_data, |bytes| {
         if bytes.len() < required {
@@ -131,20 +149,11 @@ pub(in crate::runtime) fn zero_camera_render_task_results(
 
 pub(super) fn zero_task_result(shm: &mut SharedMemoryAccessor, task: &CameraRenderTask) -> bool {
     profiling::scope!("camera_task::zero_result");
-    if task.result_data.length > MAX_CAMERA_RESULT_DESCRIPTOR_BYTES {
+    let ok = (1..=MAX_CAPTURE_RESULT_BYTES).contains(&task.result_data.length)
+        && shm.access_mut_bytes(&task.result_data, par_fill_zeros);
+    if !ok && ZERO_RESULT_LOG.should_log(4, 128).is_some() {
         logger::warn!(
-            "CameraRenderTask zero-fill rejected oversized result buffer_id={} offset={} length={} cap={}",
-            task.result_data.buffer_id,
-            task.result_data.offset,
-            task.result_data.length,
-            MAX_CAMERA_RESULT_DESCRIPTOR_BYTES
-        );
-        return false;
-    }
-    let ok = shm.access_mut_bytes(&task.result_data, par_fill_zeros);
-    if !ok {
-        logger::warn!(
-            "CameraRenderTask zero-fill failed for result buffer_id={} offset={} length={}",
+            "CameraRenderTask zero-fill failed for result buffer_id={} offset={} length={} cap={MAX_CAPTURE_RESULT_BYTES}",
             task.result_data.buffer_id,
             task.result_data.offset,
             task.result_data.length

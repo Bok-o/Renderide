@@ -2,8 +2,43 @@
 
 use std::sync::Arc;
 
+use crate::log_throttle::LogThrottle;
+
 use super::super::AssetTransferQueue;
 use super::super::limits::admit_descriptor_payload_len;
+
+static DEFERRED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
+static REJECTED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
+
+pub(super) fn warn_rejected_upload(kind: &str, asset_id: i32, reason: &str) {
+    if let Some(occurrence) = REJECTED_UPLOAD_LOG.should_log(4, 128) {
+        logger::warn!(
+            "{kind} {asset_id}: rejected data upload ({reason}, occurrence {occurrence})"
+        );
+    }
+}
+
+/// Only a retained command can safely leave its host buffer outstanding.
+#[must_use]
+pub(super) enum TextureUploadAdmissionResult<D> {
+    Ready(D),
+    Deferred,
+    Rejected,
+}
+
+impl<D> TextureUploadAdmissionResult<D> {
+    /// A rejected upload has no integration task to release its host buffer.
+    pub(super) fn ready_or_acknowledge(self, acknowledge: impl FnOnce()) -> Option<D> {
+        match self {
+            Self::Ready(data) => Some(data),
+            Self::Deferred => None,
+            Self::Rejected => {
+                acknowledge();
+                None
+            }
+        }
+    }
+}
 
 /// Immutable facts used to classify one texture-family data upload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +47,7 @@ pub(super) struct TextureUploadAdmissionFacts {
     pub(super) payload_len: i32,
     /// Whether the matching format command has been received.
     pub(super) has_format: bool,
-    /// Whether the GPU device and queue are attached.
+    /// Whether the GPU device, queue, submitter and limits are available.
     pub(super) gpu_attached: bool,
     /// Whether the resident GPU texture already exists.
     pub(super) has_resident: bool,
@@ -21,8 +56,8 @@ pub(super) struct TextureUploadAdmissionFacts {
 /// Pure admission decision before any allocation side effects are attempted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TextureUploadAdmissionDecision {
-    /// Empty data commands are ignored.
-    IgnoreEmptyPayload,
+    /// An empty or negative descriptor cannot produce an upload.
+    RejectEmptyPayload,
     /// Data arrived before the format row; retain it until the format arrives.
     DeferMissingFormat,
     /// Retain the command until the GPU device/queue is attached.
@@ -38,8 +73,8 @@ pub(super) enum TextureUploadAdmissionDecision {
 pub(super) enum TextureUploadPostAllocationDecision {
     /// The allocation attempt created the resident texture.
     Ready,
-    /// Retain the command until a resident texture can be created.
-    DeferMissingResident,
+    /// The attached device rejected the stored format. There is no pending allocation.
+    RejectMissingResident,
 }
 
 /// Classifies the first admission phase without mutating queues or pools.
@@ -47,7 +82,7 @@ pub(super) fn plan_texture_upload_admission(
     facts: TextureUploadAdmissionFacts,
 ) -> TextureUploadAdmissionDecision {
     if facts.payload_len <= 0 {
-        return TextureUploadAdmissionDecision::IgnoreEmptyPayload;
+        return TextureUploadAdmissionDecision::RejectEmptyPayload;
     }
     if !facts.has_format {
         return TextureUploadAdmissionDecision::DeferMissingFormat;
@@ -68,7 +103,7 @@ pub(super) fn plan_texture_post_allocation(
     if has_resident_after_allocation {
         return TextureUploadPostAllocationDecision::Ready;
     }
-    TextureUploadPostAllocationDecision::DeferMissingResident
+    TextureUploadPostAllocationDecision::RejectMissingResident
 }
 
 /// Configuration for [`admit_texture_upload_data`].
@@ -97,9 +132,9 @@ pub(super) struct TextureUploadAdmission<
     pub(super) payload_len: i32,
     /// Diagnostic asset family label.
     pub(super) kind: &'static str,
-    /// Name of the format command expected before data arrives.
+    /// Upload command name for deferral diagnostics.
     pub(super) format_command: &'static str,
-    /// Deferred upload command count that emits queue-pressure diagnostics.
+    /// Maximum deferred command count for this texture family.
     pub(super) pending_warn_threshold: usize,
     /// Whether a format row is known for `asset_id`.
     pub(super) has_format: HasFormat,
@@ -109,14 +144,13 @@ pub(super) struct TextureUploadAdmission<
     pub(super) push_pending: PushPending,
     /// Whether the resident GPU texture already exists.
     pub(super) has_resident: HasResident,
-    /// Attempts to allocate missing textures from pending format rows.
+    /// Synchronously creates and inserts residents for all valid format rows. Admission
+    /// checks the row and device limits first, so a miss after this call is terminal for
+    /// the current format generation. Only the pixel upload runs later.
     pub(super) flush_allocations: Flush,
 }
 
-/// Returns `Some(data)` when the texture upload can be enqueued immediately.
-///
-/// Empty payloads are ignored, missing formats are retained with a warning, and uploads are
-/// deferred when the GPU device/queue or resident texture is not ready yet.
+/// Retains only uploads waiting for prerequisites and distinguishes rejection from deferral.
 pub(super) fn admit_texture_upload_data<D, HasFormat, PendingLen, PushPending, HasResident, Flush>(
     admission: TextureUploadAdmission<
         '_,
@@ -127,7 +161,7 @@ pub(super) fn admit_texture_upload_data<D, HasFormat, PendingLen, PushPending, H
         HasResident,
         Flush,
     >,
-) -> Option<D>
+) -> TextureUploadAdmissionResult<D>
 where
     HasFormat: Fn(&AssetTransferQueue, i32) -> bool,
     PendingLen: Fn(&AssetTransferQueue) -> usize,
@@ -150,108 +184,64 @@ where
         flush_allocations,
     } = admission;
     if !admit_descriptor_payload_len(kind, asset_id, payload_len) {
-        return None;
+        return TextureUploadAdmissionResult::Rejected;
     }
 
-    match plan_texture_upload_admission(TextureUploadAdmissionFacts {
+    let decision = plan_texture_upload_admission(TextureUploadAdmissionFacts {
         payload_len,
         has_format: has_format(queue, asset_id),
-        gpu_attached: queue.gpu.is_attached(),
+        gpu_attached: queue.gpu.is_attached() && queue.gpu.gpu_limits.is_some(),
         has_resident: has_resident(queue, asset_id),
-    }) {
-        TextureUploadAdmissionDecision::IgnoreEmptyPayload => None,
-        TextureUploadAdmissionDecision::DeferMissingFormat => {
-            logger::warn!("{kind} {asset_id}: {format_command} before format; deferring upload");
-            if pending_len(queue) >= pending_warn_threshold {
-                logger::warn!(
-                    "{kind} {asset_id}: rejected deferred upload because pending queue reached cap {}",
-                    pending_warn_threshold
-                );
-                return None;
-            }
-            push_pending(queue, data);
-            log_pending_texture_upload_pressure(
-                kind,
-                asset_id,
-                pending_len(queue),
-                pending_warn_threshold,
-                "missing format",
-            );
-            None
+    });
+    let reason = match decision {
+        TextureUploadAdmissionDecision::RejectEmptyPayload => {
+            warn_rejected_upload(kind, asset_id, "empty or negative payload length");
+            return TextureUploadAdmissionResult::Rejected;
         }
-        TextureUploadAdmissionDecision::DeferUntilGpuAttached => {
-            if pending_len(queue) >= pending_warn_threshold {
-                logger::warn!(
-                    "{kind} {asset_id}: rejected deferred upload because pending queue reached cap {}",
-                    pending_warn_threshold
-                );
-                return None;
-            }
-            push_pending(queue, data);
-            log_pending_texture_upload_pressure(
-                kind,
-                asset_id,
-                pending_len(queue),
-                pending_warn_threshold,
-                "gpu not attached",
-            );
-            None
-        }
-        TextureUploadAdmissionDecision::Ready => Some(data),
+        TextureUploadAdmissionDecision::DeferMissingFormat => "missing format",
+        TextureUploadAdmissionDecision::DeferUntilGpuAttached => "GPU not attached",
+        TextureUploadAdmissionDecision::Ready => return TextureUploadAdmissionResult::Ready(data),
         TextureUploadAdmissionDecision::TryAllocateResident => {
-            let device = queue.gpu.gpu_device.clone()?;
-            flush_allocations(queue, &device);
+            if let Some(device) = queue.gpu.gpu_device.clone() {
+                flush_allocations(queue, &device);
+            }
             match plan_texture_post_allocation(has_resident(queue, asset_id)) {
-                TextureUploadPostAllocationDecision::Ready => Some(data),
-                TextureUploadPostAllocationDecision::DeferMissingResident => {
-                    if pending_len(queue) >= pending_warn_threshold {
-                        logger::warn!(
-                            "{kind} {asset_id}: rejected deferred upload because pending queue reached cap {}",
-                            pending_warn_threshold
-                        );
-                        return None;
-                    }
-                    push_pending(queue, data);
-                    log_pending_texture_upload_pressure(
-                        kind,
-                        asset_id,
-                        pending_len(queue),
-                        pending_warn_threshold,
-                        "missing resident texture",
-                    );
-                    None
+                TextureUploadPostAllocationDecision::Ready => {
+                    return TextureUploadAdmissionResult::Ready(data);
+                }
+                TextureUploadPostAllocationDecision::RejectMissingResident => {
+                    warn_rejected_upload(kind, asset_id, "GPU allocation rejected");
+                    return TextureUploadAdmissionResult::Rejected;
                 }
             }
         }
+    };
+    if pending_len(queue) >= pending_warn_threshold {
+        warn_rejected_upload(kind, asset_id, "pending queue full");
+        return TextureUploadAdmissionResult::Rejected;
     }
-}
-
-fn log_pending_texture_upload_pressure(
-    kind: &str,
-    asset_id: i32,
-    pending_len: usize,
-    pending_warn_threshold: usize,
-    reason: &str,
-) {
-    if pending_len == pending_warn_threshold
-        || (pending_len > pending_warn_threshold
-            && pending_len.is_multiple_of(pending_warn_threshold.max(1)))
+    push_pending(queue, data);
+    let pending = pending_len(queue);
+    if (pending == pending_warn_threshold
+        || decision == TextureUploadAdmissionDecision::DeferMissingFormat)
+        && let Some(occurrence) = DEFERRED_UPLOAD_LOG.should_log(4, 128)
     {
         logger::warn!(
-            "{kind} {asset_id}: deferred upload backlog high: pending={} threshold={} reason={reason}",
-            pending_len,
-            pending_warn_threshold
+            "{kind} {asset_id}: deferred {format_command} ({reason}, pending={pending}, occurrence {occurrence})"
         );
     }
+    TextureUploadAdmissionResult::Deferred
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        TextureUploadAdmissionDecision, TextureUploadAdmissionFacts,
-        TextureUploadPostAllocationDecision, plan_texture_post_allocation,
-        plan_texture_upload_admission,
+        AssetTransferQueue, TextureUploadAdmission, TextureUploadAdmissionDecision,
+        TextureUploadAdmissionFacts, TextureUploadAdmissionResult,
+        TextureUploadPostAllocationDecision, admit_texture_upload_data,
+        plan_texture_post_allocation, plan_texture_upload_admission,
     };
+    use crate::backend::asset_transfers::limits::MAX_UPLOAD_PAYLOAD_BYTES;
 
     fn facts() -> TextureUploadAdmissionFacts {
         TextureUploadAdmissionFacts {
@@ -263,13 +253,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_payload_is_ignored() {
+    fn empty_payload_is_rejected() {
         let decision = plan_texture_upload_admission(TextureUploadAdmissionFacts {
             payload_len: 0,
             ..facts()
         });
 
-        assert_eq!(decision, TextureUploadAdmissionDecision::IgnoreEmptyPayload);
+        assert_eq!(decision, TextureUploadAdmissionDecision::RejectEmptyPayload);
     }
 
     #[test]
@@ -297,15 +287,42 @@ mod tests {
     }
 
     #[test]
-    fn gpu_unavailable_upload_is_deferred_when_pending_queue_is_at_threshold() {
-        let decision = plan_texture_upload_admission(TextureUploadAdmissionFacts {
-            gpu_attached: false,
-            ..facts()
-        });
-
+    fn rejected_uploads_acknowledge_once_and_deferred_uploads_keep_the_buffer() {
+        let mut queue = AssetTransferQueue::new();
+        for has_format in [false, true] {
+            for (payload_len, pending, rejected) in [
+                (-1, 0, true),
+                (0, 0, true),
+                (MAX_UPLOAD_PAYLOAD_BYTES + 1, 0, true),
+                (i32::MAX, 0, true),
+                (MAX_UPLOAD_PAYLOAD_BYTES, 0, false),
+                (16, 1, true),
+            ] {
+                let retained = std::cell::Cell::new(pending);
+                let result = admit_texture_upload_data(TextureUploadAdmission {
+                    queue: &mut queue,
+                    data: (),
+                    asset_id: 7,
+                    payload_len,
+                    kind: "texture",
+                    format_command: "SetTexture2DData",
+                    pending_warn_threshold: 1,
+                    has_format: |_, _| has_format,
+                    pending_len: |_| retained.get(),
+                    push_pending: |_, ()| retained.set(retained.get() + 1),
+                    has_resident: |_, _| false,
+                    flush_allocations: |_, _| panic!("no GPU expected"),
+                });
+                let mut acks = 0;
+                assert!(result.ready_or_acknowledge(|| acks += 1).is_none());
+                assert_eq!(acks, i32::from(rejected));
+                assert_eq!(retained.get(), pending + usize::from(!rejected));
+            }
+        }
+        let ready = TextureUploadAdmissionResult::Ready(7);
         assert_eq!(
-            decision,
-            TextureUploadAdmissionDecision::DeferUntilGpuAttached
+            ready.ready_or_acknowledge(|| panic!("premature ack")),
+            Some(7)
         );
     }
 
@@ -323,10 +340,10 @@ mod tests {
     }
 
     #[test]
-    fn post_allocation_defers_until_resident_exists() {
+    fn failed_allocation_with_format_and_gpu_is_terminal() {
         assert_eq!(
             plan_texture_post_allocation(false),
-            TextureUploadPostAllocationDecision::DeferMissingResident
+            TextureUploadPostAllocationDecision::RejectMissingResident
         );
         assert_eq!(
             plan_texture_post_allocation(true),

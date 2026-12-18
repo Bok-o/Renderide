@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use crate::gpu::GpuContext;
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::shared::ReflectionProbeRenderTask;
 use crate::skybox::ibl_cache::{SkyboxIblConvolver, mip_extent};
 
+use super::super::MAX_CAPTURE_RESULT_BYTES;
 use super::super::readback::{AwaitBufferMapError, align_u32_up, align_u64_up, await_buffer_map};
 use super::{
     CUBE_FACE_COUNT, ProbeCubeFace, ProbeMipReadback, ProbeOutputFormat, ProbeReadbackLayout,
@@ -14,7 +16,17 @@ use super::{
 };
 
 const PROBE_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES: i32 = 256 * 1024 * 1024;
+static ZERO_RESULT_LOG: LogThrottle = LogThrottle::new();
+
+fn validate_probe_result_length(actual: i32) -> Result<(), ReflectionProbeBakeError> {
+    if actual > MAX_CAPTURE_RESULT_BYTES {
+        return Err(ReflectionProbeBakeError::ResultDescriptorTooLarge {
+            actual,
+            max: MAX_CAPTURE_RESULT_BYTES,
+        });
+    }
+    Ok(())
+}
 
 impl From<AwaitBufferMapError> for ReflectionProbeBakeError {
     fn from(err: AwaitBufferMapError) -> Self {
@@ -32,6 +44,7 @@ pub(in crate::runtime) fn compute_probe_readback_layout(
     output_format: ProbeOutputFormat,
     max_buffer_size: u64,
 ) -> Result<ProbeReadbackLayout, ReflectionProbeBakeError> {
+    validate_probe_result_length(task.result_data.length)?;
     if task.mip_origins.len() != CUBE_FACE_COUNT {
         return Err(ReflectionProbeBakeError::InvalidMipOriginFaces {
             actual: task.mip_origins.len(),
@@ -244,12 +257,7 @@ pub(in crate::runtime) fn write_probe_task_result(
 ) -> Result<(), ReflectionProbeBakeError> {
     profiling::scope!("reflection_probe_task::shared_memory_write");
     let required = probe_result_required_byte_count(layout)?;
-    if task.result_data.length > MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES {
-        return Err(ReflectionProbeBakeError::ResultDescriptorTooSmall {
-            required,
-            actual: 0,
-        });
-    }
+    validate_probe_result_length(task.result_data.length)?;
     let mut result = Err(ReflectionProbeBakeError::SharedMemoryMapFailed);
     let mapped_shm = shm.access_mut_bytes(&task.result_data, |bytes| {
         if bytes.len() < required {
@@ -419,20 +427,11 @@ pub(in crate::runtime) fn zero_probe_task_result(
     task: &ReflectionProbeRenderTask,
 ) -> bool {
     profiling::scope!("reflection_probe_task::zero_result");
-    if task.result_data.length > MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES {
+    let ok = (1..=MAX_CAPTURE_RESULT_BYTES).contains(&task.result_data.length)
+        && shm.access_mut_bytes(&task.result_data, |bytes| bytes.fill(0));
+    if !ok && ZERO_RESULT_LOG.should_log(4, 128).is_some() {
         logger::warn!(
-            "ReflectionProbeRenderTask zero-fill rejected oversized result buffer_id={} offset={} length={} cap={}",
-            task.result_data.buffer_id,
-            task.result_data.offset,
-            task.result_data.length,
-            MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES
-        );
-        return false;
-    }
-    let ok = shm.access_mut_bytes(&task.result_data, |bytes| bytes.fill(0));
-    if !ok {
-        logger::warn!(
-            "ReflectionProbeRenderTask zero-fill failed for result buffer_id={} offset={} length={}",
+            "ReflectionProbeRenderTask zero-fill failed for result buffer_id={} offset={} length={} cap={MAX_CAPTURE_RESULT_BYTES}",
             task.result_data.buffer_id,
             task.result_data.offset,
             task.result_data.length
@@ -562,6 +561,17 @@ mod tests {
                 mip: 1,
                 origin: -5
             }
+        ));
+    }
+
+    #[test]
+    fn probe_rejects_oversized_result_before_readback_or_target_allocation() {
+        let mut task = task_with_origins(4, false);
+        task.result_data.length = MAX_CAPTURE_RESULT_BYTES + 1;
+        let extent = ProbeTaskExtent::from_task(&task).unwrap();
+        assert!(matches!(
+            compute_probe_readback_layout(&task, extent, ProbeOutputFormat::Rgba8, u64::MAX),
+            Err(ReflectionProbeBakeError::ResultDescriptorTooLarge { .. })
         ));
     }
 
