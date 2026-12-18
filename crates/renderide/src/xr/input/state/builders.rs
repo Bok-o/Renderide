@@ -14,8 +14,10 @@ use super::super::profile::ActiveControllerProfile;
 ///
 /// Bundles everything needed by the profile-specific `openxr_*_controller_state` builders. Each
 /// builder destructures only the subset of fields it uses via [`bind_ctx!`].
+#[derive(Default)]
 pub(super) struct OpenxrHostControllerCtx {
     pub(super) frame: ControllerFrame,
+    pub(super) is_device_active: bool,
     pub(super) is_tracking: bool,
     pub(super) device_id: Option<String>,
     pub(super) device_model: Option<String>,
@@ -87,6 +89,7 @@ fn openxr_touch_class_controller_state(ctx: OpenxrHostControllerCtx) -> VRContro
         ctx,
         [
             frame,
+            is_device_active,
             is_tracking,
             device_id,
             device_model,
@@ -135,7 +138,7 @@ fn openxr_touch_class_controller_state(ctx: OpenxrHostControllerCtx) -> VRContro
         device_model,
         side,
         body_node,
-        is_device_active: true,
+        is_device_active,
         is_tracking,
         position: frame.position,
         rotation: frame.rotation,
@@ -153,6 +156,7 @@ fn openxr_index_controller_state(ctx: OpenxrHostControllerCtx) -> VRControllerSt
         ctx,
         [
             frame,
+            is_device_active,
             is_tracking,
             device_id,
             device_model,
@@ -199,7 +203,7 @@ fn openxr_index_controller_state(ctx: OpenxrHostControllerCtx) -> VRControllerSt
         device_model,
         side,
         body_node,
-        is_device_active: true,
+        is_device_active,
         is_tracking,
         position: frame.position,
         rotation: frame.rotation,
@@ -217,6 +221,7 @@ fn openxr_vive_controller_state(ctx: OpenxrHostControllerCtx) -> VRControllerSta
         ctx,
         [
             frame,
+            is_device_active,
             is_tracking,
             device_id,
             device_model,
@@ -245,7 +250,7 @@ fn openxr_vive_controller_state(ctx: OpenxrHostControllerCtx) -> VRControllerSta
         device_model,
         side,
         body_node,
-        is_device_active: true,
+        is_device_active,
         is_tracking,
         position: frame.position,
         rotation: frame.rotation,
@@ -263,6 +268,7 @@ fn openxr_windows_mr_controller_state(ctx: OpenxrHostControllerCtx) -> VRControl
         ctx,
         [
             frame,
+            is_device_active,
             is_tracking,
             device_id,
             device_model,
@@ -295,7 +301,7 @@ fn openxr_windows_mr_controller_state(ctx: OpenxrHostControllerCtx) -> VRControl
         device_model,
         side,
         body_node,
-        is_device_active: true,
+        is_device_active,
         is_tracking,
         position: frame.position,
         rotation: frame.rotation,

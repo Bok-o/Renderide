@@ -22,13 +22,17 @@ pub(super) struct HostProfileLatch {
 }
 
 impl HostProfileLatch {
-    /// Returns the host profile to emit for this sample, or `None` while the startup profile is
-    /// still settling.
+    /// A missing sample breaks the startup run. Once registered, even an inactive controller
+    /// must keep its original wire type.
     pub(super) fn profile_for_sample(
         &self,
         side: Chirality,
-        profile: ActiveControllerProfile,
+        profile: Option<ActiveControllerProfile>,
     ) -> Option<ActiveControllerProfile> {
+        let Some(profile) = profile else {
+            self.pending_count.store(0, Ordering::Relaxed);
+            return self.latched_profile();
+        };
         if let Some(latched) = self.latched_profile() {
             self.log_divergence_once(side, latched, profile);
             return Some(latched);
@@ -100,7 +104,25 @@ mod tests {
         latch: &HostProfileLatch,
         profile: ActiveControllerProfile,
     ) -> Option<ActiveControllerProfile> {
-        latch.profile_for_sample(Chirality::Left, profile)
+        latch.profile_for_sample(Chirality::Left, Some(profile))
+    }
+
+    #[test]
+    fn missing_samples_break_the_startup_run_but_keep_a_registered_type() {
+        let latch = HostProfileLatch::default();
+        let missing = || latch.profile_for_sample(Chirality::Left, None);
+        for _ in 0..5 {
+            assert_eq!(missing(), None);
+        }
+        let vive = ActiveControllerProfile::Vive;
+        assert_eq!(sample(&latch, vive), None);
+        assert_eq!(sample(&latch, vive), None);
+        assert_eq!(missing(), None);
+        assert_eq!(sample(&latch, vive), None);
+        assert_eq!(sample(&latch, vive), None);
+        assert_eq!(sample(&latch, vive), Some(vive));
+        assert_eq!(missing(), Some(vive));
+        assert_eq!(sample(&latch, ActiveControllerProfile::Index), Some(vive));
     }
 
     #[test]
