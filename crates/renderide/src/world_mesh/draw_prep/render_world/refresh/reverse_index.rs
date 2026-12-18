@@ -4,7 +4,9 @@ use hashbrown::HashMap;
 
 use crate::scene::RenderWorldRendererKind;
 
-use super::super::state::{RenderWorldRendererRef, RenderWorldRendererTemplate, RenderWorldSpace};
+use super::super::state::{
+    RenderWorldRendererRef, RenderWorldRendererTemplate, RenderWorldSpace, push_reverse_indexes,
+};
 
 /// Worker-local reverse indexes produced while refreshing a full renderer table.
 pub(super) type ReverseIndexChunk = (
@@ -25,20 +27,12 @@ pub(super) fn push_reverse_index_chunk(
     record: &RenderWorldRendererTemplate,
 ) {
     let renderer_ref = RenderWorldRendererRef { kind, index };
-    if record.mesh_asset_id >= 0 {
-        chunk
-            .0
-            .entry(record.mesh_asset_id)
-            .or_default()
-            .push(renderer_ref);
-    }
-    if record.node_id >= 0 {
-        chunk
-            .1
-            .entry(record.node_id)
-            .or_default()
-            .push(renderer_ref);
-    }
+    push_reverse_indexes(
+        &mut chunk.0,
+        &mut chunk.1,
+        renderer_ref,
+        record.index_keys(),
+    );
 }
 
 /// Merges worker-local reverse indexes into a render space cache.

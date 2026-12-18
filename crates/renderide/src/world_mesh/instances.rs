@@ -90,7 +90,7 @@ struct MergedGroupedWindowGroup {
 struct SubmissionGroupKey {
     /// Primary render phase for the group.
     phase: WorldMeshPhase,
-    /// Conservative segment split by strict-order barriers inside a phase.
+    /// Segment split by strict-order barriers in the phase's submission sequence.
     order_segment: u32,
     /// Resolved material submission class assigned by forward frame preparation.
     submission_class: u32,
@@ -470,14 +470,20 @@ fn build_submission_plan_rows_into(
         let classification =
             crate::world_mesh::phase_classification::classify_world_mesh_batch(&item.batch_key);
         let phase = classification.phase;
+        // Transparent and grab groups are interleaved by their first draw. A grab must
+        // end the current transparent batch before the scene-color snapshot is taken.
+        let order_phase = match phase {
+            WorldMeshPhase::TransparentGrab => WorldMeshPhase::Transparent,
+            _ => phase,
+        };
+        let segment = &mut order_segments[order_phase.index()];
         let singleton = draw_requires_singleton(item, supports_base_instance);
         rows.push(SubmissionPlanRow {
             phase,
-            order_segment: order_segments[phase.index()],
+            order_segment: *segment,
             singleton,
         });
         if singleton && (classification.strict_order || classification.grab_pass) {
-            let segment = &mut order_segments[phase.index()];
             *segment = segment.saturating_add(1);
         }
     }

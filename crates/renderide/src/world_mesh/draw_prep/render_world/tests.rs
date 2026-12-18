@@ -4,10 +4,14 @@ use super::refresh::refresh_render_world_space;
 use super::snapshot::{SnapshotRebuildSource, SnapshotRendererTable, build_snapshot_rebuild_tasks};
 use super::state::{RenderWorldRendererRef, RenderWorldRendererTemplate};
 use super::*;
+use crate::assets::mesh::GpuMesh;
+use crate::camera::HostCameraFrame;
 use crate::cpu_parallelism::{FrameParallelPolicy, ParallelAdmission};
-use crate::scene::{SceneCacheFlushReport, SceneCoordinator, StaticMeshRenderer};
-use crate::shared::{RenderTransform, ShadowCastMode};
-use crate::world_mesh::culling::MeshCullGeometry;
+use crate::scene::{
+    SceneCacheFlushReport, SceneCoordinator, SkinnedMeshRenderer, StaticMeshRenderer,
+};
+use crate::shared::{MeshUploadData, RenderBoundingBox, RenderTransform, ShadowCastMode};
+use crate::world_mesh::culling::{MeshCullGeometry, WorldMeshCullInput, WorldMeshCullProjParams};
 use crate::world_mesh::draw_prep::prepared_renderables::FramePreparedDraw;
 use glam::{Mat4, Quat, Vec3};
 
@@ -17,6 +21,23 @@ fn identity_transform() -> RenderTransform {
         position: Vec3::ZERO,
         scale: Vec3::ONE,
         rotation: Quat::IDENTITY,
+    }
+}
+
+fn skinned_renderer(root_bone_transform_id: Option<i32>) -> SkinnedMeshRenderer {
+    SkinnedMeshRenderer {
+        base: StaticMeshRenderer {
+            node_id: 0,
+            mesh_asset_id: 7,
+            primary_material_asset_id: Some(1),
+            ..Default::default()
+        },
+        root_bone_transform_id,
+        posed_object_bounds: Some(RenderBoundingBox {
+            center: Vec3::ZERO,
+            extents: Vec3::splat(0.25),
+        }),
+        ..Default::default()
     }
 }
 
@@ -314,6 +335,113 @@ fn transform_roots_expand_to_descendant_renderer_records() {
                 renderable_index: 0,
             })
     );
+}
+
+#[test]
+fn independent_root_bone_motion_refits_skinned_draw_visibility() {
+    let space_id = RenderSpaceId(31);
+    let context = RenderingContext::UserView;
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    let mut mesh = GpuMesh::empty(
+        &device,
+        &MeshUploadData {
+            asset_id: 7,
+            bounds: RenderBoundingBox {
+                center: Vec3::ZERO,
+                extents: Vec3::ONE,
+            },
+            ..Default::default()
+        },
+    );
+    mesh.submeshes.push((0, 3));
+    let mut mesh_pool = MeshPool::default_pool();
+    mesh_pool.insert(mesh);
+    let scene_at = |renderer_x, root_x| {
+        let mut scene = SceneCoordinator::new();
+        let nodes = [renderer_x, root_x].map(|x| RenderTransform {
+            position: Vec3::new(x, 0.0, 0.0),
+            ..identity_transform()
+        });
+        scene.test_seed_space_identity_worlds(space_id, nodes.into(), vec![-1, -1]);
+        scene.test_insert_skinned_mesh_renderers(space_id, vec![skinned_renderer(Some(1))]);
+        scene
+    };
+    let culling = WorldMeshCullInput {
+        proj: WorldMeshCullProjParams {
+            world_proj: Mat4::IDENTITY,
+            overlay_proj: Mat4::IDENTITY,
+            vr_stereo: None,
+        },
+        host_camera: &HostCameraFrame::default(),
+        hi_z: None,
+        hi_z_temporal: None,
+    };
+    let mut world = RenderWorld::new(context);
+    let scene = scene_at(2.0, 4.0);
+    let prepared = world.prepare_for_frame(&scene, &mesh_pool, &HashMap::new(), context);
+    assert_eq!(prepared.len(), 1);
+    assert!(
+        prepared
+            .spatial_run_candidates(&[space_id], &scene, Some(&culling))
+            .runs
+            .is_empty()
+    );
+
+    // Move only the bone into view, then move only the renderer. Bounds stay bone-local.
+    for (node_id, renderer_x) in [(1, 2.0), (0, -2.0)] {
+        let scene = scene_at(renderer_x, 0.0);
+        world.dirty_transform_roots.push(RenderWorldTransformDirty {
+            space_id,
+            root_node_ids: vec![node_id],
+        });
+        let prepared = world.prepare_for_frame(&scene, &mesh_pool, &HashMap::new(), context);
+        assert_eq!(
+            prepared.draws()[0].cull_geometry.and_then(|g| g.world_aabb),
+            Some((Vec3::splat(-0.25), Vec3::splat(0.25)))
+        );
+        let visible = prepared.spatial_run_candidates(&[space_id], &scene, Some(&culling));
+        assert_eq!(visible.runs.len(), 1);
+        let stats = world.maintenance_stats();
+        assert_eq!(stats.bounds_refreshed_renderer_count, 1);
+        assert_eq!(stats.spatial_refit_count, 1);
+        assert_eq!(stats.refreshed_template_count, 0);
+    }
+}
+
+#[test]
+fn skinned_root_reassignment_replaces_only_the_extra_transform_dependency() {
+    let space_id = RenderSpaceId(32);
+    let mut scene = SceneCoordinator::new();
+    scene.test_seed_space_identity_worlds(space_id, vec![identity_transform(); 3], vec![-1; 3]);
+    let context = RenderingContext::UserView;
+    let mut world = RenderWorld::new(context);
+    let mesh_pool = MeshPool::default_pool();
+    let renderer = RenderWorldRendererRef {
+        kind: RenderWorldRendererKind::Skinned,
+        index: 0,
+    };
+    let mut report = SceneApplyReport::default();
+    report
+        .render_world_dirty
+        .renderers
+        .push(RenderWorldRendererDirty {
+            space_id,
+            kind: renderer.kind,
+            renderable_index: renderer.index,
+        });
+    for root in [Some(1), Some(2), None, Some(0), Some(-1)] {
+        scene.test_insert_skinned_mesh_renderers(space_id, vec![skinned_renderer(root)]);
+        world.note_scene_apply_report(&report);
+        world.prepare_for_frame(&scene, &mesh_pool, &HashMap::new(), context);
+        let nodes = &world.spaces[&space_id].node_index;
+        assert_eq!(nodes[&0], [renderer]);
+        if let Some(root_id) = root.filter(|&id| id > 0) {
+            assert_eq!(nodes.len(), 2);
+            assert_eq!(nodes[&root_id], [renderer]);
+        } else {
+            assert_eq!(nodes.len(), 1);
+        }
+    }
 }
 
 #[test]

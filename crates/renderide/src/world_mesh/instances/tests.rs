@@ -24,6 +24,15 @@ fn opaque(mesh: i32, mat: i32, sort: i32, node: i32) -> WorldMeshDrawItem {
     })
 }
 
+fn additive(node: i32) -> WorldMeshDrawItem {
+    let mut item = opaque(7, 1, 0, node);
+    item.batch_key.alpha_blended = true;
+    item.batch_key.blend_mode = MaterialBlendMode::UnityBlend { src: 1, dst: 1 };
+    item.batch_key.transparent_class = TransparentMaterialClass::CommutativeBlend;
+    set_render_queue(&mut item, UNITY_RENDER_QUEUE_TRANSPARENT);
+    item
+}
+
 fn refresh_sort_keys(item: &mut WorldMeshDrawItem) {
     item.batch_key_hash = compute_batch_key_hash(&item.batch_key);
     item.sort_prefix = pack_sort_prefix(
@@ -220,6 +229,37 @@ fn submission_classes_keep_grab_draws_singleton() {
 }
 
 #[test]
+fn submission_classes_batch_additive_draws_only_on_the_same_side_of_a_grab() {
+    let mut glass = opaque(8, 2, 0, 2);
+    glass.batch_key.embedded_uses_scene_color_snapshot = true;
+    glass.batch_key.transparent_class = TransparentMaterialClass::GrabPassFilter;
+    set_render_queue(&mut glass, UNITY_RENDER_QUEUE_TRANSPARENT);
+    let mut draws = [additive(0), additive(1), glass, additive(3), additive(4)];
+    for (depth, item) in draws.iter_mut().rev().enumerate() {
+        item.camera_distance_sq = depth as f32;
+    }
+    sort_draws(&mut draws);
+    let classes = [0, 0, 1, 0, 0];
+    let shader = ShaderPermutation(0);
+    let plan = build_plan_for_shader_with_submission_classes(&draws, &classes, true, shader);
+
+    let post = plan.phase(WorldMeshPhase::Transparent);
+    let grab = plan.phase(WorldMeshPhase::TransparentGrab);
+    assert_eq!(post.len(), 2);
+    assert_eq!(grab.len(), 1);
+    assert_eq!(post[0].instance_range, 0..2);
+    assert_eq!(grab[0].representative_draw_idx, 2);
+    assert_eq!(post[1].representative_draw_idx, 3);
+    assert_eq!(post[1].instance_range, 3..5);
+    assert_eq!(plan.slab_layout, [0, 1, 2, 3, 4]);
+
+    // Split every draw into its own worker chunk to exercise cross-chunk grouping.
+    let rows = build_submission_plan_rows(&draws, true);
+    let parallel = build_plan_from_submission_classes_parallel(&draws, &classes, &rows, shader, 1);
+    assert_eq!(parallel, plan);
+}
+
+#[test]
 fn mirrored_opaque_draws_split_instance_groups() {
     let normal = opaque(7, 1, 0, 0);
     let mut mirrored = opaque(7, 1, 0, 1);
@@ -367,25 +407,7 @@ fn alpha_blended_regular_window_emits_post_skybox_singletons() {
 
 #[test]
 fn commutative_transparent_regular_window_groups_by_mesh() {
-    let mut draws: Vec<_> = (0..3)
-        .map(|n| {
-            let mut item = dummy_world_mesh_draw_item(DummyDrawItemSpec {
-                material_asset_id: 1,
-                property_block: None,
-                skinned: false,
-                sorting_order: 0,
-                mesh_asset_id: 7,
-                node_id: n,
-                slot_index: 0,
-                collect_order: n as usize,
-                alpha_blended: true,
-            });
-            item.batch_key.blend_mode = MaterialBlendMode::UnityBlend { src: 1, dst: 1 };
-            item.batch_key.transparent_class = TransparentMaterialClass::CommutativeBlend;
-            refresh_sort_keys(&mut item);
-            item
-        })
-        .collect();
+    let mut draws: Vec<_> = (0..3).map(additive).collect();
     sort_draws(&mut draws);
 
     let plan = build_plan(&draws, true);
