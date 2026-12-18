@@ -11,7 +11,7 @@ use self::growable_buffer::{
     GrowableBuffer, SKIN_DISPATCH,
 };
 
-pub use self::bind_group_cache::{BlendshapeBindGroupKey, SkinningBindGroupKey, buffer_identity};
+pub use self::bind_group_cache::{BlendshapeBindGroupKey, SkinningBindGroupKey};
 
 /// CPU-reserved cap on the bone palette; the GPU buffer grows when this is exceeded.
 const INITIAL_MAX_BONES: u32 = 256;
@@ -20,13 +20,19 @@ const INITIAL_SKIN_DISPATCH_SLOTS: u64 = 16;
 
 /// Pads to the per-draw slab stride (matches [`crate::mesh_deform::PER_DRAW_UNIFORM_STRIDE`]).
 ///
-/// The device's `min_storage_buffer_offset_alignment` is verified to be `<= 256` in
-/// [`crate::gpu::GpuLimits::try_new`], so this constant satisfies dynamic-offset alignment for
-/// every supported adapter. Use 256 here (not the device alignment) because the slab payload
-/// stride is a fixed CPU/GPU contract, not a per-device value.
+/// Preprocess pipeline creation verifies that the fixed slab stride satisfies the
+/// device's dynamic uniform offset alignment.
 #[inline]
 fn align256(n: u64) -> u64 {
     (n + 255) & !255
+}
+
+/// The palette is bound in full and indexed as a runtime array of complete matrices.
+fn palette_binding_limit(limits: &wgpu::Limits) -> u64 {
+    let bytes = limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size);
+    bytes / BONE_MATRIX_BYTES * BONE_MATRIX_BYTES
 }
 
 /// Scratch storage written each frame before compute dispatches.
@@ -57,9 +63,10 @@ pub struct MeshDeformScratch {
     ///
     /// Cleared (length-only, capacity retained) at the start of each blendshape record call.
     pub scatter_dispatch_targets: Vec<u32>,
-    max_bones: u32,
     /// [`wgpu::Limits::max_buffer_size`]; growth refuses past this cap.
     max_buffer_size: u64,
+    /// The bone palette is always bound in full, unlike the dynamic uniform slabs.
+    max_palette_bytes: u64,
     /// Grow operations observed since the previous diagnostics drain.
     frame_grow_count: u64,
     /// Incremented whenever a scratch GPU buffer is replaced.
@@ -68,24 +75,24 @@ pub struct MeshDeformScratch {
 }
 
 impl MeshDeformScratch {
-    /// Allocates initial scratch buffers on `device`.
-    ///
-    /// `max_buffer_size` must be [`wgpu::Device::limits`].`max_buffer_size` (see [`crate::gpu::GpuLimits::max_buffer_size`]).
-    pub fn new(device: &wgpu::Device, max_buffer_size: u64) -> Self {
+    /// Allocates initial scratch buffers within the effective device limits.
+    pub fn new(device: &wgpu::Device, limits: &wgpu::Limits) -> Self {
+        let max_buffer_size = limits.max_buffer_size;
+        let max_palette_bytes = palette_binding_limit(limits);
         let bone_bytes = u64::from(INITIAL_MAX_BONES) * BONE_MATRIX_BYTES;
         let skin_dispatch_bytes = INITIAL_SKIN_DISPATCH_SLOTS.saturating_mul(256);
         Self {
-            bone_matrices: BONE_MATRICES.create(device, bone_bytes),
+            bone_matrices: BONE_MATRICES.create(device, bone_bytes.min(max_palette_bytes)),
             blendshape_params: BLENDSHAPE_PARAMS.create(device, BLENDSHAPE_PARAMS.min_size),
-            skin_dispatch: SKIN_DISPATCH.create(device, skin_dispatch_bytes),
+            skin_dispatch: SKIN_DISPATCH.create(device, skin_dispatch_bytes.min(max_buffer_size)),
             dummy_vec4_read: DUMMY_VEC4_READ.create(device, DUMMY_VEC4_READ.min_size),
             dummy_vec4_write: DUMMY_VEC4_WRITE.create(device, DUMMY_VEC4_WRITE.min_size),
             bone_palette_bytes: Vec::new(),
             packed_scatter_params: Vec::new(),
             scatter_dispatch_wgs: Vec::new(),
             scatter_dispatch_targets: Vec::new(),
-            max_bones: INITIAL_MAX_BONES,
             max_buffer_size,
+            max_palette_bytes,
             frame_grow_count: 0,
             resource_generation: 0,
             bind_group_caches: BindGroupCaches::default(),
@@ -95,7 +102,22 @@ impl MeshDeformScratch {
     fn note_gpu_buffer_grow(&mut self) {
         self.frame_grow_count = self.frame_grow_count.saturating_add(1);
         self.resource_generation = self.resource_generation.wrapping_add(1);
-        self.bind_group_caches.clear_on_grow();
+        self.bind_group_caches.clear();
+    }
+
+    /// Last mesh-pool mutation observed by these bind groups.
+    pub(crate) fn mesh_generation(&self) -> u64 {
+        self.bind_group_caches.mesh_generation
+    }
+
+    /// Drop bindings for the changed assets, or all bindings when mutation history was lost.
+    pub(crate) fn sync_meshes(&mut self, generation: u64, changed_ids: Option<&[i32]>) {
+        self.bind_group_caches.sync_meshes(generation, changed_ids);
+    }
+
+    /// All deformation outputs are replaced together when the skin arenas grow.
+    pub(crate) fn invalidate_arena_bindings(&mut self) {
+        self.bind_group_caches.clear();
     }
 
     /// Current scratch-resource generation for bind-group cache keys.
@@ -108,35 +130,38 @@ impl MeshDeformScratch {
     #[inline]
     pub fn blendshape_bind_group(
         &self,
-        key: BlendshapeBindGroupKey,
+        key: BlendshapeBindGroupKey<&wgpu::Buffer>,
     ) -> Option<Arc<wgpu::BindGroup>> {
-        self.bind_group_caches.blendshape(key)
+        self.bind_group_caches.blendshape.get(&key).cloned()
     }
 
     /// Inserts a blendshape scatter bind group into the scratch cache.
     #[inline]
     pub fn insert_blendshape_bind_group(
         &mut self,
-        key: BlendshapeBindGroupKey,
+        key: BlendshapeBindGroupKey<wgpu::Buffer>,
         bind_group: Arc<wgpu::BindGroup>,
     ) {
-        self.bind_group_caches.insert_blendshape(key, bind_group);
+        self.bind_group_caches.blendshape.insert(key, bind_group);
     }
 
     /// Looks up a cached skinning bind group.
     #[inline]
-    pub fn skinning_bind_group(&self, key: SkinningBindGroupKey) -> Option<Arc<wgpu::BindGroup>> {
-        self.bind_group_caches.skinning(key)
+    pub fn skinning_bind_group(
+        &self,
+        key: SkinningBindGroupKey<&wgpu::Buffer>,
+    ) -> Option<Arc<wgpu::BindGroup>> {
+        self.bind_group_caches.skinning.get(&key).cloned()
     }
 
     /// Inserts a skinning bind group into the scratch cache.
     #[inline]
     pub fn insert_skinning_bind_group(
         &mut self,
-        key: SkinningBindGroupKey,
+        key: SkinningBindGroupKey<wgpu::Buffer>,
         bind_group: Arc<wgpu::BindGroup>,
     ) {
-        self.bind_group_caches.insert_skinning(key, bind_group);
+        self.bind_group_caches.skinning.insert(key, bind_group);
     }
 
     /// Grows `which` to fit byte range `[0, end_exclusive)` on demand and tracks the growth.
@@ -144,7 +169,7 @@ impl MeshDeformScratch {
     /// Returns `true` when `buf` is now (or already was) large enough. When growth actually happens
     /// the bind-group caches are cleared so stale bind groups referencing the freed buffer are not
     /// reused. Returns `false` (leaving `buf` unchanged) when growth would exceed the device's
-    /// `max_buffer_size`.
+    /// allocation or storage binding size.
     fn ensure_growable_capacity(
         &mut self,
         device: &wgpu::Device,
@@ -152,71 +177,61 @@ impl MeshDeformScratch {
         buf_selector: fn(&mut Self) -> &mut wgpu::Buffer,
         end_exclusive: u64,
     ) -> bool {
-        let max_buffer_size = self.max_buffer_size;
+        let limit = if which.usage.contains(wgpu::BufferUsages::STORAGE) {
+            self.max_palette_bytes
+        } else {
+            self.max_buffer_size
+        };
         let old_size = buf_selector(self).size();
-        let ok = which.ensure(device, buf_selector(self), end_exclusive, max_buffer_size);
+        let ok = which.ensure(device, buf_selector(self), end_exclusive, limit);
         if ok && buf_selector(self).size() > old_size {
             self.note_gpu_buffer_grow();
         }
         ok
     }
 
-    /// Ensures the bone palette buffer fits at least `need_bones` matrices for a single-mesh dispatch.
-    pub fn ensure_bone_capacity(&mut self, device: &wgpu::Device, need_bones: u32) {
-        if need_bones <= self.max_bones {
-            return;
-        }
-        let next = need_bones.next_power_of_two().max(INITIAL_MAX_BONES);
-        let bone_bytes = u64::from(next) * BONE_MATRIX_BYTES;
-        if self.ensure_growable_capacity(
-            device,
-            &BONE_MATRICES,
-            |s| &mut s.bone_matrices,
-            bone_bytes,
-        ) {
-            self.max_bones = next;
-        }
-    }
-
     /// Ensures the bone buffer is large enough for byte range `[0, end_exclusive)`.
-    pub fn ensure_bone_byte_capacity(&mut self, device: &wgpu::Device, end_exclusive: u64) {
+    #[must_use]
+    pub fn ensure_bone_byte_capacity(&mut self, device: &wgpu::Device, end_exclusive: u64) -> bool {
         self.ensure_growable_capacity(
             device,
             &BONE_MATRICES,
             |s| &mut s.bone_matrices,
             end_exclusive,
-        );
+        )
     }
 
     /// Ensures the blendshape params uniform slab can address byte range `[0, end_exclusive)`.
+    #[must_use]
     pub fn ensure_blendshape_param_byte_capacity(
         &mut self,
         device: &wgpu::Device,
         end_exclusive: u64,
-    ) {
+    ) -> bool {
         self.ensure_growable_capacity(
             device,
             &BLENDSHAPE_PARAMS,
             |s| &mut s.blendshape_params,
             end_exclusive,
-        );
+        )
     }
 
     /// Ensures the skin-dispatch uniform slab can address byte range `[0, end_exclusive)`.
     ///
     /// Each skinning dispatch writes a small uniform payload at a 256-byte-aligned cursor; callers advance with
     /// [`advance_slab_cursor`].
+    #[must_use]
     pub fn ensure_skin_dispatch_byte_capacity(
         &mut self,
         device: &wgpu::Device,
         end_exclusive: u64,
-    ) {
+    ) -> bool {
         self.ensure_growable_capacity(
             device,
             &SKIN_DISPATCH,
             |s| &mut s.skin_dispatch,
             end_exclusive,
-        );
+        )
     }
 
     /// Returns and clears the grow count accumulated since the previous diagnostics drain.
@@ -244,5 +259,17 @@ mod tests {
     fn dispatch_cursor_advances_by_256_for_small_payloads() {
         assert_eq!(advance_slab_cursor(0, 32), 256);
         assert_eq!(advance_slab_cursor(256, 48), 512);
+    }
+
+    #[test]
+    fn palette_cap_fits_complete_matrices_under_both_limits() {
+        let mut limits = wgpu::Limits {
+            max_buffer_size: 4096,
+            max_storage_buffer_binding_size: 1023,
+            ..Default::default()
+        };
+        assert_eq!(palette_binding_limit(&limits), 15 * BONE_MATRIX_BYTES);
+        limits.max_buffer_size = 512;
+        assert_eq!(palette_binding_limit(&limits), 512);
     }
 }

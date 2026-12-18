@@ -142,9 +142,11 @@ impl CompiledRenderGraph {
                 views,
                 &mut transient_by_key,
                 &mut command_diagnostics,
-            )?;
-            let (per_view_work_items, prepare_resources_ms) =
-                self.prepare_resources_and_work_items(&mut mv_ctx, views, &upload_batch)?;
+            )
+            .inspect_err(|_| mv_ctx.backend.transient_pool_mut().abort_generation())?;
+            let (per_view_work_items, prepare_resources_ms) = self
+                .prepare_resources_and_work_items(&mut mv_ctx, views, &upload_batch)
+                .inspect_err(|_| mv_ctx.backend.transient_pool_mut().abort_generation())?;
             command_diagnostics.prepare_resources_ms = prepare_resources_ms;
             per_view_work_items
         };
@@ -238,18 +240,20 @@ impl CompiledRenderGraph {
                 retained_resources: per_view_retained_resources,
                 ..
             },
-        ) = self.record_graph_commands(
-            mv_ctx,
-            GraphCommandRecordingInputs {
-                views,
-                frame_global,
-                per_view_work_items,
-                transient_by_key: &mut transient_by_key,
-                upload_batch,
-                plan: recording_plan,
-                command_diagnostics,
-            },
-        )?;
+        ) = self
+            .record_graph_commands(
+                mv_ctx,
+                GraphCommandRecordingInputs {
+                    views,
+                    frame_global,
+                    per_view_work_items,
+                    transient_by_key: &mut transient_by_key,
+                    upload_batch,
+                    plan: recording_plan,
+                    command_diagnostics,
+                },
+            )
+            .inspect_err(|_| mv_ctx.backend.transient_pool_mut().abort_generation())?;
 
         let submit_stats = {
             profiling::scope!("graph::submit_frame_batch");

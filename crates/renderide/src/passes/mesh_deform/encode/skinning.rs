@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use glam::Mat4;
 
+use crate::mesh_deform::advance_slab_cursor;
 use crate::mesh_deform::{Range, SkinCacheEntry, SkinningBindGroupKey};
 use crate::mesh_deform::{SkinningPaletteParams, write_skinning_palette_bytes};
-use crate::mesh_deform::{advance_slab_cursor, buffer_identity};
 use crate::scene::{RenderSpaceId, SceneTransformRead};
 use crate::shared::SkinWeightMode;
 
 use super::super::snapshot::MeshDeformSnapshot;
-use super::{MeshDeformEncodeGpu, MeshDeformRecordStats};
+use super::{MeshDeformEncodeGpu, MeshDeformRecordStats, checked_offset};
 
 const SKIN_DISPATCH_PARAM_BYTES: u64 = 48;
 
@@ -66,8 +66,6 @@ where
 {
     profiling::scope!("mesh_deform::skinning_palette");
     let bone_transform_indices = ctx.bone_transform_indices?;
-    let bone_count_u = ctx.mesh.skinning_bind_matrices.len() as u32;
-    gpu.scratch.ensure_bone_capacity(gpu.device, bone_count_u);
     write_skinning_palette_bytes(
         SkinningPaletteParams {
             scene: ctx.scene,
@@ -135,18 +133,21 @@ pub(super) fn record_skinning_deform(
         skin_weight_limit: skin_weight_limit(ctx.skin_weight_mode),
     });
     let sd_cursor = *ctx.skin_dispatch_cursor;
-    let Some(params_offset) = dynamic_uniform_offset(sd_cursor) else {
+    let Some(params_offset) = checked_offset(sd_cursor, "skinning params") else {
         return stats;
     };
-    gpu.scratch.ensure_skin_dispatch_byte_capacity(
+    if !gpu.scratch.ensure_skin_dispatch_byte_capacity(
         gpu.device,
         sd_cursor.saturating_add(SKIN_DISPATCH_PARAM_BYTES),
-    );
+    ) {
+        return stats;
+    }
     gpu.uploads
         .write_buffer(&gpu.scratch.skin_dispatch, sd_cursor, &skin_params);
 
     let (bind_group, reused) = skinning_bind_group(
         gpu,
+        ctx.mesh.asset_id,
         SkinningPaletteDispatch {
             src_positions: src_for_skin,
             bone_idx: required.bone_idx,
@@ -215,19 +216,19 @@ fn upload_prepared_skinning_palette(
     bone_cursor: u64,
     palette_len: u64,
 ) -> Option<u32> {
-    gpu.scratch
-        .ensure_bone_byte_capacity(gpu.device, bone_cursor.saturating_add(palette_len));
+    let base_bone_e = checked_offset(bone_cursor / 64, "bone palette")?;
+    if !gpu
+        .scratch
+        .ensure_bone_byte_capacity(gpu.device, bone_cursor.saturating_add(palette_len))
+    {
+        return None;
+    }
     gpu.uploads.write_buffer(
         &gpu.scratch.bone_matrices,
         bone_cursor,
         gpu.scratch.bone_palette_bytes.as_slice(),
     );
-    let base_bone_e = bone_cursor.checked_div(64)?;
-    let base_bone_e = u32::try_from(base_bone_e).ok();
-    if base_bone_e.is_none() {
-        logger::warn!("mesh deform: bone palette offset exceeded skinning shader range");
-    }
-    base_bone_e
+    Some(base_bone_e)
 }
 
 struct TangentSkinDispatch<'a> {
@@ -294,6 +295,7 @@ struct SkinningPaletteDispatch<'a> {
 /// Builds or reuses a skinning bind group.
 fn skinning_bind_group(
     gpu: &mut MeshDeformEncodeGpu<'_>,
+    mesh_asset_id: i32,
     dispatch: SkinningPaletteDispatch<'_>,
 ) -> (Arc<wgpu::BindGroup>, bool) {
     let src_tangent = dispatch.src_tangent.unwrap_or(&gpu.scratch.dummy_vec4_read);
@@ -301,17 +303,20 @@ fn skinning_bind_group(
         .dst_tangent
         .unwrap_or(&gpu.scratch.dummy_vec4_write);
     let key = SkinningBindGroupKey {
+        mesh_asset_id,
         scratch_generation: gpu.scratch.resource_generation(),
-        src_positions: buffer_identity(dispatch.src_positions),
-        bone_indices: buffer_identity(dispatch.bone_idx),
-        bone_weights: buffer_identity(dispatch.bone_wt),
-        bone_influence_offsets: buffer_identity(dispatch.bone_influence_offsets),
-        bone_influences: buffer_identity(dispatch.bone_influences),
-        dst_positions: buffer_identity(dispatch.dst_pos),
-        src_normals: buffer_identity(dispatch.src_n),
-        dst_normals: buffer_identity(dispatch.dst_n),
-        src_tangents: buffer_identity(src_tangent),
-        dst_tangents: buffer_identity(dst_tangent),
+        buffers: [
+            dispatch.src_positions,
+            dispatch.bone_idx,
+            dispatch.bone_wt,
+            dispatch.dst_pos,
+            dispatch.src_n,
+            dispatch.dst_n,
+            src_tangent,
+            dst_tangent,
+            dispatch.bone_influence_offsets,
+            dispatch.bone_influences,
+        ],
     };
     if let Some(bind_group) = gpu.scratch.skinning_bind_group(key) {
         return (bind_group, true);
@@ -380,16 +385,8 @@ fn skinning_bind_group(
     };
     crate::profiling::note_resource_churn!(BindGroup, "mesh_deform::skinning_bind_group");
     gpu.scratch
-        .insert_skinning_bind_group(key, Arc::clone(&bind_group));
+        .insert_skinning_bind_group(key.into_owned(), Arc::clone(&bind_group));
     (bind_group, false)
-}
-
-fn dynamic_uniform_offset(offset: u64) -> Option<u32> {
-    let offset = u32::try_from(offset).ok();
-    if offset.is_none() {
-        logger::warn!("mesh deform: skinning param offset exceeded WebGPU dynamic-offset range");
-    }
-    offset
 }
 
 /// Dispatches all queued skinning jobs in a single compute pass.

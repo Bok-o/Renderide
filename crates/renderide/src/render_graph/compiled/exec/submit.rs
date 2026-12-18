@@ -291,7 +291,8 @@ impl CompiledRenderGraph {
                 target_is_swapchain,
                 backbuffer_view_holder.as_ref(),
             )
-        }?;
+        }
+        .inspect_err(|_| mv_ctx.backend.transient_pool_mut().abort_generation())?;
 
         let upload = drain_upload_for_submit(mv_ctx, upload_batch, queue_ref);
         mv_ctx.backend.record_frame_upload_stats(upload.stats);

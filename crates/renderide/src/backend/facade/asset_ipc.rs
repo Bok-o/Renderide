@@ -20,6 +20,12 @@ use crate::backend::asset_transfers as asset_uploads;
 use super::RenderBackend;
 
 impl RenderBackend {
+    /// Include generated meshes, whose owners can retire them outside the task drain.
+    fn sync_deform_meshes(&mut self) {
+        self.frame_services
+            .sync_deform_meshes(self.asset_transfers.mesh_pool());
+    }
+
     /// Cooperative asset integration for queued main, render, upload, and particle work.
     pub fn drain_asset_tasks(
         &mut self,
@@ -29,7 +35,7 @@ impl RenderBackend {
         particle_deadline: std::time::Instant,
         queue_access_mode: crate::gpu::GpuQueueAccessMode,
     ) -> AssetIntegrationDrainSummary {
-        asset_uploads::drain_asset_tasks(
+        let summary = asset_uploads::drain_asset_tasks(
             &mut self.asset_transfers,
             &mut self.materials,
             shm,
@@ -37,7 +43,9 @@ impl RenderBackend {
             normal_deadline,
             particle_deadline,
             queue_access_mode,
-        )
+        );
+        self.sync_deform_meshes();
+        summary
     }
 
     /// Whether upload or material work is queued or deferred on missing prerequisites.
@@ -234,6 +242,7 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::on_point_render_buffer_unload(&mut self.asset_transfers, u, ipc);
+        self.sync_deform_meshes();
     }
 
     /// Handle [`TrailRenderBufferUpload`](crate::shared::TrailRenderBufferUpload).
@@ -252,6 +261,7 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::on_trail_render_buffer_unload(&mut self.asset_transfers, u, ipc);
+        self.sync_deform_meshes();
     }
 
     /// Handle [`GaussianSplatConfig`](crate::shared::GaussianSplatConfig).
@@ -316,11 +326,14 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::try_process_mesh_upload(&mut self.asset_transfers, data, shm, ipc);
+        // Empty uploads can replace a mesh immediately, before the next task drain.
+        self.sync_deform_meshes();
     }
 
     /// Remove a mesh from the pool.
     pub fn on_mesh_unload(&mut self, u: MeshUnload) {
         asset_uploads::on_mesh_unload(&mut self.asset_transfers, u);
+        self.sync_deform_meshes();
     }
 
     /// Drain pending material batches using the given shared memory and IPC.

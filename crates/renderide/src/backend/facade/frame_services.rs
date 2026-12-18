@@ -44,14 +44,18 @@ impl BackendFrameServices {
         queue: &wgpu::Queue,
         gpu_limits: Arc<GpuLimits>,
     ) -> Result<(), FrameGpuBindingsError> {
-        let max_buffer_size = gpu_limits.max_buffer_size();
-        self.mesh_deform_scratch = Some(MeshDeformScratch::new(device, max_buffer_size));
-        self.frame_resources.attach(device, queue, gpu_limits)?;
-        self.skin_cache = Some(GpuSkinCache::new(device, max_buffer_size));
-        match MeshPreprocessPipelines::new(device) {
-            Ok(pipelines) => self.mesh_preprocess = Some(pipelines),
+        self.frame_resources
+            .attach(device, queue, Arc::clone(&gpu_limits))?;
+        match MeshPreprocessPipelines::new(device, &gpu_limits.wgpu) {
+            Ok(pipelines) => {
+                self.mesh_deform_scratch = Some(MeshDeformScratch::new(device, &gpu_limits.wgpu));
+                self.skin_cache = Some(GpuSkinCache::new(device, &gpu_limits.wgpu));
+                self.mesh_preprocess = Some(pipelines);
+            }
             Err(error) => {
-                logger::warn!("mesh preprocess compute pipelines not created: {error}");
+                logger::warn!("GPU mesh deformation disabled, drawing undeformed meshes: {error}");
+                self.mesh_deform_scratch = None;
+                self.skin_cache = None;
                 self.mesh_preprocess = None;
             }
         }
@@ -64,6 +68,13 @@ impl BackendFrameServices {
         self.frame_resources.reset_light_prep_for_tick();
         if let Some(cache) = self.skin_cache.as_mut() {
             cache.advance_frame();
+        }
+    }
+
+    /// Release compute bind groups as soon as a mesh upload or unload retires their inputs.
+    pub(super) fn sync_deform_meshes(&mut self, pool: &crate::gpu_pools::MeshPool) {
+        if let Some(scratch) = &mut self.mesh_deform_scratch {
+            pool.sync_deform_bindings(scratch);
         }
     }
 

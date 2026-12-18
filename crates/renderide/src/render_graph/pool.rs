@@ -18,15 +18,22 @@ pub use policy::{BufferKey, TextureKey};
 use leases::{buffer_lease_from_entry, saturating_usize, texture_lease_from_entry};
 use validate::validate_texture_key;
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 
 use crate::gpu_resource::{CacheCounters, CacheStats, TextureViewCache};
 use std::sync::Arc;
 
 use policy::{
     BufferKind, BufferSlotValue, PoolKind, TextureKind, TextureSlotValue, create_buffer,
-    create_texture_and_view,
+    create_texture_and_view, texture_key_dims,
 };
+
+/// Only released textures count against this limit. Pending submits still own their leases.
+const FREE_TEXTURE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// Allow a gap between renders of the same size (offscreen cameras and probes can run less often
+/// than every graph execution) without retaining an entire resize history; the byte budget
+/// bounds what a burst of resizes can keep alive inside this window.
+const UNUSED_EXTENT_MAX_AGE: u64 = 30;
 
 /// Failure to build a [`PooledTextureLease`] or [`PooledBufferLease`] from pool entries.
 #[derive(Debug, thiserror::Error)]
@@ -125,17 +132,25 @@ struct Entry<P: PoolKind> {
     key: P::Key,
     value: P::Value,
     last_used_generation: u64,
+    state: SlotState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SlotState {
+    Leased,
+    Free,
+    Vacant,
 }
 
 /// Generic LRU + free-list pool keyed by `P::Key` over values of type `P::Value`.
 ///
-/// On [`Self::acquire`] the pool prefers an existing free entry whose key matches; on a miss it
-/// pushes a new entry built by the caller. [`Self::gc`] drops cached values for entries that
-/// have been inactive for more than `max_age` generations.
+/// A free slot retains the resource for an exact-key hit. A vacant slot can be reassigned
+/// to any key without moving entries that are still leased by pending submissions.
 #[derive(Debug)]
 struct Pool<P: PoolKind> {
     entries: Vec<Entry<P>>,
     free: HashMap<P::Key, Vec<usize>>,
+    vacant: Vec<usize>,
     counters: CacheCounters,
 }
 
@@ -144,95 +159,85 @@ impl<P: PoolKind> Default for Pool<P> {
         Self {
             entries: Vec::new(),
             free: HashMap::new(),
+            vacant: Vec::new(),
             counters: CacheCounters::default(),
         }
     }
 }
 
 impl<P: PoolKind> Pool<P> {
-    /// Returns an entry id for `key`, reusing a free slot when one matches and is fresh enough.
-    /// `refresh_if_stale` is called on a hit so the caller can re-attach GPU resources that the
-    /// last GC tick dropped or that no longer match the desired allocation parameters.
-    /// `create_value` is called on a miss to populate a fresh slot.
+    /// Refreshing a cleared slot in place preserves its resource generation across reuse.
     fn acquire(
         &mut self,
         key: P::Key,
         generation: u64,
-        mut refresh_if_stale: impl FnMut(&mut P::Value),
-        create_value: impl FnOnce() -> P::Value,
+        refresh_if_stale: impl FnOnce(&mut P::Value),
     ) -> usize {
-        if let Some(list) = self.free.get_mut(&key)
-            && let Some(id) = list.pop()
-        {
+        let id = if let Some(id) = self.free.get_mut(&key).and_then(Vec::pop) {
             self.counters.note_hit();
-            self.entries[id].last_used_generation = generation;
-            refresh_if_stale(&mut self.entries[id].value);
-            return id;
-        }
-        let id = self.entries.len();
-        self.entries.push(Entry {
-            key,
-            value: create_value(),
-            last_used_generation: generation,
-        });
-        self.counters.note_miss();
-        self.counters.note_insertion();
+            id
+        } else {
+            self.counters.note_miss();
+            self.counters.note_insertion();
+            self.vacant.pop().unwrap_or_else(|| {
+                let id = self.entries.len();
+                self.entries.push(Entry {
+                    key,
+                    value: P::Value::default(),
+                    last_used_generation: generation,
+                    state: SlotState::Vacant,
+                });
+                id
+            })
+        };
+        let entry = &mut self.entries[id];
+        entry.key = key;
+        entry.state = SlotState::Leased;
+        entry.last_used_generation = generation;
+        refresh_if_stale(&mut entry.value);
         id
     }
 
     /// Acquires an id without touching the cached value (key-only acquisition for tests / dry runs).
     #[cfg(test)]
     fn acquire_key_only(&mut self, key: P::Key, generation: u64) -> usize {
-        self.acquire(key, generation, |_| {}, P::Value::default)
+        self.acquire(key, generation, |_| {})
     }
 
     /// Returns `id` to the matching-key free list.
     fn release(&mut self, id: usize) {
-        if let Some(entry) = self.entries.get(id) {
+        if let Some(entry) = self.entries.get_mut(id)
+            && entry.state == SlotState::Leased
+        {
+            entry.state = SlotState::Free;
             self.free.entry(entry.key).or_default().push(id);
         }
     }
 
-    /// Drops cached values for entries that have not been touched within `max_age` generations.
-    fn gc(
-        &mut self,
-        current_generation: u64,
-        max_age: u64,
-        mut clear_value: impl FnMut(&mut P::Value),
-    ) {
-        let alive: Vec<bool> = self
-            .entries
-            .iter()
-            .map(|e| current_generation.saturating_sub(e.last_used_generation) <= max_age)
-            .collect();
-        for list in self.free.values_mut() {
-            list.retain(|&id| alive.get(id).copied().unwrap_or(false));
-        }
-        for (idx, &is_alive) in alive.iter().enumerate() {
-            if !is_alive && let Some(entry) = self.entries.get_mut(idx) {
-                clear_value(&mut entry.value);
+    fn release_generation(&mut self, generation: u64) {
+        for id in 0..self.entries.len() {
+            if self.entries[id].last_used_generation == generation {
+                self.release(id);
             }
         }
     }
 
-    /// Drops cached values for free-list entries whose key matches `pred`.
-    fn evict_keys_where(
-        &mut self,
-        mut pred: impl FnMut(&P::Key) -> bool,
-        mut clear_value: impl FnMut(&mut P::Value),
-    ) {
-        let keys: Vec<P::Key> = self.free.keys().copied().filter(|k| pred(k)).collect();
-        for key in keys {
-            let Some(ids) = self.free.remove(&key) else {
-                continue;
-            };
-            for id in ids {
-                if let Some(entry) = self.entries.get_mut(id) {
-                    self.counters.note_eviction();
-                    clear_value(&mut entry.value);
-                }
-            }
+    /// Retires only returned slots. Prune the free lists after the eviction batch.
+    fn retire(&mut self, id: usize, clear_value: impl FnOnce(&mut P::Value)) {
+        let entry = &mut self.entries[id];
+        if entry.state == SlotState::Free {
+            clear_value(&mut entry.value);
+            entry.state = SlotState::Vacant;
+            self.vacant.push(id);
+            self.counters.note_eviction();
         }
+    }
+
+    fn prune_free_lists(&mut self) {
+        self.free.retain(|_, ids| {
+            ids.retain(|&id| self.entries[id].state == SlotState::Free);
+            !ids.is_empty()
+        });
     }
 
     /// Counts entries whose value satisfies `is_present`.
@@ -252,7 +257,10 @@ pub struct TransientPool {
     textures: Pool<TextureKind>,
     buffers: Pool<BufferKind>,
     lru_gen: u64,
-    metrics: TransientPoolMetrics,
+    /// Resolved width, height and layer count (or volume depth) across all views.
+    requested_extents: HashSet<(u32, u32, u32)>,
+    /// Reusable LRU candidates (generation, slot id, bytes).
+    free_textures: Vec<(u64, usize, u64)>,
 }
 
 impl TransientPool {
@@ -264,12 +272,36 @@ impl TransientPool {
     /// Marks a new frame/generation.
     pub fn begin_generation(&mut self) {
         self.lru_gen = self.lru_gen.saturating_add(1);
+        self.requested_extents.clear();
+    }
+
+    /// A pre-submit error may leave only a partially resolved graph, with no release token.
+    pub(super) fn abort_generation(&mut self) {
+        self.textures.release_generation(self.lru_gen);
+        self.buffers.release_generation(self.lru_gen);
+        self.gc_tick(120);
     }
 
     /// Acquires a texture entry id for `key`, reusing a matching free entry when available.
     #[cfg(test)]
     pub fn acquire_texture(&mut self, key: TextureKey) -> usize {
-        self.textures.acquire_key_only(key, self.lru_gen)
+        self.acquire_texture_slot(key, |_| {})
+    }
+
+    fn acquire_texture_slot(
+        &mut self,
+        key: TextureKey,
+        attach: impl FnOnce(&mut TextureSlotValue),
+    ) -> usize {
+        self.requested_extents.insert(texture_key_dims(key));
+        self.textures.acquire(key, self.lru_gen, |slot| {
+            if slot.estimated_bytes == 0 {
+                slot.estimated_bytes = key.estimated_bytes();
+            }
+            if slot.texture.is_none() {
+                attach(slot);
+            }
+        })
     }
 
     /// Acquires a real GPU texture entry for `key`, allocating on a miss.
@@ -282,22 +314,10 @@ impl TransientPool {
         usage: wgpu::TextureUsages,
     ) -> Result<PooledTextureLease, TransientPoolError> {
         validate_texture_key(limits, key, label, usage)?;
-        let id = self.textures.acquire(
-            key,
-            self.lru_gen,
-            |slot| {
-                if slot.texture.is_none() {
-                    let (texture, view) = create_texture_and_view(device, key, label, usage);
-                    slot.attach(texture, view);
-                }
-            },
-            || {
-                let (texture, view) = create_texture_and_view(device, key, label, usage);
-                let mut slot = TextureSlotValue::default();
-                slot.attach(texture, view);
-                slot
-            },
-        );
+        let id = self.acquire_texture_slot(key, |slot| {
+            let (texture, view) = create_texture_and_view(device, key, label, usage);
+            slot.attach(texture, view);
+        });
         texture_lease_from_entry(id, self.textures.value(id))
     }
 
@@ -329,20 +349,12 @@ impl TransientPool {
                 max: limits.max_buffer_size(),
             });
         }
-        let id = self.buffers.acquire(
-            key,
-            self.lru_gen,
-            |slot| {
-                if slot.buffer.is_none() || slot.size != size {
-                    slot.buffer = Some(create_buffer(device, label, usage, size));
-                    slot.size = size;
-                }
-            },
-            || BufferSlotValue {
-                buffer: Some(create_buffer(device, label, usage, size)),
-                size,
-            },
-        );
+        let id = self.buffers.acquire(key, self.lru_gen, |slot| {
+            if slot.buffer.is_none() || slot.size != size {
+                slot.buffer = Some(create_buffer(device, label, usage, size));
+                slot.size = size;
+            }
+        });
         buffer_lease_from_entry(id, self.buffers.value(id))
     }
 
@@ -351,25 +363,65 @@ impl TransientPool {
         self.buffers.release(id);
     }
 
-    /// Releases entries that have not been used for more than `max_age` generations.
+    /// Reclaims stale free resources, then enforces the byte budget on the remaining textures.
     pub fn gc_tick(&mut self, max_age: u64) {
-        let current = self.lru_gen;
-        self.textures.gc(current, max_age, TextureSlotValue::clear);
-        self.buffers.gc(current, max_age, BufferSlotValue::clear);
-        self.refresh_retained_counts();
+        self.gc_textures(max_age, FREE_TEXTURE_BUDGET_BYTES);
+        for id in 0..self.buffers.entries.len() {
+            let entry = &self.buffers.entries[id];
+            if self.lru_gen.saturating_sub(entry.last_used_generation) > max_age {
+                self.buffers.retire(id, BufferSlotValue::clear);
+            }
+        }
+        self.buffers.prune_free_lists();
+    }
+
+    fn gc_textures(&mut self, max_age: u64, budget: u64) {
+        self.free_textures.clear();
+        let mut total = 0u64;
+        for id in 0..self.textures.entries.len() {
+            let entry = &self.textures.entries[id];
+            if entry.state != SlotState::Free {
+                continue;
+            }
+            let age = self.lru_gen.saturating_sub(entry.last_used_generation);
+            if age > max_age
+                || (age > UNUSED_EXTENT_MAX_AGE
+                    && !self
+                        .requested_extents
+                        .contains(&texture_key_dims(entry.key)))
+            {
+                self.textures.retire(id, TextureSlotValue::clear);
+                continue;
+            }
+            let bytes = entry.value.estimated_bytes;
+            total = total.saturating_add(bytes);
+            self.free_textures
+                .push((entry.last_used_generation, id, bytes));
+        }
+        if total > budget {
+            self.free_textures.sort_unstable();
+            let mut remaining = budget;
+            for &(_, id, bytes) in self.free_textures.iter().rev() {
+                if bytes <= remaining {
+                    remaining -= bytes;
+                } else {
+                    self.textures.retire(id, TextureSlotValue::clear);
+                }
+            }
+        }
+        self.textures.prune_free_lists();
     }
 
     /// Drops GPU resources for free-list entries whose [`TextureKey`] matches `pred` (e.g. stale MSAA
     /// sample counts after [`crate::gpu::GpuContext::swapchain_msaa_effective`] changes).
-    pub fn evict_texture_keys_where(&mut self, pred: impl FnMut(&TextureKey) -> bool) {
-        self.textures
-            .evict_keys_where(pred, TextureSlotValue::clear);
-        self.refresh_retained_counts();
-    }
-
-    fn refresh_retained_counts(&mut self) {
-        self.metrics.retained_textures = self.textures.retained_count(TextureSlotValue::is_present);
-        self.metrics.retained_buffers = self.buffers.retained_count(BufferSlotValue::is_present);
+    pub fn evict_texture_keys_where(&mut self, mut pred: impl FnMut(&TextureKey) -> bool) {
+        for id in 0..self.textures.entries.len() {
+            let entry = &self.textures.entries[id];
+            if entry.state == SlotState::Free && pred(&entry.key) {
+                self.textures.retire(id, TextureSlotValue::clear);
+            }
+        }
+        self.textures.prune_free_lists();
     }
 
     /// Returns current metrics.
