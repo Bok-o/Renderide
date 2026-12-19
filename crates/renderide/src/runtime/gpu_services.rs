@@ -64,6 +64,7 @@ impl RendererRuntime {
         let mapped_buffer_recovery = gpu.begin_mapped_buffer_recovery_frame();
         if let Some(generation) = mapped_buffer_recovery.oom_generation {
             self.backend.recover_from_oom(gpu.device(), generation);
+            gpu.mapped_buffer_health().finish_oom_recovery(generation);
         }
         if mapped_buffer_recovery.invalidated {
             self.backend.reset_mapped_buffer_recovery_state(

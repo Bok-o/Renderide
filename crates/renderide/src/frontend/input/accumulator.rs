@@ -48,6 +48,8 @@ pub struct WindowInputAccumulator {
     pub mouse_active: bool,
     pub(crate) cursor_captured: bool,
     pub(crate) absolute_fallback: bool,
+    pub(crate) relative_seen: bool,
+    pub(crate) fallback_delta: Vec2,
     pub(crate) preedit: Option<String>,
     /// Whether winit reports keyboard focus for the renderer window.
     pub window_focused: bool,
@@ -83,6 +85,8 @@ impl Default for WindowInputAccumulator {
             mouse_active: false,
             cursor_captured: false,
             absolute_fallback: false,
+            relative_seen: false,
+            fallback_delta: Vec2::ZERO,
             preedit: None,
             window_focused: false,
             held_keys: Vec::new(),
@@ -137,11 +141,20 @@ impl WindowInputAccumulator {
         if !focused {
             self.clear_stuck_keyboard_on_focus_lost();
             self.preedit = None;
+            self.relative_seen = false;
             self.end_pointer_input();
         }
     }
 
-    pub(crate) fn end_pointer_input(&mut self) {
+    pub(crate) fn dragging(&self) -> bool {
+        self.left_held
+            || self.right_held
+            || self.middle_held
+            || self.button4_held
+            || self.button5_held
+    }
+
+    fn end_pointer_input(&mut self) {
         self.mouse_active = false;
         self.left_held = false;
         self.right_held = false;
@@ -149,6 +162,7 @@ impl WindowInputAccumulator {
         self.button4_held = false;
         self.button5_held = false;
         self.mouse_delta = Vec2::ZERO;
+        self.fallback_delta = Vec2::ZERO;
         self.scroll_delta = Vec2::ZERO;
         self.hud_scroll_delta = Vec2::ZERO;
     }
@@ -158,7 +172,7 @@ impl WindowInputAccumulator {
         self.set_cursor_from_physical(position, scale);
         if self.absolute_fallback && self.mouse_active && self.window_focused {
             let delta = self.window_position - previous;
-            self.mouse_delta += Vec2::new(delta.x, -delta.y);
+            self.fallback_delta += Vec2::new(delta.x, -delta.y);
         }
     }
 

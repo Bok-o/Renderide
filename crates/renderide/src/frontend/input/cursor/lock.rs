@@ -22,6 +22,7 @@ const CONFINED_RECENTER_DRIFT_PX: f32 = 96.0;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CursorOutputTracking {
     pub(crate) wayland: bool,
+    pub(crate) awaiting_relative: bool,
     ime_position: Option<Vec2>,
     last_lock_cursor: bool,
     last_lock_position: Option<IVec2>,
@@ -221,6 +222,9 @@ pub fn apply_per_frame_cursor_lock_when_locked(
     lock_cursor_position: Option<IVec2>,
     track: &CursorOutputTracking,
 ) -> Result<(), RequestError> {
+    if acc.absolute_fallback {
+        return Ok(());
+    }
     let sf = window.scale_factor();
     acc.sync_window_resolution_logical(window);
     let target = lock_cursor_position_or_center(lock_cursor_position, window);
@@ -299,14 +303,28 @@ fn apply_cursor_output_state(
         }
         return Ok(());
     }
-    if !lock_state_changed(state, track) {
+    let promote = track.wayland
+        && state.lock_cursor
+        && acc.relative_seen
+        && track.active_grab_mode == Some(CursorGrabMode::Confined)
+        && track.awaiting_relative;
+    if !promote && !lock_state_changed(state, track) {
         return Ok(());
     }
 
     if state.lock_cursor {
         let target = lock_cursor_position_or_center(state.lock_cursor_position, window);
         // A Wayland cursor-position hint cannot recenter a confined pointer.
-        let activation = if track.wayland {
+        // Locked can suppress absolute events even without a relative-pointer manager.
+        track.awaiting_relative = track.wayland && !acc.relative_seen;
+        let activation = if track.awaiting_relative {
+            window
+                .set_cursor_grab_mode(CursorGrabMode::Confined)
+                .map(|()| CursorGrabActivation {
+                    mode: CursorGrabMode::Confined,
+                    can_warp: false,
+                })
+        } else if track.wayland {
             apply_cursor_grab(window, grab_preference(None)).map(|mode| CursorGrabActivation {
                 mode,
                 can_warp: false,
@@ -341,9 +359,11 @@ fn apply_cursor_output_state(
             );
         });
         acc.cursor_captured = true;
-        acc.absolute_fallback = false;
+        acc.absolute_fallback = track.awaiting_relative;
         window.set_cursor_visible_mode(false);
-        sync_accumulator_to_cursor_anchor(window, acc, target);
+        if !acc.absolute_fallback {
+            sync_accumulator_to_cursor_anchor(window, acc, target);
+        }
         track.active_grab_mode = Some(activation.mode);
         track.active_grab_can_warp = activation.can_warp;
         return Ok(());
@@ -712,12 +732,26 @@ mod tests {
         assert_eq!(
             window.events(),
             vec![
-                FakeCursorEvent::grab(CursorGrabMode::Locked),
+                FakeCursorEvent::grab(CursorGrabMode::Confined),
                 FakeCursorEvent::visible(false),
                 FakeCursorEvent::grab(CursorGrabMode::None),
-                FakeCursorEvent::grab(CursorGrabMode::Locked),
+                FakeCursorEvent::grab(CursorGrabMode::Confined),
                 FakeCursorEvent::visible(false),
             ]
+        );
+        assert!(acc.absolute_fallback);
+        acc.mouse_active = true;
+        acc.pointer_moved(winit::dpi::PhysicalPosition::new(6., 8.), 2.);
+        assert_eq!(acc.fallback_delta, Vec2::new(3., -4.));
+        crate::frontend::input::apply_device_event(
+            &mut acc,
+            &winit::event::DeviceEvent::PointerMotion { delta: (1., 2.) },
+        );
+        apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
+        assert_eq!(track.active_grab_mode, Some(CursorGrabMode::Locked));
+        assert_eq!(
+            acc.take_input_state().mouse.unwrap().direct_delta,
+            Vec2::new(1., -2.)
         );
     }
 
@@ -740,7 +774,10 @@ mod tests {
         assert_eq!(acc.window_position, Vec2::ZERO);
         acc.mouse_active = true;
         acc.pointer_moved(winit::dpi::PhysicalPosition::new(6., 8.), 2.);
-        assert_eq!(acc.mouse_delta, Vec2::new(3., -4.));
+        assert_eq!(
+            acc.take_input_state().mouse.unwrap().direct_delta,
+            Vec2::new(3., -4.)
+        );
     }
 
     #[test]

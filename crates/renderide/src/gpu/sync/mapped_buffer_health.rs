@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct GpuMappedBufferHealth {
     generation: AtomicU64,
     oom_generation: AtomicU64,
+    recovered_oom: AtomicU64,
 }
 
 impl GpuMappedBufferHealth {
@@ -39,12 +40,21 @@ impl GpuMappedBufferHealth {
 
     /// OOM can also leave unmapped textures and their dependent bind groups invalid.
     pub(crate) fn mark_out_of_memory(&self) {
-        self.mark_invalid("wgpu out of memory");
         self.oom_generation.fetch_add(1, Ordering::Release);
+        self.mark_invalid("wgpu out of memory");
     }
 
     pub(crate) fn oom_generation(&self) -> u64 {
         self.oom_generation.load(Ordering::Acquire)
+    }
+
+    /// Only publish completion after backend caches have been dropped.
+    pub(crate) fn finish_oom_recovery(&self, generation: u64) {
+        self.recovered_oom.store(generation, Ordering::Release);
+    }
+
+    pub(crate) fn oom_pending(&self) -> bool {
+        self.recovered_oom.load(Ordering::Acquire) != self.oom_generation()
     }
 
     /// Current invalidation generation.
@@ -73,6 +83,21 @@ pub(crate) fn validation_mentions_mapped_buffer_invalidation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_wait_for_latest_oom_recovery() {
+        let health = GpuMappedBufferHealth::default();
+        health.mark_invalid("other");
+        assert!(!health.oom_pending());
+        health.mark_out_of_memory();
+        let first = health.oom_generation();
+        assert!(health.oom_pending());
+        health.mark_out_of_memory();
+        health.finish_oom_recovery(first);
+        assert!(health.oom_pending());
+        health.finish_oom_recovery(health.oom_generation());
+        assert!(!health.oom_pending());
+    }
 
     #[test]
     fn generation_advances_on_invalidations() {

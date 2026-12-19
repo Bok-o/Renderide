@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::gpu_pools::{GpuCubemap, GpuRenderTexture, GpuTexture2d, GpuTexture3d};
 
-use super::super::AssetTransferQueue;
+use super::super::{AssetTransferQueue, pending::TextureRetry};
 
 /// Ensures [`GpuTexture2d`](crate::gpu_pools::GpuTexture2d) instances exist for every format table entry on attach.
 pub fn flush_pending_texture_allocations(
@@ -36,12 +36,13 @@ pub(super) fn ensure_texture_allocation(
         logger::warn!("texture {id}: gpu_limits missing; cannot allocate");
         return;
     };
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
-            GpuTexture2d::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props)
-        })
-    else {
-        logger::warn!("texture {id}: failed to allocate GPU texture");
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::D2(id),
+        device.as_ref(),
+        || GpuTexture2d::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props),
+    ) else {
         return;
     };
     let _ = queue.pools.texture_pool.insert(tex);
@@ -108,12 +109,13 @@ pub(super) fn ensure_texture3d_allocation(
         logger::warn!("texture3d {id}: gpu_limits missing; cannot allocate");
         return;
     };
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
-            GpuTexture3d::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props)
-        })
-    else {
-        logger::warn!("texture3d {id}: failed to allocate GPU texture");
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::D3(id),
+        device.as_ref(),
+        || GpuTexture3d::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props),
+    ) else {
         return;
     };
     let _ = queue.pools.texture3d_pool.insert(tex);
@@ -149,12 +151,13 @@ pub(super) fn ensure_cubemap_allocation(
         logger::warn!("cubemap {id}: gpu_limits missing; cannot allocate");
         return;
     };
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
-            GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props)
-        })
-    else {
-        logger::warn!("cubemap {id}: failed to allocate GPU texture");
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::Cube(id),
+        device.as_ref(),
+        || GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &fmt, props),
+    ) else {
         return;
     };
     let _ = queue.pools.cubemap_pool.insert(tex);

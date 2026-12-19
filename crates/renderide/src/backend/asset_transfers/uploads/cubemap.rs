@@ -12,6 +12,7 @@ use super::super::AssetTransferQueue;
 use super::super::cubemap_task::CubemapUploadTask;
 use super::super::integrator::{AssetTask, RetiredAssetResource};
 use super::super::pending::PendingTextureUpload;
+use super::super::pending::TextureRetry;
 use super::PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD;
 use super::allocations::ensure_cubemap_allocation;
 use super::texture_common::{
@@ -97,12 +98,13 @@ pub fn on_set_cubemap_format(
         );
         return;
     }
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
-            GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
-        })
-    else {
-        logger::warn!("cubemap {id}: SetCubemapFormat rejected (bad size or device)");
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::Cube(id),
+        device.as_ref(),
+        || GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref()),
+    ) else {
         discard_cubemap_storage(queue, id, ipc.as_deref_mut());
         send_cubemap_result(
             ipc.as_deref_mut(),
@@ -173,6 +175,7 @@ fn submit_cubemap_upload(
         payload_len: d.data.length,
         data: d,
         kind: "cubemap",
+        retry: TextureRetry::Cube(asset_id),
         format_command: "SetCubemapData",
         pending_warn_threshold: PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD,
         queue,
@@ -227,6 +230,10 @@ pub fn on_unload_cubemap(
     let id = u.asset_id;
     queue.catalogs.cubemap_formats.remove(&id);
     queue.catalogs.cubemap_properties.remove(&id);
+    queue
+        .pending
+        .texture_retries
+        .remove(&TextureRetry::Cube(id));
     queue.invalidate_cubemap_upload_generation(id);
     discard_cubemap_storage(queue, id, ipc);
 }
@@ -237,11 +244,23 @@ fn discard_cubemap_storage(
     id: i32,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    remove_pending_cubemap_uploads_for_asset(queue, id, ipc);
     if let Some(cubemap) = queue.pools.cubemap_pool.take(id) {
         queue
             .integrator_mut()
             .enqueue_delayed_removal(RetiredAssetResource::Cubemap(cubemap));
+    }
+    if queue
+        .pending
+        .texture_retries
+        .contains(&TextureRetry::Cube(id))
+    {
+        // Bind pre-format data to this generation while it waits for recovery.
+        replay_pending_cubemap_uploads_for_asset(queue, id, ipc);
+    } else {
+        if queue.catalogs.cubemap_formats.contains_key(&id) {
+            logger::warn!("cubemap {id}: SetCubemapFormat rejected (bad size or device)");
+        }
+        remove_pending_cubemap_uploads_for_asset(queue, id, ipc);
     }
 }
 
@@ -265,6 +284,23 @@ fn enqueue_cubemap_upload_task(
         Ok(())
     } else {
         Err("asset integrator full")
+    }
+}
+
+pub(super) fn retry_allocation(
+    queue: &mut AssetTransferQueue,
+    device: &std::sync::Arc<wgpu::Device>,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    ensure_cubemap_allocation(queue, device, id);
+    if queue.pools.cubemap_pool.get(id).is_some() {
+        replay_pending_cubemap_uploads_for_asset(queue, id, ipc);
+        true
+    } else {
+        warn_rejected_upload("cubemap", id, "allocation failed after OOM recovery");
+        remove_pending_cubemap_uploads_for_asset(queue, id, ipc);
+        false
     }
 }
 

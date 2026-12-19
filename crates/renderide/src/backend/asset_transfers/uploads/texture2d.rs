@@ -10,6 +10,7 @@ use crate::shared::{
 use super::super::AssetTransferQueue;
 use super::super::integrator::{AssetTask, RetiredAssetResource};
 use super::super::pending::PendingTextureUpload;
+use super::super::pending::TextureRetry;
 use super::super::texture_task::TextureUploadTask;
 use super::PENDING_TEXTURE_UPLOAD_WARN_THRESHOLD;
 use super::allocations::ensure_texture_allocation;
@@ -96,17 +97,20 @@ pub fn on_set_texture_2d_format(
         );
         return;
     }
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::D2(id),
+        device.as_ref(),
+        || {
             crate::gpu_pools::GpuTexture2d::new_from_format(
                 device.as_ref(),
                 limits.as_ref(),
                 &f,
                 props.as_ref(),
             )
-        })
-    else {
-        logger::warn!("texture {id}: SetTexture2DFormat rejected (bad size or device)");
+        },
+    ) else {
         discard_texture_storage(queue, id, ipc.as_deref_mut());
         send_texture_2d_result(
             ipc.as_deref_mut(),
@@ -178,6 +182,7 @@ fn submit_texture_upload(
         payload_len: d.data.length,
         data: d,
         kind: "texture",
+        retry: TextureRetry::D2(asset_id),
         format_command: "SetTexture2DData",
         pending_warn_threshold: PENDING_TEXTURE_UPLOAD_WARN_THRESHOLD,
         queue,
@@ -235,6 +240,7 @@ pub fn on_unload_texture_2d(
     let id = u.asset_id;
     queue.catalogs.texture_formats.remove(&id);
     queue.catalogs.texture_properties.remove(&id);
+    queue.pending.texture_retries.remove(&TextureRetry::D2(id));
     queue.invalidate_texture_upload_generation(id);
     discard_texture_storage(queue, id, ipc);
 }
@@ -245,11 +251,23 @@ fn discard_texture_storage(
     id: i32,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    remove_pending_texture_uploads_for_asset(queue, id, ipc);
     if let Some(texture) = queue.pools.texture_pool.take(id) {
         queue
             .integrator_mut()
             .enqueue_delayed_removal(RetiredAssetResource::Texture2d(texture));
+    }
+    if queue
+        .pending
+        .texture_retries
+        .contains(&TextureRetry::D2(id))
+    {
+        // Bind pre-format data to this generation while it waits for recovery.
+        replay_pending_texture_uploads_for_asset(queue, id, ipc);
+    } else {
+        if queue.catalogs.texture_formats.contains_key(&id) {
+            logger::warn!("texture {id}: SetTexture2DFormat rejected (bad size or device)");
+        }
+        remove_pending_texture_uploads_for_asset(queue, id, ipc);
     }
 }
 
@@ -273,6 +291,23 @@ fn enqueue_texture_upload_task(
         Ok(())
     } else {
         Err("asset integrator full")
+    }
+}
+
+pub(super) fn retry_allocation(
+    queue: &mut AssetTransferQueue,
+    device: &std::sync::Arc<wgpu::Device>,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    ensure_texture_allocation(queue, device, id);
+    if queue.pools.texture_pool.get(id).is_some() {
+        replay_pending_texture_uploads_for_asset(queue, id, ipc);
+        true
+    } else {
+        warn_rejected_upload("texture", id, "allocation failed after OOM recovery");
+        remove_pending_texture_uploads_for_asset(queue, id, ipc);
+        false
     }
 }
 
@@ -385,6 +420,59 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn data_before_format_survives_oom_until_recovery_or_unload() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+        let mut queue = AssetTransferQueue::new();
+        let (device, gpu_queue) = wgpu::Device::noop(&Default::default());
+        let gpu_queue = Arc::new(gpu_queue);
+        let driver = crate::gpu::driver_thread::DriverThread::new(
+            gpu_queue.clone(),
+            crate::gpu::GpuQueueAccessGate::new(),
+            Default::default(),
+            Default::default(),
+        )
+        .expect("spawn driver");
+        queue.gpu.driver_submitter = Some(driver.submitter());
+        queue.gpu.gpu_queue = Some(gpu_queue);
+        queue.gpu.gpu_limits = Some(Arc::new(crate::gpu::GpuLimits::synthetic_for_tests(
+            device.limits(),
+            device.features(),
+            Default::default(),
+        )));
+        queue.gpu.gpu_device = Some(Arc::new(device));
+        let health = Arc::new(crate::gpu::GpuMappedBufferHealth::default());
+        queue.gpu.mapped_buffer_health = Some(health.clone());
+        health.mark_out_of_memory();
+        for id in [7, 8] {
+            on_set_texture_2d_data(&mut queue, data(id), None, None);
+            queue.pending.texture_retries.insert(TextureRetry::D2(id));
+            on_set_texture_2d_format(&mut queue, format(id), None);
+        }
+        let drain = |queue: &mut AssetTransferQueue| {
+            super::super::retry_texture_allocations(
+                queue,
+                None,
+                Instant::now() + Duration::from_secs(2),
+            );
+        };
+        drain(&mut queue);
+        assert_eq!(queue.pending.pending_texture_uploads.len(), 2);
+        assert!(queue.pools.texture_pool.get(7).is_none());
+        on_unload_texture_2d(&mut queue, UnloadTexture2D { asset_id: 8 }, None);
+        assert_eq!(queue.pending.pending_texture_uploads.len(), 1);
+        health.finish_oom_recovery(health.oom_generation());
+        drain(&mut queue);
+        assert!(queue.pending.texture_retries.is_empty());
+        assert!(queue.pending.pending_texture_uploads.is_empty());
+        assert_eq!(queue.work_snapshot().queued_integration_tasks, 1);
+        assert!(queue.pools.texture_pool.get(7).is_some());
+        assert!(queue.pools.texture_pool.get(8).is_none());
     }
 
     #[test]

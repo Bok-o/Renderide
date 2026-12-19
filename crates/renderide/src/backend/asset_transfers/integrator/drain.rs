@@ -82,6 +82,7 @@ pub fn drain_asset_tasks(
             dropped
         );
     }
+    super::super::uploads::retry_texture_allocations(asset, ipc.as_deref_mut(), normal_deadline);
     let summary = AssetIntegrationDrainSummary::start(asset);
     let high_priority_deadline = high_priority_emergency_deadline(drain_start, normal_deadline);
     let gpu_handles = collect_gpu_handles(asset);

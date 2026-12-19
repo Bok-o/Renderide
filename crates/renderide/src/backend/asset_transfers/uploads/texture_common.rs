@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::log_throttle::LogThrottle;
 
-use super::super::AssetTransferQueue;
 use super::super::limits::admit_descriptor_payload_len;
+use super::super::{AssetTransferQueue, pending::TextureRetry};
 
 static DEFERRED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 static REJECTED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
@@ -13,12 +13,16 @@ static REJECTED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 /// wgpu returns a placeholder handle on allocation failure. Keep it out of
 /// the resident pool so a later data command can allocate from the catalog.
 pub(super) fn allocate_sampled_texture<T>(
-    queue: &AssetTransferQueue,
+    health: Option<&crate::gpu::GpuMappedBufferHealth>,
+    retries: &mut std::collections::BTreeSet<TextureRetry>,
+    key: TextureRetry,
     device: &wgpu::Device,
-    id: i32,
     allocate: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    let Some(health) = queue.gpu.mapped_buffer_health.as_deref() else {
+    if retries.contains(&key) {
+        return None;
+    }
+    let Some(health) = health else {
         return allocate();
     };
     let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -26,10 +30,11 @@ pub(super) fn allocate_sampled_texture<T>(
     if let Some(error) = pollster::block_on(scope.pop()) {
         // The scope consumes the event normally handled by on_uncaptured_error.
         health.mark_out_of_memory();
+        retries.insert(key);
         static OOM: std::sync::Once = std::sync::Once::new();
         OOM.call_once(|| {
             logger::warn!(
-                "texture {id}: discarded OOM allocation, next upload can reallocate: {error}"
+                "texture {key:?}: discarded OOM allocation, deferring data until recovery: {error}"
             );
         });
         return None;
@@ -112,6 +117,7 @@ pub(super) enum TextureUploadAdmissionDecision {
 pub(super) enum TextureUploadPostAllocationDecision {
     /// The allocation attempt created the resident texture.
     Ready,
+    DeferUntilRecovery,
     /// The attached device rejected the stored format. There is no pending allocation.
     RejectMissingResident,
 }
@@ -138,9 +144,13 @@ pub(super) fn plan_texture_upload_admission(
 /// Classifies the post-allocation phase without mutating queues or pools.
 pub(super) fn plan_texture_post_allocation(
     has_resident_after_allocation: bool,
+    retry_pending: bool,
 ) -> TextureUploadPostAllocationDecision {
     if has_resident_after_allocation {
         return TextureUploadPostAllocationDecision::Ready;
+    }
+    if retry_pending {
+        return TextureUploadPostAllocationDecision::DeferUntilRecovery;
     }
     TextureUploadPostAllocationDecision::RejectMissingResident
 }
@@ -171,6 +181,7 @@ pub(super) struct TextureUploadAdmission<
     pub(super) payload_len: i32,
     /// Diagnostic asset family label.
     pub(super) kind: &'static str,
+    pub(super) retry: TextureRetry,
     /// Upload command name for deferral diagnostics.
     pub(super) format_command: &'static str,
     /// Maximum deferred command count for this texture family.
@@ -213,6 +224,7 @@ where
         asset_id,
         payload_len,
         kind,
+        retry,
         format_command,
         pending_warn_threshold,
         has_format,
@@ -243,10 +255,14 @@ where
             if let Some(device) = queue.gpu.gpu_device.clone() {
                 flush_allocations(queue, &device, asset_id);
             }
-            match plan_texture_post_allocation(has_resident(queue, asset_id)) {
+            match plan_texture_post_allocation(
+                has_resident(queue, asset_id),
+                queue.pending.texture_retries.contains(&retry),
+            ) {
                 TextureUploadPostAllocationDecision::Ready => {
                     return TextureUploadAdmissionResult::Ready(data);
                 }
+                TextureUploadPostAllocationDecision::DeferUntilRecovery => "awaiting OOM recovery",
                 TextureUploadPostAllocationDecision::RejectMissingResident => {
                     warn_rejected_upload(kind, asset_id, "GPU allocation rejected");
                     return TextureUploadAdmissionResult::Rejected;
@@ -343,6 +359,7 @@ mod tests {
                     asset_id: 7,
                     payload_len,
                     kind: "texture",
+                    retry: super::TextureRetry::D2(7),
                     format_command: "SetTexture2DData",
                     pending_warn_threshold: 1,
                     has_format: |_, _| has_format,
@@ -378,13 +395,17 @@ mod tests {
     }
 
     #[test]
-    fn failed_allocation_with_format_and_gpu_is_terminal() {
+    fn only_pending_recovery_defers_a_failed_allocation() {
         assert_eq!(
-            plan_texture_post_allocation(false),
+            plan_texture_post_allocation(false, true),
+            TextureUploadPostAllocationDecision::DeferUntilRecovery
+        );
+        assert_eq!(
+            plan_texture_post_allocation(false, false),
             TextureUploadPostAllocationDecision::RejectMissingResident
         );
         assert_eq!(
-            plan_texture_post_allocation(true),
+            plan_texture_post_allocation(true, false),
             TextureUploadPostAllocationDecision::Ready
         );
     }

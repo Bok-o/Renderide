@@ -50,3 +50,49 @@ pub const PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD: usize = 256;
 
 /// Deferred cubemap data command count that emits queue-pressure diagnostics.
 pub const PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD: usize = 256;
+
+/// A failed second attempt releases outstanding host buffers, just like a permanent rejection.
+pub(super) fn retry_texture_allocations(
+    queue: &mut super::AssetTransferQueue,
+    mut ipc: Option<&mut crate::ipc::DualQueueIpc>,
+    deadline: std::time::Instant,
+) {
+    use super::pending::TextureRetry;
+    if queue.pending.texture_retries.is_empty() {
+        return;
+    }
+    let Some(device) = queue.gpu.gpu_device.clone() else {
+        return;
+    };
+    while !queue.pending.texture_retries.is_empty()
+        && std::time::Instant::now() < deadline
+        && !queue
+            .gpu
+            .mapped_buffer_health
+            .as_ref()
+            .is_some_and(|health| health.oom_pending())
+    {
+        let Some(key) = queue.pending.texture_retries.pop_first() else {
+            break;
+        };
+        static RETRY: std::sync::Once = std::sync::Once::new();
+        RETRY.call_once(|| {
+            logger::info!("Retrying texture allocation {key:?} after GPU OOM recovery");
+        });
+        let recovered = match key {
+            TextureRetry::D2(id) => {
+                texture2d::retry_allocation(queue, &device, id, ipc.as_deref_mut())
+            }
+            TextureRetry::D3(id) => {
+                texture3d::retry_allocation(queue, &device, id, ipc.as_deref_mut())
+            }
+            TextureRetry::Cube(id) => {
+                cubemap::retry_allocation(queue, &device, id, ipc.as_deref_mut())
+            }
+        };
+        // A second scoped OOM also records a recovery request. Do not retry this command again.
+        if !recovered {
+            queue.pending.texture_retries.remove(&key);
+        }
+    }
+}

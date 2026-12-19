@@ -648,7 +648,8 @@ impl AssetTransferQueue {
     pub(crate) fn work_snapshot(&self) -> AssetTransferWorkSnapshot {
         AssetTransferWorkSnapshot {
             queued_integration_tasks: self.integrator.total_queued(),
-            deferred_upload_work: self.pending.pending_mesh_uploads.len()
+            deferred_upload_work: self.pending.texture_retries.len()
+                + self.pending.pending_mesh_uploads.len()
                 + self.pending.pending_texture_uploads.len()
                 + self.pending.pending_texture3d_uploads.len()
                 + self.pending.pending_cubemap_uploads.len(),

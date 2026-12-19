@@ -159,8 +159,13 @@ fn apply_mouse_pointer_left(
             if let Some(position) = position {
                 acc.set_cursor_from_physical(*position, scale_factor);
             }
-            if !acc.cursor_captured {
-                acc.end_pointer_input();
+            // Native drag capture can outlive the pointer crossing the edge.
+            acc.mouse_active = false;
+            if acc.dragging() {
+                static DRAG: std::sync::Once = std::sync::Once::new();
+                DRAG.call_once(|| {
+                    logger::info!("Pointer left during drag, retaining held buttons");
+                });
             }
             true
         }
@@ -243,10 +248,20 @@ fn path_to_string_lossy(path: &Path) -> String {
 /// Applies relative pointer motion when the cursor is captured (locked / confined).
 pub fn apply_device_event(acc: &mut WindowInputAccumulator, event: &DeviceEvent) {
     if acc.window_focused
-        && !acc.absolute_fallback
+        && (!acc.absolute_fallback || acc.cursor_captured)
         && let DeviceEvent::PointerMotion { delta } = event
     {
         profiling::scope!("frontend::device_event", "mouse_motion");
+        if *delta != (0., 0.) {
+            acc.relative_seen = true;
+            if acc.absolute_fallback {
+                // Absolute and relative events may describe the same motion.
+                acc.fallback_delta = glam::Vec2::ZERO;
+                acc.absolute_fallback = false;
+                static RELATIVE: std::sync::Once = std::sync::Once::new();
+                RELATIVE.call_once(|| logger::info!("Wayland relative pointer motion confirmed"));
+            }
+        }
         acc.mouse_delta.x += delta.0 as f32;
         acc.mouse_delta.y -= delta.1 as f32;
     }
@@ -367,15 +382,25 @@ mod tests {
     }
 
     #[test]
-    fn pointer_leave_ends_only_uncaptured_drags() {
+    fn pointer_leave_preserves_native_and_explicit_drags() {
         for captured in [false, true] {
             let mut acc = WindowInputAccumulator::default();
             acc.cursor_captured = captured;
             acc.left_held = true;
             acc.mouse_delta = Vec2::ONE;
             apply_mouse_pointer_left(&mut acc, 1., &pointer_left(None));
-            assert_eq!(acc.left_held, captured);
-            assert_eq!(acc.mouse_delta != Vec2::ZERO, captured);
+            assert!(acc.left_held);
+            assert_eq!(acc.mouse_delta, Vec2::ONE);
+            apply_mouse_pointer_move(&mut acc, 1., &pointer_moved(PointerSource::Mouse));
+            assert!(acc.left_held);
+            apply_mouse_button(
+                &mut acc,
+                1.,
+                &pointer_button(ElementState::Released, MouseButton::Left),
+                ElementState::Released,
+                MouseButton::Left,
+            );
+            assert!(!acc.left_held);
         }
     }
 

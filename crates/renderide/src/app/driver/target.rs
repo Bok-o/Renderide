@@ -118,6 +118,31 @@ enum WindowSizeAction {
     Request,
 }
 
+fn wayland_size(size: PhysicalSize<u32>, scale: f64) -> winit::dpi::LogicalSize<u32> {
+    let mut logical = size.to_logical::<u32>(scale);
+    if logical.width == 0 || logical.height == 0 {
+        static CLAMP: std::sync::Once = std::sync::Once::new();
+        CLAMP.call_once(|| {
+            logger::info!(
+                "Wayland clamped {size:?} at scale {scale} to nonzero logical dimensions"
+            );
+        });
+        logical.width = logical.width.max(1);
+        logical.height = logical.height.max(1);
+    }
+    logical
+}
+
+#[test]
+fn tiny_wayland_requests_have_nonzero_logical_dimensions() {
+    let tiny = PhysicalSize::new(1, 1);
+    assert_eq!(wayland_size(tiny, 3.), winit::dpi::LogicalSize::new(1, 1));
+    assert_eq!(
+        window_size_action(tiny, PhysicalSize::new(3, 3), 3., false, false),
+        WindowSizeAction::Complete
+    );
+}
+
 fn window_size_action(
     requested: PhysicalSize<u32>,
     actual: PhysicalSize<u32>,
@@ -131,7 +156,7 @@ fn window_size_action(
     } else if maximized {
         WindowSizeAction::Unmaximize
     } else if actual == requested
-        || actual == requested.to_logical::<u32>(scale).to_physical::<u32>(scale)
+        || actual == wayland_size(requested, scale).to_physical::<u32>(scale)
     {
         WindowSizeAction::Complete
     } else {
@@ -309,7 +334,10 @@ impl RenderTarget {
             WindowSizeAction::Unmaximize => self.window.set_maximized(false),
             WindowSizeAction::Complete => self.pending_size = None,
             WindowSizeAction::Request => {
-                if let Some(actual) = self.window.request_surface_size(size.into()) {
+                if let Some(actual) = self
+                    .window
+                    .request_surface_size(wayland_size(size, scale).into())
+                {
                     if window_size_action(size, actual, scale, false, false)
                         == WindowSizeAction::Complete
                     {

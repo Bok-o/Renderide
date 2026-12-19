@@ -23,9 +23,18 @@ impl<T> PendingTextureUpload<T> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TextureRetry {
+    D2(i32),
+    D3(i32),
+    Cube(i32),
+}
+
 /// Pre-GPU or not-yet-resident upload commands awaiting replay.
 #[derive(Default)]
 pub(crate) struct PendingAssetUploads {
+    /// Coalesce failed allocations by family and asset until cache eviction.
+    pub(super) texture_retries: std::collections::BTreeSet<TextureRetry>,
     /// Mesh payloads waiting for GPU or shared memory.
     pub(crate) pending_mesh_uploads: VecDeque<MeshUploadData>,
     /// Texture2D payloads waiting for GPU allocation or shared memory.

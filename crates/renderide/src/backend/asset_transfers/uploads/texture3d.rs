@@ -11,6 +11,7 @@ use crate::shared::{
 use super::super::AssetTransferQueue;
 use super::super::integrator::{AssetTask, RetiredAssetResource};
 use super::super::pending::PendingTextureUpload;
+use super::super::pending::TextureRetry;
 use super::super::texture3d_task::Texture3dUploadTask;
 use super::PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD;
 use super::allocations::ensure_texture3d_allocation;
@@ -98,12 +99,13 @@ pub fn on_set_texture_3d_format(
         );
         return;
     }
-    let Some(tex) =
-        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
-            GpuTexture3d::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
-        })
-    else {
-        logger::warn!("texture3d {id}: SetTexture3DFormat rejected (bad size or device)");
+    let Some(tex) = super::texture_common::allocate_sampled_texture(
+        queue.gpu.mapped_buffer_health.as_deref(),
+        &mut queue.pending.texture_retries,
+        TextureRetry::D3(id),
+        device.as_ref(),
+        || GpuTexture3d::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref()),
+    ) else {
         discard_texture3d_storage(queue, id, ipc.as_deref_mut());
         send_texture_3d_result(
             ipc.as_deref_mut(),
@@ -176,6 +178,7 @@ fn submit_texture3d_upload(
         payload_len: d.data.length,
         data: d,
         kind: "texture3d",
+        retry: TextureRetry::D3(asset_id),
         format_command: "SetTexture3DData",
         pending_warn_threshold: PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD,
         queue,
@@ -234,6 +237,7 @@ pub fn on_unload_texture_3d(
     let id = u.asset_id;
     queue.catalogs.texture3d_formats.remove(&id);
     queue.catalogs.texture3d_properties.remove(&id);
+    queue.pending.texture_retries.remove(&TextureRetry::D3(id));
     queue.invalidate_texture3d_upload_generation(id);
     discard_texture3d_storage(queue, id, ipc);
 }
@@ -244,11 +248,23 @@ fn discard_texture3d_storage(
     id: i32,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    remove_pending_texture3d_uploads_for_asset(queue, id, ipc);
     if let Some(texture) = queue.pools.texture3d_pool.take(id) {
         queue
             .integrator_mut()
             .enqueue_delayed_removal(RetiredAssetResource::Texture3d(texture));
+    }
+    if queue
+        .pending
+        .texture_retries
+        .contains(&TextureRetry::D3(id))
+    {
+        // Bind pre-format data to this generation while it waits for recovery.
+        replay_pending_texture3d_uploads_for_asset(queue, id, ipc);
+    } else {
+        if queue.catalogs.texture3d_formats.contains_key(&id) {
+            logger::warn!("texture3d {id}: SetTexture3DFormat rejected (bad size or device)");
+        }
+        remove_pending_texture3d_uploads_for_asset(queue, id, ipc);
     }
 }
 
@@ -272,6 +288,23 @@ fn enqueue_texture3d_upload_task(
         Ok(())
     } else {
         Err("asset integrator full")
+    }
+}
+
+pub(super) fn retry_allocation(
+    queue: &mut AssetTransferQueue,
+    device: &std::sync::Arc<wgpu::Device>,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    ensure_texture3d_allocation(queue, device, id);
+    if queue.pools.texture3d_pool.get(id).is_some() {
+        replay_pending_texture3d_uploads_for_asset(queue, id, ipc);
+        true
+    } else {
+        warn_rejected_upload("texture3d", id, "allocation failed after OOM recovery");
+        remove_pending_texture3d_uploads_for_asset(queue, id, ipc);
+        false
     }
 }
 

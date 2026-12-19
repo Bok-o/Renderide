@@ -146,6 +146,8 @@ pub fn sanitize_input_state_for_imgui_host(
     }
     if want_capture_keyboard && let Some(ref mut keyboard) = input.keyboard {
         keyboard.type_delta = None;
+        keyboard.composition_active = false;
+        keyboard.composition_text = None;
         keyboard.held_keys.clear();
     }
 }
@@ -376,8 +378,8 @@ mod sanitize_input_state_tests {
             keyboard: Some(KeyboardState {
                 type_delta: Some("hi".into()),
                 held_keys: vec![Key::A],
-                composition_active: false,
-                composition_text: None,
+                composition_active: true,
+                composition_text: Some("preedit".into()),
             }),
             window: None,
             vr: None,
@@ -390,6 +392,8 @@ mod sanitize_input_state_tests {
 
         let k = input.keyboard.expect("keyboard");
         assert!(k.type_delta.is_none());
+        assert!(!k.composition_active);
+        assert!(k.composition_text.is_none());
         assert!(k.held_keys.is_empty());
     }
 

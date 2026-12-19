@@ -160,6 +160,10 @@ impl MeshUploadTask {
             return self.poll_preparing_derived(ipc);
         }
         if matches!(self.stage, MeshStage::PendingGpuUpload { .. }) {
+            // YieldBackground alone can rotate back in this same drain.
+            if self.retried_gpu_upload && gpu.mapped_buffer_health.oom_pending() {
+                return StepResult::YieldBackground;
+            }
             return self.run_pending_gpu_upload(queue, gpu, ipc);
         }
         StepResult::Done
