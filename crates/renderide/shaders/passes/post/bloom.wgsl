@@ -55,7 +55,24 @@ struct Tap13Groups {
     g4: vec3<f32>,
 }
 
-fn sample_13_groups(uv: vec2<f32>, view: u32) -> Tap13Groups {
+// Within each group the taps are two texels apart, so a single interior source pixel
+// cannot contribute to two taps even with bilinear sampling. Limit an unsupported peak
+// before it can saturate multiple Karis groups. Leave four exposed units of headroom
+// (one isolated tap contributes at most 0.5 on black, the default knee onset).
+fn group_sum(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, first: bool) -> vec3<f32> {
+    if (!first) {
+        return a + b + c + d;
+    }
+    let peak = max(max(vec4<f32>(a.r, b.r, c.r, d.r), vec4<f32>(a.g, b.g, c.g, d.g)),
+                   vec4<f32>(a.b, b.b, c.b, d.b));
+    let pair = max(peak, peak.yxwz);
+    let neighbors = max(peak.yxwz, pair.zwxy);
+    // Scale RGB together to preserve hue. Two comparable taps support each other.
+    let scale = min(vec4<f32>(1.0), (2.0 * neighbors + 4.0) / max(peak, vec4<f32>(4.0)));
+    return a * scale.x + b * scale.y + c * scale.z + d * scale.w;
+}
+
+fn sample_13_groups(uv: vec2<f32>, view: u32, first: bool) -> Tap13Groups {
     let a = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-2,  2)).rgb);
     let b = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 0,  2)).rgb);
     let c = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 2,  2)).rgb);
@@ -70,16 +87,16 @@ fn sample_13_groups(uv: vec2<f32>, view: u32) -> Tap13Groups {
     let l = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>(-1, -1)).rgb);
     let m = bm::positive_bloom_source(textureSample(src_texture, src_sampler, uv, view, vec2<i32>( 1, -1)).rgb);
     var out: Tap13Groups;
-    out.g0 = (a + b + d + e) * (0.125 / 4.0);
-    out.g1 = (b + c + e + f) * (0.125 / 4.0);
-    out.g2 = (d + e + g + h) * (0.125 / 4.0);
-    out.g3 = (e + f + h + i) * (0.125 / 4.0);
-    out.g4 = (j + k + l + m) * (0.5   / 4.0);
+    out.g0 = group_sum(a, b, d, e, first) * (0.125 / 4.0);
+    out.g1 = group_sum(b, c, e, f, first) * (0.125 / 4.0);
+    out.g2 = group_sum(d, e, g, h, first) * (0.125 / 4.0);
+    out.g3 = group_sum(e, f, h, i, first) * (0.125 / 4.0);
+    out.g4 = group_sum(j, k, l, m, first) * (0.5   / 4.0);
     return out;
 }
 
 fn sample_plain_13_tap(uv: vec2<f32>, view: u32) -> vec3<f32> {
-    let groups = sample_13_groups(uv, view);
+    let groups = sample_13_groups(uv, view, false);
     return groups.g0 + groups.g1 + groups.g2 + groups.g3 + groups.g4;
 }
 
@@ -102,11 +119,11 @@ fn sample_tent_3x3(uv: vec2<f32>, view: u32) -> vec3<f32> {
 #ifdef MULTIVIEW
 @fragment
 fn fs_downsample_first(in: fs::FullscreenVertexOutput, @builtin(view_index) view: u32) -> @location(0) vec4<f32> {
-    var groups = sample_13_groups(in.uv, view);
+    var groups = sample_13_groups(in.uv, view, true);
 #else
 @fragment
 fn fs_downsample_first(in: fs::FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    var groups = sample_13_groups(in.uv, 0u);
+    var groups = sample_13_groups(in.uv, 0u, true);
 #endif
     groups.g0 *= bm::karis_average(groups.g0);
     groups.g1 *= bm::karis_average(groups.g1);

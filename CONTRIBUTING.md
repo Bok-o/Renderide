@@ -806,7 +806,9 @@ The implementation is one shader (`shaders/passes/post/aces_tonemap.wgsl`) plus 
 
 ### 4.12 AgX tone mapping
 
-AgX is the second display-mapping curve the renderer supports. It is a sigmoid-based curve with a perceptual log encoding pre-step (originally proposed by Troy Sobotka) that tends to handle saturated highlights and skin tones differently from ACES. Having both available lets the artist pick the look that suits the world rather than fighting one curve into a shape it does not want to take.
+AgX is the default display transform for new configurations and files without a `[post_processing.tonemap]` mode. On first load, configurations without a version or with a version before 0.1.2 upgrade `mode = "none"` to `"agx"` and save the new version. Older builds wrote `none` even when the user never chose it. ACES Fitted and AgX selections are preserved. To restore HDR pass-through, select None in Renderer Config after the upgrade. Subsequent loads keep that choice.
+
+AgX uses a sigmoid-based curve with a perceptual log encoding pre-step (originally proposed by Troy Sobotka) that tends to handle saturated highlights and skin tones differently from ACES. Having both available lets the artist pick the look that suits the world rather than fighting one curve into a shape it does not want to take.
 
 The implementation is one shader (`shaders/passes/post/agx_tonemap.wgsl`) plus the corresponding pass code under `crates/renderide/src/passes/post_processing/`. The selection is part of the planned view's post-processing settings, and both ACES and AgX fold HDR into the swapchain's color space at the same point in the chain, so swapping curves never changes the rest of the pipeline.
 
