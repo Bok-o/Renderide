@@ -55,6 +55,20 @@ fn rendering_presentation_section(ui: &imgui::Ui, g: &mut RendererSettings, dirt
             *dirty = true;
         }
     }
+    if cfg!(target_os = "linux") {
+        ui.text_disabled("Window backend (restart required, use X11 for file drag-and-drop).");
+        for (i, &backend) in crate::config::WindowBackendSetting::ALL.iter().enumerate() {
+            let _id = ui.push_id_int(500 + i as i32);
+            if ui
+                .selectable_config(backend.label())
+                .selected(g.rendering.window_backend == backend)
+                .build()
+            {
+                g.rendering.window_backend = backend;
+                *dirty = true;
+            }
+        }
+    }
     ui.unindent();
 }
 

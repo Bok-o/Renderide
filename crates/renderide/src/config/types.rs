@@ -30,7 +30,7 @@ pub use post_processing::{
 };
 pub use rendering::{
     GraphicsApiSetting, MsaaSampleCount, PresentationModeSetting, RenderingSettings,
-    SceneColorFormat,
+    SceneColorFormat, WindowBackendSetting,
 };
 pub use shadows::ShadowSettings;
 pub use watchdog::{WatchdogAction, WatchdogSettings};

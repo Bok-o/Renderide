@@ -7,11 +7,13 @@ mod graphics_api;
 mod msaa;
 mod presentation_mode;
 mod scene_color;
+mod window_backend;
 
 pub use graphics_api::GraphicsApiSetting;
 pub use msaa::MsaaSampleCount;
 pub use presentation_mode::PresentationModeSetting;
 pub use scene_color::SceneColorFormat;
+pub use window_backend::WindowBackendSetting;
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +30,8 @@ pub struct RenderingSettings {
     /// so changes require a renderer restart.
     #[serde(rename = "graphics_api", default)]
     pub graphics_api: GraphicsApiSetting,
+    /// Linux window backend. Changes take effect on the next renderer launch.
+    pub window_backend: WindowBackendSetting,
     /// Wall-clock budget per frame for cooperative mesh/texture integration
     /// ([`crate::runtime::RendererRuntime::run_asset_integration`]), in milliseconds.
     #[serde(rename = "asset_integration_budget_ms")]
@@ -53,6 +57,7 @@ impl Default for RenderingSettings {
         Self {
             presentation_mode: PresentationModeSetting::default(),
             graphics_api: GraphicsApiSetting::default(),
+            window_backend: WindowBackendSetting::default(),
             asset_integration_budget_ms: 2,
             asset_particle_integration_budget_ms: 4,
             msaa: MsaaSampleCount::default(),
