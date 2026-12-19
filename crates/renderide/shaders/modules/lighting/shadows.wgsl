@@ -130,7 +130,8 @@ fn atlas_uv(shadow_view: ft::GpuShadowView, local_uv: vec2<f32>) -> vec2<f32> {
 }
 
 fn sample_shadow_compare(shadow_view: ft::GpuShadowView, local_uv: vec2<f32>, layer: i32, compare_depth: f32) -> f32 {
-    return textureSampleCompare(
+    // The atlas has one mip. Avoid implicit derivatives inside the per-pixel light loop.
+    return textureSampleCompareLevel(
         rg::shadow_atlas,
         rg::shadow_sampler,
         atlas_uv(shadow_view, local_uv),

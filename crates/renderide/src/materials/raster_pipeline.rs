@@ -10,7 +10,7 @@ use crate::gpu::{
     empty_material_bind_group_layout, frame_bind_group_layout, frame_bind_group_layout_entries,
 };
 use crate::materials::material_passes::{DefaultPassParams, MaterialPassDesc, default_pass};
-use crate::materials::pipeline_build_error::{PipelineBuildError, check_validation_scope};
+use crate::materials::pipeline_build_error::{MaterialErrorScopes, PipelineBuildError};
 use crate::materials::wgsl_reflect::reflect_raster_material_wgsl_with_vertex_entries;
 use crate::materials::{
     MaterialRenderState, MaterialShaderSpecializationKey, RasterFrontFace, RasterPrimitiveTopology,
@@ -334,7 +334,7 @@ fn pipeline_layout_and_vertex_streams(
     let frame_entries = frame_bind_group_layout_entries();
     validate_layout_against_limits(&reflected, &frame_entries, limits)?;
 
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let scopes = MaterialErrorScopes::new(device);
     let frame_bgl = frame_bind_group_layout(device);
     let material_bgl = if reflected.material_entries.is_empty() {
         empty_material_bind_group_layout(device)
@@ -354,7 +354,7 @@ fn pipeline_layout_and_vertex_streams(
         bind_group_layouts: &[Some(&frame_bgl), Some(&material_bgl), Some(&per_draw_bgl)],
         immediate_size: 0,
     });
-    check_validation_scope(scope)?;
+    scopes.check()?;
 
     Ok((layout, reflected_mesh_forward_vertex_streams(&reflected)))
 }
@@ -375,9 +375,7 @@ pub(crate) fn build_pipeline_from_pass(
         .pipeline_constants_for_wgsl_source(shared.wgsl_source);
     {
         profiling::scope!("materials::create_render_pipeline_wgpu");
-        let scope = shared
-            .device
-            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let scopes = MaterialErrorScopes::new(shared.device);
         let pipeline = shared
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -439,7 +437,7 @@ pub(crate) fn build_pipeline_from_pass(
                 multiview_mask: shared.desc.multiview_mask,
                 cache: None,
             });
-        check_validation_scope(scope)?;
+        scopes.check()?;
         crate::profiling::note_resource_churn!(RenderPipeline, "materials::raster_pipeline");
         Ok(pipeline)
     }

@@ -34,6 +34,7 @@ fn shadow_receiver_applies_atlas_rect_normal_bias_and_soft_filtering() -> io::Re
         "fn receiver_position",
         "world_pos + normalize(world_normal) * bias",
         "shadow_view.atlas_rect.xy + local_uv * shadow_view.atlas_rect.zw",
+        "textureSampleCompareLevel(",
         "fn sample_soft_shadow",
         "for (var y: i32 = -1; y <= 1; y = y + 1)",
         "if (light.shadow_type == SHADOW_TYPE_SOFT)",

@@ -33,6 +33,7 @@ use crate::gpu_resource::{AtomicCacheCounters, CacheStats, ShardedLru};
 use crate::materials::host_data::{
     MaterialPropertyLookupIds, MaterialPropertyStore, PropertyIdRegistry,
 };
+use crate::materials::pipeline_build_error::MaterialErrorScopes;
 
 use assemble::build_embedded_bind_group_entries;
 use cache::{
@@ -508,11 +509,13 @@ impl EmbeddedMaterialBindResources {
         )?;
         let bind_group = {
             profiling::scope!("materials::embedded_create_bind_group");
+            let scopes = MaterialErrorScopes::new(&self.device);
             let bind_group = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("embedded_material_bind"),
                 layout: &layout.bind_group_layout,
                 entries: &entries,
             }));
+            scopes.check().map_err(|error| error.to_string())?;
             crate::profiling::note_resource_churn!(BindGroup, "materials::embedded_material_bind");
             bind_group
         };

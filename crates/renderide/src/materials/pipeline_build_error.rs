@@ -10,9 +10,9 @@ pub enum PipelineBuildError {
     /// Naga parse/validate or bind layout rules failed for the shader source.
     #[error(transparent)]
     Reflect(#[from] ReflectError),
-    /// The device rejected a shader module, pipeline layout, or render pipeline descriptor.
-    #[error("material pipeline validation failed: {0}")]
-    Validation(#[source] wgpu::Error),
+    /// The device rejected a shader, pipeline, layout or material bind group.
+    #[error("material GPU resource creation failed: {0}")]
+    Gpu(#[source] wgpu::Error),
     /// No runtime shader package WGSL payload for `stem`.
     #[error("shader package WGSL missing for composed stem `{0}` (run build with shaders/)")]
     MissingEmbeddedShader(String),
@@ -32,12 +32,29 @@ pub enum PipelineBuildError {
     },
 }
 
-/// Resolve the worker's thread-local scope before publishing any handles it created.
-pub(super) fn check_validation_scope(
-    scope: wgpu::ErrorScopeGuard,
-) -> Result<(), PipelineBuildError> {
-    match pollster::block_on(scope.pop()) {
-        Some(error) => Err(PipelineBuildError::Validation(error)),
-        None => Ok(()),
+/// wgpu reports Metal shader linkage failures as internal errors. Check both
+/// scopes before caching a handle, leaving OOM to the device health handler.
+pub(super) struct MaterialErrorScopes {
+    validation: wgpu::ErrorScopeGuard,
+    internal: wgpu::ErrorScopeGuard,
+}
+
+impl MaterialErrorScopes {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        Self {
+            validation,
+            internal,
+        }
+    }
+
+    pub(super) fn check(self) -> Result<(), PipelineBuildError> {
+        let validation = pollster::block_on(self.validation.pop());
+        let internal = pollster::block_on(self.internal.pop());
+        match validation.or(internal) {
+            Some(error) => Err(PipelineBuildError::Gpu(error)),
+            None => Ok(()),
+        }
     }
 }

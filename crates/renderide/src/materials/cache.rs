@@ -31,7 +31,7 @@ use crate::materials::{
     RasterFrontFace, RasterPipelineKind, RasterPrimitiveTopology,
 };
 
-use super::pipeline_build_error::{PipelineBuildError, check_validation_scope};
+use super::pipeline_build_error::{MaterialErrorScopes, PipelineBuildError};
 use super::raster_pipeline::MaterialPipelineDesc;
 
 /// Maximum raster pipelines retained (LRU eviction).
@@ -118,14 +118,14 @@ impl MaterialPipelineVariantSpec {
 /// have `len >= 2`. The forward encode loop dispatches every pipeline in order for each draw.
 pub type MaterialPipelineSet = Arc<[wgpu::RenderPipeline]>;
 
-/// Nonblocking cache lookup result.
+/// Material cache lookup result. Only interactive rendering can return `Pending`.
 pub(super) enum MaterialPipelineLookup {
     /// The requested pipeline set is available for this frame.
     Ready(MaterialPipelineSet),
     /// A background worker is building the requested pipeline set.
     Pending,
     /// The requested pipeline failed to build; callers may use a fallback.
-    Failed(String),
+    Failed(Arc<str>),
 }
 
 /// Plain-data diagnostic snapshot for the material pipeline cache.
@@ -210,12 +210,28 @@ impl PipelineWarmupDedupeCounters {
 
 struct PipelineBuildRequest {
     key: MaterialPipelineCacheKey,
-    kind: RasterPipelineKind,
     desc: MaterialPipelineDesc,
     /// Optional WGSL source override loaded by development hot reload.
     wgsl_override: Option<Arc<str>>,
     resources: PipelineBuildResources,
-    tx: crossbeam_channel::Sender<PipelineBuildOutcome>,
+}
+
+impl PipelineBuildRequest {
+    fn build(self) -> PipelineBuildOutcome {
+        let result = MaterialPipelineCache::build_pipeline_set_for(
+            self.resources,
+            &self.key.kind,
+            &self.desc,
+            self.key.variant,
+            self.key.shader_source_generation,
+            self.wgsl_override,
+        )
+        .map_err(|e| e.to_string());
+        PipelineBuildOutcome {
+            key: self.key,
+            result,
+        }
+    }
 }
 
 struct PipelineBuildResources {
@@ -226,7 +242,6 @@ struct PipelineBuildResources {
 
 struct PipelineBuildOutcome {
     key: MaterialPipelineCacheKey,
-    kind: RasterPipelineKind,
     result: Result<MaterialPipelineSet, String>,
 }
 
@@ -299,12 +314,12 @@ impl ShaderModuleCache {
             self.stats.note_miss();
             let module = {
                 profiling::scope!("materials::shader_module_create");
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let scopes = MaterialErrorScopes::new(device);
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("raster_material_shader"),
                     source: wgpu::ShaderSource::Wgsl(source.as_ref().into()),
                 });
-                check_validation_scope(scope)?;
+                scopes.check()?;
                 Arc::new(module)
             };
             self.entries
@@ -351,7 +366,7 @@ impl ShaderModuleCache {
 struct PipelineCacheShard {
     pipelines: LruCache<MaterialPipelineCacheKey, MaterialPipelineSet>,
     pending: HashSet<MaterialPipelineCacheKey>,
-    failed: HashMap<MaterialPipelineCacheKey, String>,
+    failed: HashMap<MaterialPipelineCacheKey, Arc<str>>,
 }
 
 impl PipelineCacheShard {
@@ -399,6 +414,9 @@ pub struct MaterialPipelineCache {
     limits: Arc<crate::gpu::GpuLimits>,
     shards: Box<[Mutex<PipelineCacheShard>]>,
     hasher: RandomState,
+    /// A captured frame cannot rely on another frame to install a worker's result.
+    /// Share cold builds across recording threads, without blocking interactive draws.
+    headless_builds: Option<KeyedSingleFlight<MaterialPipelineCacheKey>>,
     pipeline_build_tx: crossbeam_channel::Sender<PipelineBuildOutcome>,
     pipeline_build_rx: crossbeam_channel::Receiver<PipelineBuildOutcome>,
     stats: AtomicCacheCounters,
@@ -408,7 +426,11 @@ pub struct MaterialPipelineCache {
 
 impl MaterialPipelineCache {
     /// Creates an empty cache for `device` with the device's effective [`crate::gpu::GpuLimits`].
-    pub fn new(device: Arc<wgpu::Device>, limits: Arc<crate::gpu::GpuLimits>) -> Self {
+    pub fn new(
+        device: Arc<wgpu::Device>,
+        limits: Arc<crate::gpu::GpuLimits>,
+        headless: bool,
+    ) -> Self {
         let (pipeline_build_tx, pipeline_build_rx) = crossbeam_channel::unbounded();
         let cap = per_shard_cap();
         let shards: Box<[Mutex<PipelineCacheShard>]> = (0..PIPELINE_CACHE_SHARDS)
@@ -419,6 +441,7 @@ impl MaterialPipelineCache {
             limits,
             shards,
             hasher: RandomState::new(),
+            headless_builds: headless.then(KeyedSingleFlight::default),
             pipeline_build_tx,
             pipeline_build_rx,
             stats: AtomicCacheCounters::default(),
@@ -433,9 +456,10 @@ impl MaterialPipelineCache {
         &self.shards[idx]
     }
 
-    /// Returns the cached pipeline set or queues a background build for a miss.
+    /// Returns a cached pipeline set. On a miss, headless draws build the exact variant
+    /// before recording the draw, while interactive draws queue a background build.
     ///
-    /// On a cache hit, does not compose WGSL or run reflection; those run only on the worker.
+    /// On a cache hit, does not compose WGSL or run reflection.
     ///
     /// Recording paths invoke this concurrently from rayon workers; the per-call hot path takes
     /// one shard lock and walks pipelines/pending/failed under it. Callers must invoke
@@ -452,7 +476,7 @@ impl MaterialPipelineCache {
         profiling::scope!("materials::get_or_create_pipeline");
         let key = Self::cache_key(kind, desc, variant, shader_source_generation);
 
-        {
+        loop {
             let mut shard = self.shard_for(&key).lock();
             if let Some(hit) = shard.pipelines.get(&key).cloned() {
                 drop(shard);
@@ -463,13 +487,28 @@ impl MaterialPipelineCache {
                 drop(shard);
                 return MaterialPipelineLookup::Failed(err);
             }
-            if !shard.pending.insert(key.clone()) {
-                return MaterialPipelineLookup::Pending;
+            if let Some(builds) = &self.headless_builds {
+                // Claim the miss while it is still protected. Neither the compiler nor a
+                // waiter may hold the shard lock needed to publish the finished build.
+                let permit = builds.acquire(key.clone());
+                drop(shard);
+                match permit {
+                    SingleFlightPermit::Leader(_leader) => {
+                        let request = self.build_request(key, *desc, wgsl_override);
+                        return self.complete_pipeline_build(request.build());
+                    }
+                    SingleFlightPermit::Waiter(waiter) => {
+                        waiter.wait();
+                        continue;
+                    }
+                }
             }
+            if shard.pending.insert(key.clone()) {
+                drop(shard);
+                return self.queue_pipeline_build(key, *desc, wgsl_override);
+            }
+            return MaterialPipelineLookup::Pending;
         }
-
-        self.queue_pipeline_build(key, kind.clone(), *desc, wgsl_override);
-        MaterialPipelineLookup::Pending
     }
 
     /// Queues a pipeline build if the exact key is not already ready, pending, or failed.
@@ -482,6 +521,10 @@ impl MaterialPipelineCache {
         wgsl_override: Option<Arc<str>>,
     ) {
         profiling::scope!("materials::pipeline_warmup_dedupe");
+        // Headless lookups compile on demand. Do not race them with speculative workers.
+        if self.headless_builds.is_some() {
+            return;
+        }
         let key = Self::cache_key(kind, desc, variant, shader_source_generation);
         let outcome = {
             let mut shard = self.shard_for(&key).lock();
@@ -493,9 +536,23 @@ impl MaterialPipelineCache {
             WarmupDedupeOutcome::FailedSkip => self.warmup_stats.note_failed_skip(),
             WarmupDedupeOutcome::Queued => {
                 self.warmup_stats.note_queued();
-                self.queue_pipeline_build(key, kind.clone(), *desc, wgsl_override);
+                self.queue_pipeline_build(key, *desc, wgsl_override);
             }
         }
+    }
+
+    /// Keep only fingerprints for diagnostics so a warning does not retain evicted
+    /// pipeline keys and shader names. A pending warning must not hide a later error.
+    pub(super) fn warning_key(
+        &self,
+        kind: &RasterPipelineKind,
+        desc: &MaterialPipelineDesc,
+        variant: MaterialPipelineVariantSpec,
+        shader_source_generation: u64,
+        lookup: &MaterialPipelineLookup,
+    ) -> u64 {
+        let key = Self::cache_key(kind, desc, variant, shader_source_generation);
+        self.hasher.hash_one((key, std::mem::discriminant(lookup)))
     }
 
     fn cache_key(
@@ -515,18 +572,15 @@ impl MaterialPipelineCache {
         }
     }
 
-    fn queue_pipeline_build(
+    fn build_request(
         &self,
         key: MaterialPipelineCacheKey,
-        kind: RasterPipelineKind,
         desc: MaterialPipelineDesc,
         wgsl_override: Option<Arc<str>>,
-    ) {
+    ) -> PipelineBuildRequest {
         self.stats.note_miss();
-
-        let request = PipelineBuildRequest {
-            key: key.clone(),
-            kind: kind.clone(),
+        PipelineBuildRequest {
+            key,
             desc,
             wgsl_override,
             resources: PipelineBuildResources {
@@ -534,14 +588,29 @@ impl MaterialPipelineCache {
                 device: self.device.clone(),
                 limits: self.limits.clone(),
             },
-            tx: self.pipeline_build_tx.clone(),
-        };
-        if let Err(e) = spawn_pipeline_build(request) {
-            let mut shard = self.shard_for(&key).lock();
-            shard.pending.remove(&key);
-            shard.failed.insert(key, e.clone());
-            drop(shard);
-            logger::warn!("MaterialPipelineCache: could not queue {kind:?} pipeline build: {e}");
+        }
+    }
+
+    fn queue_pipeline_build(
+        &self,
+        key: MaterialPipelineCacheKey,
+        desc: MaterialPipelineDesc,
+        wgsl_override: Option<Arc<str>>,
+    ) -> MaterialPipelineLookup {
+        let request = self.build_request(key, desc, wgsl_override);
+        match material_pipeline_compile_pool() {
+            Ok(pool) => {
+                let tx = self.pipeline_build_tx.clone();
+                pool.spawn(move || {
+                    profiling::scope!("materials::async_pipeline_compile");
+                    let _ = tx.send(request.build());
+                });
+                MaterialPipelineLookup::Pending
+            }
+            Err(e) => self.complete_pipeline_build(PipelineBuildOutcome {
+                key: request.key,
+                result: Err(e),
+            }),
         }
     }
 
@@ -567,17 +636,21 @@ impl MaterialPipelineCache {
         self.complete_pipeline_build(outcome);
     }
 
-    fn complete_pipeline_build(&self, outcome: PipelineBuildOutcome) {
+    fn complete_pipeline_build(&self, outcome: PipelineBuildOutcome) -> MaterialPipelineLookup {
         match outcome.result {
-            Ok(set) => self.insert_completed_pipeline_set(outcome.key, set),
+            Ok(set) => {
+                self.insert_completed_pipeline_set(outcome.key, set.clone());
+                MaterialPipelineLookup::Ready(set)
+            }
             Err(e) => {
-                logger::warn!(
-                    "MaterialPipelineCache: async pipeline build failed for {:?}: {e}",
-                    outcome.kind
-                );
+                // Keep the full error for the draw that needs this variant. The registry
+                // logs it once together with the actual fallback or skip decision.
+                let e: Arc<str> = Arc::from(e);
                 let mut shard = self.shard_for(&outcome.key).lock();
                 shard.pending.remove(&outcome.key);
-                shard.failed.insert(outcome.key, e);
+                shard.failed.insert(outcome.key, e.clone());
+                drop(shard);
+                MaterialPipelineLookup::Failed(e)
             }
         }
     }
@@ -745,33 +818,6 @@ fn validate_embedded_required_features(
     })
 }
 
-fn spawn_pipeline_build(request: PipelineBuildRequest) -> Result<(), String> {
-    let pool = material_pipeline_compile_pool()?;
-    pool.spawn(move || {
-        profiling::scope!("materials::async_pipeline_compile");
-        let PipelineBuildRequest {
-            key,
-            kind,
-            desc,
-            wgsl_override,
-            resources,
-            tx,
-        } = request;
-        let shader_source_generation = key.shader_source_generation;
-        let result = MaterialPipelineCache::build_pipeline_set_for(
-            resources,
-            &kind,
-            &desc,
-            key.variant,
-            shader_source_generation,
-            wgsl_override,
-        )
-        .map_err(|e| e.to_string());
-        let _ = tx.send(PipelineBuildOutcome { key, kind, result });
-    });
-    Ok(())
-}
-
 /// Maximum number of background workers dedicated to material pipeline compilation.
 const MATERIAL_PIPELINE_MAX_WORKERS: usize = 4;
 
@@ -928,7 +974,7 @@ mod tests {
         let kind = RasterPipelineKind::EmbeddedStem(Arc::from("unlit_default"));
         let key = MaterialPipelineCache::cache_key(&kind, &base_desc(), base_variant(), 1);
         let mut shard = PipelineCacheShard::new(per_shard_cap());
-        shard.failed.insert(key.clone(), "failed".to_string());
+        shard.failed.insert(key.clone(), Arc::from("failed"));
 
         assert_eq!(
             claim_warmup_key(&mut shard, key),
