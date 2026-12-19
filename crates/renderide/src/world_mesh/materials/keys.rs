@@ -117,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn material_slots_collect_drawable_slots_and_skip_malformed_negative_ids() {
+    fn material_slots_collect_drawable_slots_and_skip_negative_ids() {
         let mut scene = SceneCoordinator::new();
         let id = RenderSpaceId(1);
         let mut renderer = renderer_with_mesh_asset(0);
@@ -143,7 +143,7 @@ mod tests {
 
         let mut out = Vec::new();
         collect_material_keys_into(&scene, id, &mut out);
-        assert_eq!(out, vec![(5, Some(11)), (-1, None), (9, None)]);
+        assert_eq!(out, vec![(5, Some(11)), (9, None)]);
     }
 
     #[test]
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_primary_material_falls_back_to_null_without_property_block() {
+    fn missing_primary_material_produces_no_key() {
         let mut scene = SceneCoordinator::new();
         let id = RenderSpaceId(1);
         let renderer = StaticMeshRenderer {
@@ -179,7 +179,7 @@ mod tests {
 
         let mut out = Vec::new();
         collect_material_keys_into(&scene, id, &mut out);
-        assert_eq!(out, vec![(-1, None)]);
+        assert!(out.is_empty());
     }
 
     #[test]

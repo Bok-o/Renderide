@@ -298,6 +298,26 @@ mod tests {
     use crate::shared::ShadowCastMode;
 
     #[test]
+    fn null_slots_skip_draws_without_shifting_or_replacing_stacked_materials() {
+        use crate::world_mesh::materials::normalized_material_slot;
+
+        let draws = |ids: &[i32], submeshes: &[(u32, u32)]| {
+            ids.iter()
+                .enumerate()
+                .filter_map(|(slot, &id)| {
+                    let (material, _) = normalized_material_slot(id, None)?;
+                    Some((material, stacked_material_submesh_range(slot, submeshes)?))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(draws(&[5, -1], &[(0, 3)]), vec![(5, (0, 3))]);
+        assert_eq!(
+            draws(&[0, -1, 7, 9, -1], &[(0, 3), (3, 6), (9, 3)]),
+            vec![(0, (0, 3)), (7, (9, 3)), (9, (9, 3))]
+        );
+    }
+
+    #[test]
     fn stacked_material_submesh_range_reuses_last_submesh_for_extra_slots() {
         let submeshes = [(0, 3), (3, 6)];
 
