@@ -6,6 +6,8 @@
 
 mod state_snapshot;
 
+pub use state_snapshot::UnsentInput;
+
 use glam::{IVec2, Vec2};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::keyboard::ModifiersState;
@@ -354,5 +356,41 @@ mod tests {
         let logical: LogicalSize<f64> = physical.to_logical(2.0);
         assert_eq!(logical.width.round() as u32, 960);
         assert_eq!(logical.height.round() as u32, 540);
+    }
+
+    #[test]
+    fn requeue_unsent_restores_drop_text_and_deltas_ahead_of_new_input() {
+        let mut w = WindowInputAccumulator::default();
+        w.push_dropped_file_path("first.png".into());
+        w.push_key_text("a");
+        w.mouse_delta = Vec2::new(1.0, 2.0);
+        w.scroll_delta = Vec2::new(0.0, 3.0);
+        let taken = w.take_input_state(false);
+        let unsent = super::UnsentInput::capture(&taken);
+        assert_eq!(unsent.dropped_path_count(), 1);
+
+        w.push_dropped_file_path("second.png".into());
+        w.push_key_text("b");
+        w.requeue_unsent(unsent);
+
+        let next = w.take_input_state(false);
+        let drop = next
+            .window
+            .and_then(|window| window.drag_and_drop_event)
+            .expect("drop requeued");
+        assert_eq!(
+            drop.paths,
+            vec![
+                Some("first.png".to_string()),
+                Some("second.png".to_string())
+            ]
+        );
+        assert_eq!(
+            next.keyboard.and_then(|k| k.type_delta).as_deref(),
+            Some("ab")
+        );
+        let mouse = next.mouse.expect("mouse");
+        assert_eq!(mouse.direct_delta, Vec2::new(1.0, 2.0));
+        assert_eq!(mouse.scroll_wheel_delta, Vec2::new(0.0, 3.0));
     }
 }
