@@ -1,22 +1,24 @@
 //! Headless offscreen driver loop.
 
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use crate::crash_context::{self, RenderMode, TargetMode, TickPhase};
 use crate::diagnostics::Heartbeat;
 use crate::gpu::GpuContext;
-use crate::gpu::driver_thread::DriverWaitError;
 use crate::ipc::HeadlessParams;
 use crate::log_throttle::LogThrottle;
 use crate::run_error::RunError;
 use crate::runtime::{RendererRuntime, TickOutcome};
 use crate::shared::InputState;
 
-use super::super::bootstrap::{ExternalShutdownCoordinator, GpuStartupConfig};
+use super::super::bootstrap::{
+    ExternalShutdownCoordinator, GpuStartupConfig, wait_for_renderer_init_data,
+};
 use super::super::exit::{ExitReason, RunExit};
-use super::readback;
-use super::schedule::{HeadlessSchedule, HeadlessTickKind};
+use super::readback::{HeadlessReadbackError, PendingPng};
+use super::schedule::{CaptureDecision, HeadlessSchedule, HeadlessTickKind};
 
 /// Sleep granularity inside the headless tick loop.
 const HEADLESS_TICK_SLEEP: Duration = Duration::from_millis(5);
@@ -50,6 +52,7 @@ struct HeadlessDriver<'a> {
     external_shutdown: Option<ExternalShutdownCoordinator>,
     gpu: GpuContext,
     schedule: HeadlessSchedule,
+    readback: Option<PendingPng>,
     frames_written: u64,
 }
 
@@ -57,12 +60,18 @@ struct HeadlessDriver<'a> {
 fn begin_headless_tick(
     schedule: &HeadlessSchedule,
     now: Instant,
+    readback_pending: bool,
+    builds_completed: bool,
     main_heartbeat: Option<&Heartbeat>,
 ) -> HeadlessTickKind {
     if let Some(heartbeat) = main_heartbeat {
         heartbeat.pet();
     }
-    schedule.tick_kind(now)
+    if readback_pending {
+        HeadlessTickKind::LockstepOnly
+    } else {
+        schedule.tick_kind(now, builds_completed)
+    }
 }
 
 impl<'a> HeadlessDriver<'a> {
@@ -92,6 +101,11 @@ impl<'a> HeadlessDriver<'a> {
         ))
         .map_err(RunError::gpu)?;
         runtime.attach_gpu(&gpu);
+        // The host starts its asset-ack clock as soon as we reply to init. Headless
+        // setup needs no host window data, so finish cold GPU setup before that reply.
+        if runtime.is_ipc_connected() {
+            wait_for_renderer_init_data(runtime)?;
+        }
         let schedule = HeadlessSchedule::new(params.interval_ms, Instant::now());
 
         Ok(Self {
@@ -100,6 +114,7 @@ impl<'a> HeadlessDriver<'a> {
             external_shutdown,
             gpu,
             schedule,
+            readback: None,
             frames_written: 0,
         })
     }
@@ -120,7 +135,13 @@ impl<'a> HeadlessDriver<'a> {
             }
 
             let now = Instant::now();
-            let tick_kind = begin_headless_tick(&self.schedule, now, main_heartbeat);
+            let tick_kind = begin_headless_tick(
+                &self.schedule,
+                now,
+                self.readback.is_some(),
+                self.runtime.has_pipeline_build_completions(),
+                main_heartbeat,
+            );
             crash_context::set_tick_phase(TickPhase::Headless);
             self.runtime.tick_frame_wall_clock_begin(now);
             let outcome = self.run_tick(tick_kind);
@@ -128,7 +149,7 @@ impl<'a> HeadlessDriver<'a> {
             if let Some(exit) = self.handle_tick_outcome(outcome) {
                 return exit;
             }
-            // The synchronous PNG readback and cadence sleep can both block.
+            // PNG encoding, filesystem writes and the cadence sleep can block.
             let _pause = main_heartbeat.map(Heartbeat::pause);
             self.after_tick(tick_kind, render_skipped);
         }
@@ -155,11 +176,8 @@ impl<'a> HeadlessDriver<'a> {
         match kind {
             HeadlessTickKind::FullFrame => {
                 profiling::scope!("headless::full_frame");
-                let outcome = self
-                    .runtime
-                    .tick_one_frame(&mut self.gpu, InputState::default());
-                self.schedule.complete_full_frame(Instant::now());
-                outcome
+                self.runtime
+                    .tick_one_frame(&mut self.gpu, InputState::default())
             }
             HeadlessTickKind::LockstepOnly => {
                 profiling::scope!("headless::lockstep_tick");
@@ -212,7 +230,14 @@ impl<'a> HeadlessDriver<'a> {
     fn after_tick(&mut self, kind: HeadlessTickKind, render_skipped: bool) {
         if kind == HeadlessTickKind::FullFrame && !render_skipped && self.gpu.driver_ready().is_ok()
         {
-            self.maybe_write_frame_png();
+            self.capture_rendered_frame();
+        }
+        if let Some(readback) = &self.readback
+            && let Poll::Ready(result) =
+                readback.poll_and_write(self.gpu.device(), &self.params.output_path)
+        {
+            self.readback = None;
+            self.finish_capture(result);
         }
         self.runtime
             .tick_frame_render_time_end(self.gpu.last_completed_gpu_render_time_seconds());
@@ -221,17 +246,33 @@ impl<'a> HeadlessDriver<'a> {
         std::thread::sleep(HEADLESS_TICK_SLEEP);
     }
 
-    fn maybe_write_frame_png(&mut self) {
-        if self.gpu.headless_color_texture().is_none() {
-            return;
+    fn capture_rendered_frame(&mut self) {
+        let pending = self.runtime.take_pending_draw_pipelines();
+        match self
+            .schedule
+            .finish_render(Instant::now(), !pending.is_empty())
+        {
+            CaptureDecision::Defer => return,
+            CaptureDecision::TimedOut => {
+                logger::warn!(
+                    "Headless capture deadline reached, writing frame with pending material pipelines: {pending:?}"
+                );
+            }
+            CaptureDecision::Ready => {}
         }
-        match readback::readback_and_write_png_atomically(&self.gpu, &self.params.output_path) {
+        match PendingPng::start(&self.gpu) {
+            Ok(readback) => self.readback = Some(readback),
+            Err(error) => self.finish_capture(Err(error)),
+        }
+    }
+
+    fn finish_capture(&mut self, result: Result<(), HeadlessReadbackError>) {
+        self.runtime.note_frame_render_attempted();
+        match result {
             Ok(()) => {
                 self.frames_written = self.frames_written.saturating_add(1);
                 logger::trace!("Headless wrote PNG #{}", self.frames_written);
             }
-            // The driver already logged the timeout. Keep the last PNG until the next frame.
-            Err(readback::HeadlessReadbackError::Driver(DriverWaitError::NotReady)) => {}
             Err(e) => {
                 if let Some(occurrence) = HEADLESS_READBACK_FAILURE_LOG.should_log(8, 64) {
                     logger::warn!("Headless PNG write failed: {e} occurrence={occurrence}");
@@ -252,12 +293,31 @@ mod tests {
         for expected in [HeadlessTickKind::FullFrame, HeadlessTickKind::LockstepOnly] {
             Heartbeat::assert_petted_during(|heartbeat| {
                 assert_eq!(
-                    begin_headless_tick(&schedule, now, Some(heartbeat)),
+                    begin_headless_tick(&schedule, now, false, false, Some(heartbeat)),
                     expected
                 );
             });
-            assert_eq!(begin_headless_tick(&schedule, now, None), expected);
-            schedule.complete_full_frame(now);
+            assert_eq!(
+                begin_headless_tick(&schedule, now, false, false, None),
+                expected
+            );
+            schedule.finish_render(now, false);
         }
+    }
+
+    #[test]
+    fn a_slow_readback_keeps_servicing_ticks_without_submitting_another_copy() {
+        let now = Instant::now();
+        let schedule = HeadlessSchedule::new(1, now);
+        Heartbeat::assert_petted_during(|heartbeat| {
+            assert_eq!(
+                begin_headless_tick(&schedule, now, true, true, Some(heartbeat)),
+                HeadlessTickKind::LockstepOnly
+            );
+        });
+        assert_eq!(
+            begin_headless_tick(&schedule, now, false, false, None),
+            HeadlessTickKind::FullFrame
+        );
     }
 }

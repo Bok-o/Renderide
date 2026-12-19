@@ -27,7 +27,13 @@ fn reflection_probe_importance_mask(draw: dt::PerDrawUniforms) -> u32 {
     return dt::reflection_probe_importance_mask(draw);
 }
 
+// A headless batch with no selected probes can omit the cubemap filtering paths.
+override renderide_no_reflection_probes: bool = false;
+
 fn has_reflection_probe_selection(draw: dt::PerDrawUniforms) -> bool {
+    if (renderide_no_reflection_probes) {
+        return false;
+    }
     return dt::has_reflection_probe_selection(draw);
 }
 

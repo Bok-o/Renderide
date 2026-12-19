@@ -5,8 +5,7 @@ pub(crate) const STATIC_VARIANT_BITS_MODE_OVERRIDE: &str = "renderide_static_var
 /// WGSL override carrying the static shader-specific variant bitmask.
 pub(crate) const STATIC_VARIANT_BITS_OVERRIDE: &str = "renderide_static_variant_bits";
 
-const STATIC_VARIANT_BITS_DISABLED: u32 = 0;
-const STATIC_VARIANT_BITS_ENABLED: u32 = 1;
+const NO_REFLECTION_PROBES_OVERRIDE: &str = "renderide_no_reflection_probes";
 
 /// Pipeline-cache selector for material shader specialization constants.
 ///
@@ -14,7 +13,8 @@ const STATIC_VARIANT_BITS_ENABLED: u32 = 1;
 /// never changes the Renderite.Unity / Renderite.Shared wire contract.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MaterialShaderSpecializationKey {
-    static_variant_bits_mode: u32,
+    use_static_variant_bits: bool,
+    no_reflection_probes: bool,
     static_variant_bits: u32,
 }
 
@@ -22,7 +22,8 @@ impl MaterialShaderSpecializationKey {
     /// Returns a key that keeps shader variant decoding on the runtime material uniform.
     pub(crate) const fn disabled() -> Self {
         Self {
-            static_variant_bits_mode: STATIC_VARIANT_BITS_DISABLED,
+            use_static_variant_bits: false,
+            no_reflection_probes: false,
             static_variant_bits: 0,
         }
     }
@@ -30,7 +31,8 @@ impl MaterialShaderSpecializationKey {
     /// Returns a key that exposes the given variant bitmask as pipeline constants.
     pub(crate) const fn from_variant_bits(bits: u32) -> Self {
         Self {
-            static_variant_bits_mode: STATIC_VARIANT_BITS_ENABLED,
+            use_static_variant_bits: true,
+            no_reflection_probes: false,
             static_variant_bits: bits,
         }
     }
@@ -45,7 +47,18 @@ impl MaterialShaderSpecializationKey {
 
     /// Returns whether static variant-bit specialization is enabled.
     pub(crate) const fn is_enabled(self) -> bool {
-        self.static_variant_bits_mode == STATIC_VARIANT_BITS_ENABLED
+        self.use_static_variant_bits
+    }
+
+    /// Specialize an ordinary headless batch with no selected reflection probes.
+    /// Missing keyword metadata packs zero into `_RenderideVariantBits`, so that
+    /// case can use the same static branch elimination as an explicit zero mask.
+    pub(crate) const fn without_reflection_probes(self) -> Self {
+        Self {
+            use_static_variant_bits: true,
+            no_reflection_probes: true,
+            ..self
+        }
     }
 
     /// Disables the key unless the actual WGSL source declares the specialization override.
@@ -62,25 +75,22 @@ impl MaterialShaderSpecializationKey {
         self,
         wgsl_source: &'a str,
     ) -> MaterialShaderSpecializationConstants<'a> {
+        let mut constants = MaterialShaderSpecializationConstants::default();
         if self.is_enabled()
             && let Some(names) = override_names_for_wgsl_source(wgsl_source)
         {
-            MaterialShaderSpecializationConstants {
-                entries: [
-                    (names.mode, f64::from(self.static_variant_bits_mode)),
-                    (names.bits, f64::from(self.static_variant_bits)),
-                ],
-                len: 2,
-            }
-        } else {
-            MaterialShaderSpecializationConstants {
-                entries: [
-                    (STATIC_VARIANT_BITS_MODE_OVERRIDE, 0.0),
-                    (STATIC_VARIANT_BITS_OVERRIDE, 0.0),
-                ],
-                len: 0,
+            constants.entries[0] = (names.mode, 1.0);
+            constants.entries[1] = (names.bits, f64::from(self.static_variant_bits));
+            constants.len = 2;
+            if self.no_reflection_probes
+                && let Some(name) =
+                    override_name_for_wgsl_source(wgsl_source, NO_REFLECTION_PROBES_OVERRIDE)
+            {
+                constants.entries[2] = (name, 1.0);
+                constants.len = 3;
             }
         }
+        constants
     }
 }
 
@@ -117,9 +127,9 @@ fn override_name_for_wgsl_source<'a>(wgsl_source: &'a str, base_name: &str) -> O
 }
 
 /// Borrowable fixed storage for `wgpu::PipelineCompilationOptions::constants`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MaterialShaderSpecializationConstants<'a> {
-    entries: [(&'a str, f64); 2],
+    entries: [(&'a str, f64); 3],
     len: usize,
 }
 
@@ -140,6 +150,38 @@ mod tests {
             .pipeline_constants_for_wgsl_source(mangled_override_source());
 
         assert!(constants.as_slice().is_empty());
+    }
+
+    #[test]
+    fn empty_probe_batch_preserves_keyword_bits_and_only_sets_declared_overrides() {
+        let source = format!(
+            "{}override renderide_no_reflection_probesX_naga_oil_mod_TEST: bool = false;",
+            mangled_override_source()
+        );
+        for bits in [None, Some(0x400)] {
+            let key = MaterialShaderSpecializationKey::from_optional_variant_bits(bits);
+            let empty = key.without_reflection_probes();
+            assert_ne!(empty, key);
+            let constants = empty.pipeline_constants_for_wgsl_source(&source);
+            assert_eq!(
+                constants.as_slice(),
+                &[
+                    ("renderide_static_variant_bits_modeX_naga_oil_mod_TEST", 1.0),
+                    (
+                        "renderide_static_variant_bitsX_naga_oil_mod_TEST",
+                        f64::from(bits.unwrap_or(0))
+                    ),
+                    ("renderide_no_reflection_probesX_naga_oil_mod_TEST", 1.0),
+                ]
+            );
+            assert_eq!(
+                empty
+                    .pipeline_constants_for_wgsl_source(mangled_override_source())
+                    .as_slice()
+                    .len(),
+                2
+            );
+        }
     }
 
     #[test]

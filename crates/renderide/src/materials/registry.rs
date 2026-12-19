@@ -52,6 +52,9 @@ pub struct MaterialRegistry {
     asset_graph: MaterialAssetGraph,
     cache: MaterialPipelineCache,
     warned: Mutex<HashSet<u64>>,
+    /// Only headless captures need to know which draws missed a pipeline. Recording
+    /// workers share this set, but speculative warmups never contribute to it.
+    pending_draws: Option<Mutex<HashSet<RasterPipelineKind>>>,
 }
 
 impl MaterialRegistry {
@@ -80,7 +83,14 @@ impl MaterialRegistry {
                 return Some(MaterialPipelineResolution::new(kind.clone(), p));
             }
             MaterialPipelineLookup::Ready(_) => "empty pipeline set",
-            MaterialPipelineLookup::Pending => "pipeline build pending",
+            MaterialPipelineLookup::Pending => {
+                // Record the requested kind even if the recursive Null lookup succeeds.
+                // Diagnostic deduplication must not hide misses on subsequent frames.
+                if let Some(pending) = &self.pending_draws {
+                    pending.lock().insert(kind.clone());
+                }
+                "pipeline build pending"
+            }
             MaterialPipelineLookup::Failed(ref err) => err.as_ref(),
         };
         let fallback = match kind {
@@ -96,8 +106,7 @@ impl MaterialRegistry {
             } else {
                 "skipping batch"
             };
-            // Interactive builds are asynchronous, so a pending pipeline is routine at
-            // startup; only empty or failed pipeline sets indicate a defect.
+            // Pending pipelines are routine at startup in both modes.
             if matches!(lookup, MaterialPipelineLookup::Pending) {
                 logger::debug!(
                     "Material pipeline {kind:?} (shader_asset_id={shader_asset_id:?}, \
@@ -148,8 +157,9 @@ impl MaterialRegistry {
             .register_global_uniform("Renderide_ViewProjection", GlobalUniformValueType::Mat4);
         Self {
             asset_graph,
-            cache: MaterialPipelineCache::new(device, limits, headless),
+            cache: MaterialPipelineCache::new(device, limits),
             warned: Mutex::default(),
+            pending_draws: headless.then(Mutex::default),
         }
     }
 
@@ -195,7 +205,7 @@ impl MaterialRegistry {
         })
     }
 
-    /// Queues a background build for an interactive draw. Headless draws build on demand.
+    /// Queues a background build without marking the pipeline as needed for capture.
     pub(crate) fn queue_pipeline_warmup(
         &self,
         kind: &RasterPipelineKind,
@@ -232,12 +242,31 @@ impl MaterialRegistry {
             .variant_bits_for_shader_asset(shader_asset_id)
     }
 
-    /// Drains finished background pipeline builds into the cache.
-    ///
-    /// Invoked once per frame from the renderer's tick before per-view recording so worker
-    /// threads never touch the completion channel or the pending/failed mutexes during draw.
+    /// Whether this registry serves offscreen headless captures.
+    pub(crate) fn is_headless(&self) -> bool {
+        self.pending_draws.is_some()
+    }
+
+    /// Allows headless retries to sleep between worker completions without waiting on a worker.
+    pub(crate) fn has_pipeline_build_completions(&self) -> bool {
+        self.cache.has_pipeline_build_completions()
+    }
+
+    /// Begin a render submission with a fresh set of draw misses. In particular,
+    /// one-shot camera work earlier in the tick must not delay the main PNG.
     pub fn drain_pipeline_build_completions(&self) {
+        if let Some(pending) = &self.pending_draws {
+            pending.lock().clear();
+        }
         self.cache.drain_pipeline_build_completions();
+    }
+
+    /// Takes the pending kinds observed by actual draws in the just-recorded submission.
+    pub(crate) fn take_pending_draw_pipelines(&self) -> HashSet<RasterPipelineKind> {
+        self.pending_draws
+            .as_ref()
+            .map(|pending| std::mem::take(&mut *pending.lock()))
+            .unwrap_or_default()
     }
 
     /// Enables or disables development WGSL hot reload polling.
@@ -316,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_first_frame_resolves_pbs_with_macos_metal_limits() {
+    fn headless_pbs_retries_cold_draws_with_macos_metal_limits() {
         // wgpu-hal 29 Metal (macOS) and the Apple Paravirtual CI adapter. Keep
         // unrelated limits conservative and validate the actual packaged shader.
         let device = wgpu::DeviceDescriptor {
@@ -334,35 +363,83 @@ mod tests {
         let (registry, mut desc, variant) = setup_with_device(&device, true);
         desc.depth_stencil_format = Some(wgpu::TextureFormat::Depth32FloatStencil8);
         let kind = RasterPipelineKind::EmbeddedStem(Arc::from("pbsmetallic_default"));
-        // Frame order is significant. There is no second completion drain before capture.
+        // Frame order is significant. No worker result is visible until a later drain.
         registry.drain_pipeline_build_completions();
         registry.queue_pipeline_warmup(&kind, &desc, variant);
+        assert!(registry.take_pending_draw_pipelines().is_empty());
         std::thread::scope(|scope| {
             for shader_id in 220..224 {
                 let registry = &registry;
                 let kind = &kind;
                 scope.spawn(move || {
-                    let resolved = registry
-                        .pipeline_for_resolved_kind(shader_id, kind, &desc, variant)
-                        .expect("first capture must draw");
-                    assert_eq!(&resolved.kind, kind);
-                    assert!(!resolved.pipelines.is_empty());
+                    assert!(
+                        registry
+                            .pipeline_for_resolved_kind(shader_id, kind, &desc, variant)
+                            .is_none()
+                    );
                 });
             }
         });
+        assert_eq!(
+            registry.take_pending_draw_pipelines(),
+            HashSet::from([kind.clone(), RasterPipelineKind::Null])
+        );
+        assert_eq!(registry.pipeline_cache_diagnostics().pending_entries, 2);
+        registry.cache.finish_one_build_for_tests();
+        registry.cache.finish_one_build_for_tests();
+        for shader_id in 220..224 {
+            let resolved = registry
+                .pipeline_for_resolved_kind(shader_id, &kind, &desc, variant)
+                .expect("ready PBS draw");
+            assert_eq!(resolved.kind, kind);
+            assert!(!resolved.pipelines.is_empty());
+        }
+        assert!(registry.take_pending_draw_pipelines().is_empty());
         let stats = registry.pipeline_cache_diagnostics();
-        assert_eq!(stats.insertions, 1);
-        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.insertions, 2);
+        assert_eq!(stats.misses, 2);
         assert_eq!(stats.pending_entries, 0);
         assert_eq!(stats.failed_entries, 0);
-        assert!(registry.warned.lock().is_empty());
+        assert_eq!(registry.warned.lock().len(), 2);
+
+        // The matrix scene has no probes. Its specialized pipeline must validate
+        // with the same Metal limits and coexist with the general pipeline.
+        let no_probes = MaterialPipelineVariantSpec {
+            shader_specialization: variant.shader_specialization.without_reflection_probes(),
+            ..variant
+        };
+        registry.queue_pipeline_warmup(&kind, &desc, no_probes);
+        assert!(registry.take_pending_draw_pipelines().is_empty());
+        registry.cache.finish_one_build_for_tests();
+        let specialized = registry
+            .pipeline_for_resolved_kind(220, &kind, &desc, no_probes)
+            .expect("ready PBS draw without reflection probes");
+        assert_eq!(specialized.kind, kind);
+        assert_eq!(registry.pipeline_cache_diagnostics().insertions, 3);
     }
 
     #[test]
-    fn headless_validation_failure_resolves_null_in_the_same_frame() {
+    fn headless_ready_null_does_not_mask_pending_pbs_or_wait_on_permanent_failure() {
         // The default 16 sampled textures cannot fit the 9 frame + 9 PBS textures.
         let (registry, desc, variant) = setup_with_device(&wgpu::DeviceDescriptor::default(), true);
         let kind = RasterPipelineKind::EmbeddedStem(Arc::from("pbsmetallic_default"));
+        assert!(registry.null_pipeline_for_variant(&desc, variant).is_none());
+        assert_eq!(
+            registry.take_pending_draw_pipelines(),
+            HashSet::from([RasterPipelineKind::Null])
+        );
+        registry.cache.finish_one_build_for_tests();
+        for _ in 0..2 {
+            let fallback = registry
+                .pipeline_for_resolved_kind(220, &kind, &desc, variant)
+                .expect("Null is already available");
+            assert_eq!(fallback.kind, RasterPipelineKind::Null);
+            assert_eq!(
+                registry.take_pending_draw_pipelines(),
+                HashSet::from([kind.clone()])
+            );
+        }
+        registry.cache.finish_one_build_for_tests();
         for shader_id in 220..224 {
             let resolved = registry
                 .pipeline_for_resolved_kind(shader_id, &kind, &desc, variant)
@@ -372,7 +449,8 @@ mod tests {
         let stats = registry.pipeline_cache_diagnostics();
         assert_eq!(stats.failed_entries, 1);
         assert_eq!(stats.pending_entries, 0);
-        assert_eq!(registry.warned.lock().len(), 1);
+        assert!(registry.take_pending_draw_pipelines().is_empty());
+        assert_eq!(registry.warned.lock().len(), 3);
     }
 
     #[test]
@@ -393,6 +471,7 @@ mod tests {
         // Neither worker result is visible until a later frame drains it.
         assert!(resolve().is_none());
         assert!(resolve().is_none());
+        assert!(registry.take_pending_draw_pipelines().is_empty());
         assert_eq!(registry.warned.lock().len(), 2);
         registry.cache.finish_one_build_for_tests();
         registry.cache.finish_one_build_for_tests();

@@ -118,7 +118,7 @@ impl MaterialPipelineVariantSpec {
 /// have `len >= 2`. The forward encode loop dispatches every pipeline in order for each draw.
 pub type MaterialPipelineSet = Arc<[wgpu::RenderPipeline]>;
 
-/// Material cache lookup result. Only interactive rendering can return `Pending`.
+/// Nonblocking material cache lookup result.
 pub(super) enum MaterialPipelineLookup {
     /// The requested pipeline set is available for this frame.
     Ready(MaterialPipelineSet),
@@ -414,9 +414,6 @@ pub struct MaterialPipelineCache {
     limits: Arc<crate::gpu::GpuLimits>,
     shards: Box<[Mutex<PipelineCacheShard>]>,
     hasher: RandomState,
-    /// A captured frame cannot rely on another frame to install a worker's result.
-    /// Share cold builds across recording threads, without blocking interactive draws.
-    headless_builds: Option<KeyedSingleFlight<MaterialPipelineCacheKey>>,
     pipeline_build_tx: crossbeam_channel::Sender<PipelineBuildOutcome>,
     pipeline_build_rx: crossbeam_channel::Receiver<PipelineBuildOutcome>,
     stats: AtomicCacheCounters,
@@ -426,11 +423,7 @@ pub struct MaterialPipelineCache {
 
 impl MaterialPipelineCache {
     /// Creates an empty cache for `device` with the device's effective [`crate::gpu::GpuLimits`].
-    pub fn new(
-        device: Arc<wgpu::Device>,
-        limits: Arc<crate::gpu::GpuLimits>,
-        headless: bool,
-    ) -> Self {
+    pub fn new(device: Arc<wgpu::Device>, limits: Arc<crate::gpu::GpuLimits>) -> Self {
         let (pipeline_build_tx, pipeline_build_rx) = crossbeam_channel::unbounded();
         let cap = per_shard_cap();
         let shards: Box<[Mutex<PipelineCacheShard>]> = (0..PIPELINE_CACHE_SHARDS)
@@ -441,7 +434,6 @@ impl MaterialPipelineCache {
             limits,
             shards,
             hasher: RandomState::new(),
-            headless_builds: headless.then(KeyedSingleFlight::default),
             pipeline_build_tx,
             pipeline_build_rx,
             stats: AtomicCacheCounters::default(),
@@ -456,10 +448,8 @@ impl MaterialPipelineCache {
         &self.shards[idx]
     }
 
-    /// Returns a cached pipeline set. On a miss, headless draws build the exact variant
-    /// before recording the draw, while interactive draws queue a background build.
-    ///
-    /// On a cache hit, does not compose WGSL or run reflection.
+    /// Returns a cached pipeline set or queues a background build. WGSL composition,
+    /// reflection and compilation all run on the material workers.
     ///
     /// Recording paths invoke this concurrently from rayon workers; the per-call hot path takes
     /// one shard lock and walks pipelines/pending/failed under it. Callers must invoke
@@ -476,7 +466,7 @@ impl MaterialPipelineCache {
         profiling::scope!("materials::get_or_create_pipeline");
         let key = Self::cache_key(kind, desc, variant, shader_source_generation);
 
-        loop {
+        {
             let mut shard = self.shard_for(&key).lock();
             if let Some(hit) = shard.pipelines.get(&key).cloned() {
                 drop(shard);
@@ -487,28 +477,11 @@ impl MaterialPipelineCache {
                 drop(shard);
                 return MaterialPipelineLookup::Failed(err);
             }
-            if let Some(builds) = &self.headless_builds {
-                // Claim the miss while it is still protected. Neither the compiler nor a
-                // waiter may hold the shard lock needed to publish the finished build.
-                let permit = builds.acquire(key.clone());
-                drop(shard);
-                match permit {
-                    SingleFlightPermit::Leader(_leader) => {
-                        let request = self.build_request(key, *desc, wgsl_override);
-                        return self.complete_pipeline_build(request.build());
-                    }
-                    SingleFlightPermit::Waiter(waiter) => {
-                        waiter.wait();
-                        continue;
-                    }
-                }
+            if !shard.pending.insert(key.clone()) {
+                return MaterialPipelineLookup::Pending;
             }
-            if shard.pending.insert(key.clone()) {
-                drop(shard);
-                return self.queue_pipeline_build(key, *desc, wgsl_override);
-            }
-            return MaterialPipelineLookup::Pending;
         }
+        self.queue_pipeline_build(key, *desc, wgsl_override)
     }
 
     /// Queues a pipeline build if the exact key is not already ready, pending, or failed.
@@ -521,10 +494,6 @@ impl MaterialPipelineCache {
         wgsl_override: Option<Arc<str>>,
     ) {
         profiling::scope!("materials::pipeline_warmup_dedupe");
-        // Headless lookups compile on demand. Do not race them with speculative workers.
-        if self.headless_builds.is_some() {
-            return;
-        }
         let key = Self::cache_key(kind, desc, variant, shader_source_generation);
         let outcome = {
             let mut shard = self.shard_for(&key).lock();
@@ -612,6 +581,11 @@ impl MaterialPipelineCache {
                 result: Err(e),
             }),
         }
+    }
+
+    /// Whether a new render submission would have worker results to install.
+    pub(super) fn has_pipeline_build_completions(&self) -> bool {
+        !self.pipeline_build_rx.is_empty()
     }
 
     /// Drains the background-build completion channel into the pipeline cache.

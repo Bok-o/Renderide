@@ -363,6 +363,63 @@ fn one_credit_begin_frame_preserves_current_submit_for_render() {
 }
 
 #[test]
+fn headless_capture_wait_allows_mesh_acks_before_frame_finalization() {
+    let (mut host, mut rt) = test_runtime_connected_ipc();
+    rt.test_set_shared_memory("test_headless_capture_wait");
+    apply_running_command(
+        &mut rt,
+        RendererCommand::RendererEngineReady(RendererEngineReady::default()),
+    );
+    rt.apply_frame_submit_data(FrameSubmitData {
+        frame_index: 101,
+        ..Default::default()
+    });
+    let mut replies = Vec::new();
+    host.poll_into(&mut replies);
+    assert!(rt.should_send_one_credit_begin_frame());
+
+    // While a headless draw waits for its pipeline, the current submit stays
+    // renderable. An empty upload needs no GPU, but still requires a host ack.
+    assert!(host.send_background(RendererCommand::MeshUploadData(
+        crate::shared::MeshUploadData {
+            asset_id: 42,
+            ..Default::default()
+        }
+    )));
+    // The inbound pump runs on a separate thread. Give it time to deliver the
+    // upload while checking that every intervening tick keeps the frame open.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        rt.tick_frame_wall_clock_begin(Instant::now());
+        let outcome = rt.tick_one_frame_lockstep_only(None, InputState::default());
+        assert!(!outcome.shutdown_requested && !outcome.fatal_error);
+        assert!(rt.did_integrate_assets_this_tick());
+        assert!(rt.pending_frame_submit_render());
+        assert!(!rt.awaiting_frame_submit());
+        host.poll_into(&mut replies);
+        if !replies.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mesh ack timed out");
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(replies.as_slice(), [RendererCommand::MeshUploadResult(result)]
+            if result.asset_id == 42 && result.instance_changed),
+        "expected the mesh ack alone, got {replies:?}"
+    );
+
+    rt.note_frame_render_attempted();
+    rt.tick_frame_wall_clock_begin(Instant::now());
+    rt.tick_one_frame_lockstep_only(None, InputState::default());
+    host.poll_into(&mut replies);
+    assert!(
+        matches!(replies.as_slice(), [RendererCommand::FrameStartData(start)]
+        if start.last_frame_index == 101)
+    );
+}
+
+#[test]
 fn host_submit_after_one_credit_restores_renderable_frame() {
     let (_host, mut rt) = test_runtime_connected_ipc();
     rt.test_set_shared_memory("test_one_credit_next_submit");

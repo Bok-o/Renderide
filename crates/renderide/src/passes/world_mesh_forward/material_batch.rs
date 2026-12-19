@@ -328,6 +328,10 @@ impl<'a> MaterialDrawResolver<'a> {
         let item = &draws[first];
         let mut pipeline_key =
             PipelineVariantKey::for_draw_item(item, self.pass_desc, self.shader_perm);
+        pipeline_key.shader_specialization = WorldMeshDrawItem::batch_shader_specialization(
+            &draws[first..=last],
+            self.registry.is_some_and(MaterialRegistry::is_headless),
+        );
         if self.front_face_flip {
             pipeline_key.front_face = pipeline_key.front_face.flipped();
         }
@@ -551,6 +555,49 @@ mod tests {
         }
     }
 
+    fn draw_item() -> WorldMeshDrawItem {
+        dummy_world_mesh_draw_item(DummyDrawItemSpec {
+            material_asset_id: 42,
+            property_block: None,
+            skinned: false,
+            sorting_order: 0,
+            mesh_asset_id: 7,
+            node_id: 1,
+            slot_index: 0,
+            collect_order: 0,
+            alpha_blended: false,
+        })
+    }
+
+    #[test]
+    fn headless_specialization_checks_all_instances_for_local_and_fallback_probes() {
+        let mut item = draw_item();
+        item.batch_key.pipeline = embedded_pipeline("pbsmetallic_default");
+        let normal = item.batch_key.shader_specialization;
+        let mut batch = [item.clone(), item];
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch, false),
+            normal
+        );
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch, true),
+            normal.without_reflection_probes()
+        );
+        for slot in 0..batch[1].reflection_probes.atlas_indices.len() {
+            batch[1].reflection_probes.atlas_indices[slot] = 1;
+            assert_eq!(
+                WorldMeshDrawItem::batch_shader_specialization(&batch, true),
+                normal
+            );
+            batch[1].reflection_probes.atlas_indices[slot] = 0;
+        }
+        batch[0].batch_key.uses_render_buffer_billboard = true;
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch[..1], true),
+            normal
+        );
+    }
+
     fn key_for() -> PipelineVariantKey {
         PipelineVariantKey::new(PipelineVariantKeyInput {
             pass_desc: base_desc(),
@@ -579,17 +626,7 @@ mod tests {
 
     #[test]
     fn pipeline_key_preserves_grab_pass_sample_count() {
-        let mut item = dummy_world_mesh_draw_item(DummyDrawItemSpec {
-            material_asset_id: 42,
-            property_block: None,
-            skinned: false,
-            sorting_order: 0,
-            mesh_asset_id: 7,
-            node_id: 1,
-            slot_index: 0,
-            collect_order: 0,
-            alpha_blended: false,
-        });
+        let mut item = draw_item();
         item.batch_key.shader_asset_id = 42;
         item.batch_key.blend_mode = MaterialBlendMode::Opaque;
         item.batch_key.front_face = RasterFrontFace::CounterClockwise;
