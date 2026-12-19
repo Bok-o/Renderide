@@ -40,7 +40,7 @@ pub(super) fn run_pipeline_tolerating_toml(
         });
     };
 
-    let migrated_toml = migrate_unversioned_config(&mut document).then(|| document.to_string());
+    let migrated_toml = migrate_config(&mut document).then(|| document.to_string());
 
     let mut drops = Vec::new();
     for _ in 0..MAX_COMPATIBILITY_DROPS {
@@ -75,9 +75,35 @@ pub(super) fn run_pipeline_tolerating_toml(
     })
 }
 
-fn migrate_unversioned_config(document: &mut DocumentMut) -> bool {
-    if document.get("config_version").is_some() {
-        return false;
+fn migrate_config(document: &mut DocumentMut) -> bool {
+    // Compare against the first AgX release, not the running version. Later upgrades
+    // must keep an explicit pass-through choice. Leave unknown version formats alone.
+    if let Some(version) = document.get("config_version") {
+        let Some(version) = version.as_str() else {
+            return false;
+        };
+        let mut parts = version.split('.').map(str::parse::<u32>);
+        let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if (major, minor, patch) >= (0, 1, 2) {
+            return false;
+        }
+    }
+
+    // Older saves always wrote the pass-through default, even when never selected.
+    if let Some(mode) = document
+        .get_mut("post_processing")
+        .and_then(|post| post.get_mut("tonemap"))
+        .and_then(|tonemap| tonemap.get_mut("mode"))
+        .and_then(Item::as_value_mut)
+        && mode.as_str() == Some("none")
+    {
+        let decor = mode.decor().clone();
+        *mode = "agx".into();
+        *mode.decor_mut() = decor;
     }
 
     document.as_table_mut().insert(

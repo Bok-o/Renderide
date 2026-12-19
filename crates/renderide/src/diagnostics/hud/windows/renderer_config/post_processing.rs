@@ -497,7 +497,7 @@ fn post_processing_tonemap(ui: &imgui::Ui, g: &mut RendererSettings, dirty: &mut
         }
     }
     ui.text_disabled(
-        "ACES Fitted is filmic with stronger hue shifts. AgX is more neutral. `None` skips \
+        "AgX (default) is more neutral. ACES Fitted is filmic with stronger hue shifts. `None` skips \
          tonemapping (HDR pass-through; values >1 will clip in the swapchain).",
     );
 }

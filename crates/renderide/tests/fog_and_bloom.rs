@@ -96,6 +96,10 @@ fn exposure_and_bloom_guard_taps_and_scene_writes() -> Result<(), String> {
     let hdr = include_str!("../shaders/modules/post/hdr.wgsl");
     assert!(exposure.contains("return hdr::scene_color("));
     assert!(bloom.contains("return hdr::scene_color("));
+    assert_eq!(bloom.matches("group_sum(").count(), 6);
+    assert!(bloom.contains("sample_13_groups(in.uv, view, true)"));
+    assert!(bloom.contains("sample_13_groups(in.uv, 0u, true)"));
+    assert!(bloom.contains("sample_13_groups(uv, view, false)"));
     assert!(hdr.contains("const F16_MAX: f32 = 65504.0"));
     assert!(hdr.contains("const F32_INFINITY_BITS: u32 = 0x7f800000u"));
     assert!(math.contains("bitcast<vec3<u32>>(color) < vec3<u32>(hdr::F32_INFINITY_BITS)"));
@@ -158,4 +162,57 @@ fn invalid_taps_cannot_poison_a_karis_group() {
     let mixed = vec3(8.0, f32::NAN, -1.0).map(finite_or_zero);
     let energy = scene_write(mixed + 0.5 * (karis - mixed.max(Vec3::ZERO)));
     assert!(energy.is_finite() && energy.y > 0.0 && energy.z < 0.0);
+}
+
+// Grayscale reference for the first downsample, before the optional threshold.
+fn first_bloom_sample(taps: [f32; 13], limit: bool) -> f32 {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m] = taps;
+    let group = |[a, b, c, d]: [f32; 4], weight: f32| {
+        let bounded = |tap: f32, neighbor: f32| {
+            if limit {
+                tap.min(2.0 * neighbor + 4.0)
+            } else {
+                tap
+            }
+        };
+        let ab = a.max(b);
+        let cd = c.max(d);
+        let sum = bounded(a, b.max(cd))
+            + bounded(b, a.max(cd))
+            + bounded(c, d.max(ab))
+            + bounded(d, c.max(ab));
+        let x = sum * (weight / 4.0);
+        x / (1.0 + x / 4.0)
+    };
+    group([a, b, d, e], 0.125)
+        + group([b, c, e, f], 0.125)
+        + group([d, e, g, h], 0.125)
+        + group([e, f, h, i], 0.125)
+        + group([j, k, l, m], 0.5)
+}
+
+#[test]
+fn isolated_bloom_peaks_stay_bounded_as_the_sampling_grid_moves() {
+    let mut taps = [0.0; 13];
+    taps[4] = f16::MAX.to_f32();
+    assert!(first_bloom_sample(taps, false) > 15.9);
+    for index in 0..13 {
+        taps.fill(0.0);
+        taps[index] = f16::MAX.to_f32();
+        assert!(first_bloom_sample(taps, true) <= 0.5);
+    }
+    // Bilinear sampling can hit both the center and an inner diagonal at once.
+    for step in 0..=64 {
+        let t = step as f32 / 64.0;
+        taps.fill(0.0);
+        taps[4] = f16::MAX.to_f32() * (1.0 - t).powi(2);
+        taps[9] = f16::MAX.to_f32() * t.powi(2);
+        assert!(first_bloom_sample(taps, true) < 1.0);
+    }
+    for scene in [[32.0; 13], std::array::from_fn(|i| i as f32 / 3.0)] {
+        assert_eq!(
+            first_bloom_sample(scene, true),
+            first_bloom_sample(scene, false)
+        );
+    }
 }

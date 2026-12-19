@@ -372,13 +372,8 @@ fn full_post_processing_orders_exposure_before_bloom_and_tonemap_last() {
 }
 
 #[test]
-fn agx_post_processing_orders_exposure_before_bloom_and_tonemap_last() {
-    let mut post = PostProcessingSettings {
-        tonemap: TonemapSettings {
-            mode: TonemapMode::AgX,
-        },
-        ..Default::default()
-    };
+fn default_agx_orders_exposure_before_bloom_and_tonemap_last() {
+    let mut post = PostProcessingSettings::default();
     post.gtao.enabled = false;
     post.auto_exposure.enabled = true;
     let mut key = smoke_key();
