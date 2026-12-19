@@ -10,6 +10,33 @@ use super::super::limits::admit_descriptor_payload_len;
 static DEFERRED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 static REJECTED_UPLOAD_LOG: LogThrottle = LogThrottle::new();
 
+/// wgpu returns a placeholder handle on allocation failure. Keep it out of
+/// the resident pool so a later data command can allocate from the catalog.
+pub(super) fn allocate_sampled_texture<T>(
+    queue: &AssetTransferQueue,
+    device: &wgpu::Device,
+    id: i32,
+    allocate: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let Some(health) = queue.gpu.mapped_buffer_health.as_deref() else {
+        return allocate();
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let texture = allocate();
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        // The scope consumes the event normally handled by on_uncaptured_error.
+        health.mark_out_of_memory();
+        static OOM: std::sync::Once = std::sync::Once::new();
+        OOM.call_once(|| {
+            logger::warn!(
+                "texture {id}: discarded OOM allocation, next upload can reallocate: {error}"
+            );
+        });
+        return None;
+    }
+    texture
+}
+
 /// Before device attach, use the uncompressed fallback to detect profile changes that
 /// can invalidate deferred data. Once attached, use the same features as the allocator.
 pub(super) fn texture_storage_matches<F>(
@@ -132,7 +159,7 @@ pub(super) struct TextureUploadAdmission<
     PendingLen: Fn(&AssetTransferQueue) -> usize,
     PushPending: Fn(&mut AssetTransferQueue, D),
     HasResident: Fn(&AssetTransferQueue, i32) -> bool,
-    Flush: Fn(&mut AssetTransferQueue, &Arc<wgpu::Device>),
+    Flush: Fn(&mut AssetTransferQueue, &Arc<wgpu::Device>, i32),
 {
     /// Asset queue receiving the upload or deferral.
     pub(super) queue: &'a mut AssetTransferQueue,
@@ -156,9 +183,8 @@ pub(super) struct TextureUploadAdmission<
     pub(super) push_pending: PushPending,
     /// Whether the resident GPU texture already exists.
     pub(super) has_resident: HasResident,
-    /// Synchronously creates and inserts residents for all valid format rows. Admission
-    /// checks the row and device limits first, so a miss after this call is terminal for
-    /// the current format generation. Only the pixel upload runs later.
+    /// Retry only this asset. Retrying all missing allocations on every data
+    /// command amplifies persistent OOM failures.
     pub(super) flush_allocations: Flush,
 }
 
@@ -179,7 +205,7 @@ where
     PendingLen: Fn(&AssetTransferQueue) -> usize,
     PushPending: Fn(&mut AssetTransferQueue, D),
     HasResident: Fn(&AssetTransferQueue, i32) -> bool,
-    Flush: Fn(&mut AssetTransferQueue, &Arc<wgpu::Device>),
+    Flush: Fn(&mut AssetTransferQueue, &Arc<wgpu::Device>, i32),
 {
     let TextureUploadAdmission {
         queue,
@@ -215,7 +241,7 @@ where
         TextureUploadAdmissionDecision::Ready => return TextureUploadAdmissionResult::Ready(data),
         TextureUploadAdmissionDecision::TryAllocateResident => {
             if let Some(device) = queue.gpu.gpu_device.clone() {
-                flush_allocations(queue, &device);
+                flush_allocations(queue, &device, asset_id);
             }
             match plan_texture_post_allocation(has_resident(queue, asset_id)) {
                 TextureUploadPostAllocationDecision::Ready => {
@@ -323,7 +349,7 @@ mod tests {
                     pending_len: |_| retained.get(),
                     push_pending: |_, ()| retained.set(retained.get() + 1),
                     has_resident: |_, _| false,
-                    flush_allocations: |_, _| panic!("no GPU expected"),
+                    flush_allocations: |_, _, _| panic!("no GPU expected"),
                 });
                 let mut acks = 0;
                 assert!(result.ready_or_acknowledge(|| acks += 1).is_none());

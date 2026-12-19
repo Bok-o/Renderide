@@ -13,7 +13,7 @@ use super::super::cubemap_task::CubemapUploadTask;
 use super::super::integrator::{AssetTask, RetiredAssetResource};
 use super::super::pending::PendingTextureUpload;
 use super::PENDING_CUBEMAP_UPLOAD_WARN_THRESHOLD;
-use super::allocations::flush_pending_cubemap_allocations;
+use super::allocations::ensure_cubemap_allocation;
 use super::texture_common::{
     TextureUploadAdmission, admit_texture_upload_data, texture_storage_matches,
     warn_rejected_upload,
@@ -98,7 +98,9 @@ pub fn on_set_cubemap_format(
         return;
     }
     let Some(tex) =
-        GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
+        super::texture_common::allocate_sampled_texture(queue, device.as_ref(), id, || {
+            GpuCubemap::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
+        })
     else {
         logger::warn!("cubemap {id}: SetCubemapFormat rejected (bad size or device)");
         discard_cubemap_storage(queue, id, ipc.as_deref_mut());
@@ -178,7 +180,7 @@ fn submit_cubemap_upload(
         pending_len: |queue| queue.pending.pending_cubemap_uploads.len(),
         push_pending: push_pending_cubemap_upload,
         has_resident: |queue, id| queue.pools.cubemap_pool.get(id).is_some(),
-        flush_allocations: flush_pending_cubemap_allocations,
+        flush_allocations: ensure_cubemap_allocation,
     });
     let Some(d) =
         admission.ready_or_acknowledge(|| complete_cubemap_upload(ipc.as_deref_mut(), asset_id))

@@ -89,6 +89,10 @@ pub(super) fn send_mesh_upload_result(
     })
 }
 
+fn retry_interrupted_upload(retried: bool, started: u64, current: u64) -> bool {
+    !retried && started != current
+}
+
 /// Stage for a single mesh upload task.
 #[derive(Debug)]
 enum MeshStage {
@@ -98,7 +102,6 @@ enum MeshStage {
     PreparingDerived {
         raw: Arc<[u8]>,
         layout: MeshBufferLayout,
-        existing: Option<Box<GpuMesh>>,
         mapped_buffer_generation: u64,
         derived_stream_demand: MeshDerivedStreamDemand,
         rx: crossbeam_channel::Receiver<PreparedDerivedStreams>,
@@ -107,7 +110,6 @@ enum MeshStage {
     PendingGpuUpload {
         raw: Arc<[u8]>,
         layout: MeshBufferLayout,
-        existing: Option<Box<GpuMesh>>,
         mapped_buffer_generation: u64,
         derived_stream_demand: MeshDerivedStreamDemand,
         prepared_derived_streams: Option<Arc<PreparedDerivedStreams>>,
@@ -120,6 +122,7 @@ pub struct MeshUploadTask {
     data: MeshUploadData,
     generation: u64,
     stage: MeshStage,
+    retried_gpu_upload: bool,
 }
 
 impl MeshUploadTask {
@@ -129,6 +132,7 @@ impl MeshUploadTask {
             data,
             generation,
             stage: MeshStage::PendingLayout,
+            retried_gpu_upload: false,
         }
     }
 
@@ -184,7 +188,6 @@ impl MeshUploadTask {
         };
 
         let data = self.data.clone();
-        let existing = queue.pools.mesh_pool.get(asset_id).cloned().map(Box::new);
         let derived_stream_demand = queue
             .pools
             .mesh_pool
@@ -207,7 +210,6 @@ impl MeshUploadTask {
             self.stage = MeshStage::PreparingDerived {
                 raw,
                 layout,
-                existing,
                 mapped_buffer_generation,
                 derived_stream_demand,
                 rx,
@@ -218,7 +220,6 @@ impl MeshUploadTask {
             self.stage = MeshStage::PendingGpuUpload {
                 raw,
                 layout,
-                existing,
                 mapped_buffer_generation,
                 derived_stream_demand,
                 prepared_derived_streams: Some(Arc::new(prepared)),
@@ -233,7 +234,6 @@ impl MeshUploadTask {
         let MeshStage::PreparingDerived {
             raw,
             layout,
-            existing,
             mapped_buffer_generation,
             derived_stream_demand,
             rx,
@@ -246,7 +246,6 @@ impl MeshUploadTask {
                 self.stage = MeshStage::PendingGpuUpload {
                     raw,
                     layout,
-                    existing,
                     mapped_buffer_generation,
                     derived_stream_demand,
                     prepared_derived_streams: Some(Arc::new(prepared)),
@@ -257,7 +256,6 @@ impl MeshUploadTask {
                 self.stage = MeshStage::PreparingDerived {
                     raw,
                     layout,
-                    existing,
                     mapped_buffer_generation,
                     derived_stream_demand,
                     rx,
@@ -327,7 +325,6 @@ impl MeshUploadTask {
         let MeshStage::PendingGpuUpload {
             raw,
             layout,
-            existing,
             mapped_buffer_generation,
             derived_stream_demand,
             prepared_derived_streams,
@@ -336,6 +333,15 @@ impl MeshUploadTask {
             return StepResult::Done;
         };
         let asset_id = self.data.asset_id;
+        // CPU preparation holds only owned bytes. Start the GPU transaction with
+        // the current resident and generation, even if recovery ran during preparation.
+        let existing = queue.pools.mesh_pool.get(asset_id).cloned();
+        let current = gpu.mapped_buffer_health.generation();
+        if current != mapped_buffer_generation {
+            static RESUMED: std::sync::Once = std::sync::Once::new();
+            RESUMED.call_once(|| { logger::info!("mesh {asset_id}: resuming prepared upload after GPU invalidation {mapped_buffer_generation} -> {current}"); });
+        }
+        let mapped_buffer_generation = current;
         let upload_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let upload_recorder = MeshUploadRecorder::new(gpu.mesh_upload_batch.as_ref());
             let validation_scopes_enabled = gpu.mesh_validation_scopes_enabled;
@@ -353,20 +359,15 @@ impl MeshUploadTask {
             let upload_result = if ctx.validation_scopes_enabled {
                 crate::profiling::scope!("asset::mesh_validation_scope");
                 let validation_scope = ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let upload_result = try_upload_mesh_from_raw(
-                    ctx,
-                    &raw,
-                    &self.data,
-                    existing.map(|mesh| *mesh),
-                    &layout,
-                );
+                let upload_result =
+                    try_upload_mesh_from_raw(ctx, &raw, &self.data, existing, &layout);
                 if let Some(err) = pollster::block_on(validation_scope.pop()) {
                     logger::error!("mesh {asset_id}: GPU upload validation failed: {err}");
                     return None;
                 }
                 upload_result
             } else {
-                try_upload_mesh_from_raw(ctx, &raw, &self.data, existing.map(|mesh| *mesh), &layout)
+                try_upload_mesh_from_raw(ctx, &raw, &self.data, existing, &layout)
             };
             if upload_result.is_some() {
                 upload_recorder.flush();
@@ -388,6 +389,29 @@ impl MeshUploadTask {
             }
             return StepResult::Done;
         };
+        // Failed recorders never flush. Keep the payload until one more attempt,
+        // subject to the usual unload/supersession check at the start of step().
+        if upload_result.is_none()
+            && retry_interrupted_upload(
+                self.retried_gpu_upload,
+                mapped_buffer_generation,
+                gpu.mapped_buffer_health.generation(),
+            )
+        {
+            static RETRY: std::sync::Once = std::sync::Once::new();
+            RETRY.call_once(|| {
+                logger::info!("mesh {asset_id}: retrying interrupted GPU upload once");
+            });
+            self.retried_gpu_upload = true;
+            self.stage = MeshStage::PendingGpuUpload {
+                raw,
+                layout,
+                mapped_buffer_generation,
+                derived_stream_demand,
+                prepared_derived_streams,
+            };
+            return StepResult::YieldBackground;
+        }
         Self::finalize_gpu_upload(asset_id, self.generation, upload_result, queue, ipc)
     }
 
@@ -484,6 +508,13 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn retry_only_first_interrupted_gpu_attempt() {
+        assert!(!retry_interrupted_upload(false, 1, 1));
+        assert!(retry_interrupted_upload(false, 1, 4));
+        assert!(!retry_interrupted_upload(true, 4, 5));
+    }
 
     fn empty_upload(asset_id: i32) -> MeshUploadData {
         MeshUploadData {
@@ -621,6 +652,17 @@ mod tests {
         assert!(queue.pools.mesh_pool.is_empty());
         assert_eq!(queue.integrator.total_queued(), 0);
         assert!(queue.pending.pending_mesh_uploads.is_empty());
+    }
+
+    #[test]
+    fn rejected_gpu_upload_allows_same_asset_resubmission() {
+        let mut queue = AssetTransferQueue::new();
+        let generation = queue.begin_mesh_upload_generation(43);
+        MeshUploadTask::finalize_gpu_upload(43, generation, None, &mut queue, &mut None);
+        let mut shm = SharedMemoryAccessor::new(String::new());
+        super::super::try_process_mesh_upload(&mut queue, upload(43), Some(&mut shm), None);
+        assert!(!queue.mesh_upload_generation_is_current(43, generation));
+        assert_eq!(queue.pending.pending_mesh_uploads[0].asset_id, 43);
     }
 
     #[test]
