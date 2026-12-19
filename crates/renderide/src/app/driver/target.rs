@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use winit::dpi::PhysicalSize;
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
 use winit::monitor::Fullscreen;
 #[cfg(target_os = "windows")]
@@ -32,6 +33,8 @@ const GPU_SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Fully initialized windowed render target.
 pub(super) struct RenderTarget {
     window: Arc<dyn Window>,
+    wayland: bool,
+    pending_size: Option<PhysicalSize<u32>>,
     monitor_refresh: MonitorRefresh,
     gpu: GpuContext,
     output_device: HeadOutputDevice,
@@ -107,6 +110,57 @@ impl TargetInitError {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WindowSizeAction {
+    Wait,
+    Unmaximize,
+    Complete,
+    Request,
+}
+
+fn window_size_action(
+    requested: PhysicalSize<u32>,
+    actual: PhysicalSize<u32>,
+    scale: f64,
+    fullscreen: bool,
+    maximized: bool,
+) -> WindowSizeAction {
+    // Wayland stores whole logical pixels and rounds again for the swapchain.
+    if fullscreen {
+        WindowSizeAction::Wait
+    } else if maximized {
+        WindowSizeAction::Unmaximize
+    } else if actual == requested
+        || actual == requested.to_logical::<u32>(scale).to_physical::<u32>(scale)
+    {
+        WindowSizeAction::Complete
+    } else {
+        WindowSizeAction::Request
+    }
+}
+
+#[test]
+fn wayland_waits_for_windowed_mode_then_accepts_rounded_extents() {
+    use WindowSizeAction::{Complete, Request, Unmaximize, Wait};
+    let wanted = PhysicalSize::new(801, 601);
+    let action = |actual, scale, full, max| window_size_action(wanted, actual, scale, full, max);
+    assert_eq!(action(wanted, 1.0, true, true), Wait);
+    assert_eq!(action(wanted, 1.0, false, true), Unmaximize);
+    assert_eq!(action(wanted, 2.0, false, false), Complete);
+    assert_eq!(
+        action(PhysicalSize::new(802, 602), 2.0, false, false),
+        Complete
+    );
+    assert_eq!(
+        action(PhysicalSize::new(801, 602), 1.5, false, false),
+        Complete
+    );
+    assert_eq!(
+        action(PhysicalSize::new(800, 600), 1.5, false, false),
+        Request
+    );
+}
+
 impl RenderTarget {
     /// Creates the window, selects desktop vs OpenXR mode, and attaches the GPU to the runtime.
     pub(super) fn create(
@@ -136,8 +190,18 @@ impl RenderTarget {
         runtime.attach_gpu(&gpu);
         enable_ime_on_window(window.as_ref());
 
+        #[cfg(target_os = "linux")]
+        let wayland = {
+            use winit::platform::wayland::ActiveEventLoopExtWayland;
+            event_loop.is_wayland()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let wayland = false;
+
         Ok(Self {
             window,
+            wayland,
+            pending_size: None,
             monitor_refresh: MonitorRefresh::default(),
             gpu,
             output_device,
@@ -175,7 +239,8 @@ impl RenderTarget {
     }
 
     /// Toggles borderless fullscreen and returns the requested fullscreen state.
-    pub(super) fn toggle_borderless_fullscreen(&self) -> bool {
+    pub(super) fn toggle_borderless_fullscreen(&mut self) -> bool {
+        self.pending_size = None;
         let fullscreen = !self.is_fullscreen();
         self.set_borderless_fullscreen(fullscreen);
         fullscreen
@@ -192,6 +257,7 @@ impl RenderTarget {
         if head_output_device_wants_openxr(self.output_device) {
             return;
         }
+        self.pending_size = None;
         if self.is_fullscreen() != cfg.fullscreen {
             self.set_borderless_fullscreen(cfg.fullscreen);
         }
@@ -199,15 +265,60 @@ impl RenderTarget {
             return;
         }
         let max = self.gpu.limits().max_texture_dimension_2d();
-        let size = winit::dpi::PhysicalSize::new(
+        let size = PhysicalSize::new(
             (cfg.resolution.x as u32).min(max),
             (cfg.resolution.y as u32).min(max),
         );
+        if self.wayland {
+            self.pending_size = Some(size);
+            self.retry_windowed_size();
+            if self.pending_size.is_some() {
+                static DEFERRED: std::sync::Once = std::sync::Once::new();
+                DEFERRED.call_once(|| {
+                    logger::info!(
+                        "Wayland deferred window size {size:?} until a windowed configure"
+                    );
+                });
+            }
+            return;
+        }
         if self.window.surface_size() != size
             && let Some(actual) = self.window.request_surface_size(size.into())
         {
             self.gpu
                 .request_surface_resize(Some((actual.width, actual.height)));
+        }
+    }
+
+    /// Wayland reports mode transitions as resizes even at unchanged dimensions.
+    /// Tiling has no public getter. An ignored request returns the old extent
+    /// and requests a redraw, so retry only on SurfaceResized, never on redraw.
+    pub(super) fn retry_windowed_size(&mut self) {
+        let Some(size) = self.pending_size else {
+            return;
+        };
+        let scale = self.window.scale_factor();
+        match window_size_action(
+            size,
+            self.window.surface_size(),
+            scale,
+            self.is_fullscreen(),
+            self.window.is_maximized(),
+        ) {
+            WindowSizeAction::Wait => {}
+            WindowSizeAction::Unmaximize => self.window.set_maximized(false),
+            WindowSizeAction::Complete => self.pending_size = None,
+            WindowSizeAction::Request => {
+                if let Some(actual) = self.window.request_surface_size(size.into()) {
+                    if window_size_action(size, actual, scale, false, false)
+                        == WindowSizeAction::Complete
+                    {
+                        self.pending_size = None;
+                    }
+                    self.gpu
+                        .request_surface_resize(Some((actual.width, actual.height)));
+                }
+            }
         }
     }
 
