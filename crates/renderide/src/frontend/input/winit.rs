@@ -67,10 +67,16 @@ pub fn apply_window_event(
             ..
         } => {
             profiling::scope!("frontend::window_event", "mouse_button");
+            if !acc.window_focused {
+                return;
+            }
             apply_mouse_button(acc, window.scale_factor(), event, *state, *mouse_button);
         }
         WindowEvent::MouseWheel { delta, .. } => {
             profiling::scope!("frontend::window_event", "scroll");
+            if !acc.window_focused {
+                return;
+            }
             apply_mouse_wheel(acc, delta);
         }
         WindowEvent::KeyboardInput {
@@ -84,6 +90,10 @@ pub fn apply_window_event(
             }
             apply_keyboard_event(acc, event);
         }
+        WindowEvent::Ime(Ime::Preedit(text, _)) => {
+            acc.preedit = (!text.is_empty()).then(|| text.clone());
+        }
+        WindowEvent::Ime(Ime::Disabled) => acc.preedit = None,
         WindowEvent::Ime(Ime::Commit(s)) => {
             profiling::scope!("frontend::window_event", "ime");
             acc.push_ime_commit(s.as_str());
@@ -111,7 +121,7 @@ fn apply_mouse_pointer_move(
     if !matches!(source, PointerSource::Mouse) {
         return false;
     }
-    acc.set_cursor_from_physical(*position, scale_factor);
+    acc.pointer_moved(*position, scale_factor);
     acc.mouse_active = true;
     true
 }
@@ -149,7 +159,9 @@ fn apply_mouse_pointer_left(
             if let Some(position) = position {
                 acc.set_cursor_from_physical(*position, scale_factor);
             }
-            acc.mouse_active = false;
+            if !acc.cursor_captured {
+                acc.end_pointer_input();
+            }
             true
         }
         _ => false,
@@ -230,7 +242,10 @@ fn path_to_string_lossy(path: &Path) -> String {
 
 /// Applies relative pointer motion when the cursor is captured (locked / confined).
 pub fn apply_device_event(acc: &mut WindowInputAccumulator, event: &DeviceEvent) {
-    if let DeviceEvent::PointerMotion { delta } = event {
+    if acc.window_focused
+        && !acc.absolute_fallback
+        && let DeviceEvent::PointerMotion { delta } = event
+    {
         profiling::scope!("frontend::device_event", "mouse_motion");
         acc.mouse_delta.x += delta.0 as f32;
         acc.mouse_delta.y -= delta.1 as f32;
@@ -352,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn pointer_leave_ends_only_uncaptured_drags() {
+        for captured in [false, true] {
+            let mut acc = WindowInputAccumulator::default();
+            acc.cursor_captured = captured;
+            acc.left_held = true;
+            acc.mouse_delta = Vec2::ONE;
+            apply_mouse_pointer_left(&mut acc, 1., &pointer_left(None));
+            assert_eq!(acc.left_held, captured);
+            assert_eq!(acc.mouse_delta != Vec2::ZERO, captured);
+        }
+    }
+
+    #[test]
     fn mouse_pointer_left_updates_last_position_and_deactivates_mouse() {
         let mut acc = WindowInputAccumulator::default();
         acc.mouse_active = true;
@@ -370,7 +398,7 @@ mod tests {
 
         apply_drag_dropped_paths(&mut acc, 2.0, &paths, PhysicalPosition::new(21.0, 43.0));
 
-        let input = acc.take_input_state(false);
+        let input = acc.take_input_state();
         let drag = input
             .window
             .and_then(|window| window.drag_and_drop_event)

@@ -46,6 +46,9 @@ pub struct WindowInputAccumulator {
     pub button5_held: bool,
     /// Whether the cursor is inside the client area.
     pub mouse_active: bool,
+    pub(crate) cursor_captured: bool,
+    pub(crate) absolute_fallback: bool,
+    pub(crate) preedit: Option<String>,
     /// Whether winit reports keyboard focus for the renderer window.
     pub window_focused: bool,
     /// Keys currently held, in host [`Key`] form.
@@ -78,6 +81,9 @@ impl Default for WindowInputAccumulator {
             button4_held: false,
             button5_held: false,
             mouse_active: false,
+            cursor_captured: false,
+            absolute_fallback: false,
+            preedit: None,
             window_focused: false,
             held_keys: Vec::new(),
             ime_commit_buffer: String::new(),
@@ -94,6 +100,7 @@ impl Default for WindowInputAccumulator {
 impl WindowInputAccumulator {
     /// Records IME-composed text committed by the platform.
     pub fn push_ime_commit(&mut self, text: &str) {
+        self.preedit = None;
         self.ime_commit_buffer.push_str(text);
         self.hud_text_buffer.push_str(text);
     }
@@ -129,6 +136,29 @@ impl WindowInputAccumulator {
         self.window_focused = focused;
         if !focused {
             self.clear_stuck_keyboard_on_focus_lost();
+            self.preedit = None;
+            self.end_pointer_input();
+        }
+    }
+
+    pub(crate) fn end_pointer_input(&mut self) {
+        self.mouse_active = false;
+        self.left_held = false;
+        self.right_held = false;
+        self.middle_held = false;
+        self.button4_held = false;
+        self.button5_held = false;
+        self.mouse_delta = Vec2::ZERO;
+        self.scroll_delta = Vec2::ZERO;
+        self.hud_scroll_delta = Vec2::ZERO;
+    }
+
+    pub(crate) fn pointer_moved(&mut self, position: PhysicalPosition<f64>, scale: f64) {
+        let previous = self.window_position;
+        self.set_cursor_from_physical(position, scale);
+        if self.absolute_fallback && self.mouse_active && self.window_focused {
+            let delta = self.window_position - previous;
+            self.mouse_delta += Vec2::new(delta.x, -delta.y);
         }
     }
 
@@ -164,10 +194,7 @@ impl WindowInputAccumulator {
     /// Clears [`Self::held_keys`] and modifier state when the window loses keyboard focus.
     ///
     /// After Alt+Tab or similar, the platform may not deliver key release events to this window,
-    /// which would otherwise leave keys stuck in [`Self::held_keys`]. Mouse buttons are **not**
-    /// cleared here: clearing them can regress click/drag-to-look when the OS emits brief or
-    /// duplicate focus transitions, and relative motion ([`Self::mouse_delta`]) is unaffected by
-    /// this helper in any case.
+    /// which would otherwise leave keys stuck in [`Self::held_keys`].
     pub fn clear_stuck_keyboard_on_focus_lost(&mut self) {
         self.held_keys.clear();
         self.keyboard_modifiers = ModifiersState::empty();
@@ -212,11 +239,11 @@ mod tests {
         let mut w = WindowInputAccumulator::default();
         w.mouse_delta += Vec2::new(1.0, 2.0);
         w.mouse_delta += Vec2::new(3.0, 4.0);
-        let first = w.take_input_state(false);
+        let first = w.take_input_state();
         let mouse = first.mouse.expect("mouse state");
         assert_eq!(mouse.direct_delta.x, 4.0);
         assert_eq!(mouse.direct_delta.y, 6.0);
-        let second = w.take_input_state(false);
+        let second = w.take_input_state();
         let mouse2 = second.mouse.expect("mouse state");
         assert_eq!(mouse2.direct_delta.x, 0.0);
         assert_eq!(mouse2.direct_delta.y, 0.0);
@@ -227,7 +254,7 @@ mod tests {
         let mut w = WindowInputAccumulator::default();
         w.scroll_delta += Vec2::new(0.0, 120.0);
         w.scroll_delta += Vec2::new(0.0, 60.0);
-        let taken = w.take_input_state(false);
+        let taken = w.take_input_state();
         let mouse = taken.mouse.expect("mouse state");
         assert_eq!(mouse.scroll_wheel_delta.y, 180.0);
     }
@@ -237,7 +264,7 @@ mod tests {
         let mut w = WindowInputAccumulator::default();
         w.push_scroll_delta(Vec2::new(0.0, 120.0), Vec2::new(0.0, 1.0));
 
-        let taken = w.take_input_state(false);
+        let taken = w.take_input_state();
         let mouse = taken.mouse.expect("mouse state");
         assert_eq!(mouse.scroll_wheel_delta, Vec2::new(0.0, 120.0));
 
@@ -246,28 +273,36 @@ mod tests {
     }
 
     #[test]
-    fn cursor_lock_merges_into_mouse_active() {
+    fn focused_capture_merges_into_mouse_active() {
         let mut w = WindowInputAccumulator {
+            window_focused: true,
+            cursor_captured: true,
             mouse_active: false,
             ..Default::default()
         };
-        let s = w.take_input_state(true);
+        let s = w.take_input_state();
         assert!(s.mouse.expect("mouse").is_active);
     }
 
     #[test]
-    fn focus_loss_clears_held_keys_but_preserves_mouse_buttons() {
+    fn focus_loss_clears_keys_buttons_and_motion() {
         let mut w = WindowInputAccumulator::default();
         w.held_keys.push(Key::W);
         w.held_keys.push(Key::A);
         w.set_keyboard_modifiers(ModifiersState::ALT);
         w.left_held = true;
         w.right_held = true;
-        w.clear_stuck_keyboard_on_focus_lost();
+        w.mouse_delta = Vec2::ONE;
+        w.scroll_delta = Vec2::ONE;
+        w.set_window_focused(false);
+        let mouse = w.take_input_state().mouse.unwrap();
+        assert!(!mouse.is_active);
+        assert_eq!(mouse.direct_delta, Vec2::ZERO);
+        assert_eq!(mouse.scroll_wheel_delta, Vec2::ZERO);
         assert!(w.held_keys.is_empty());
         assert_eq!(w.keyboard_modifiers(), ModifiersState::empty());
-        assert!(w.left_held);
-        assert!(w.right_held);
+        assert!(!w.left_held);
+        assert!(!w.right_held);
     }
 
     #[test]
@@ -292,9 +327,27 @@ mod tests {
         let mut w = WindowInputAccumulator::default();
 
         w.set_fullscreen(true);
-        let s = w.take_input_state(false);
+        let s = w.take_input_state();
 
         assert!(s.window.expect("window").is_fullscreen);
+    }
+
+    #[test]
+    fn preedit_persists_until_commit() {
+        let mut w = WindowInputAccumulator {
+            preedit: Some("\u{3042}".into()),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let kb = w.take_input_state().keyboard.unwrap();
+            assert!(kb.composition_active);
+            assert_eq!(kb.composition_text.as_deref(), Some("\u{3042}"));
+            assert!(kb.type_delta.is_none());
+        }
+        w.push_ime_commit("\u{3042}");
+        let kb = w.take_input_state().keyboard.unwrap();
+        assert!(!kb.composition_active);
+        assert_eq!(kb.type_delta.as_deref(), Some("\u{3042}"));
     }
 
     #[test]
@@ -302,12 +355,12 @@ mod tests {
         let mut w = WindowInputAccumulator::default();
         w.push_ime_commit("hello");
         w.push_key_text("!");
-        let s = w.take_input_state(false);
+        let s = w.take_input_state();
         assert_eq!(
             s.keyboard.expect("kb").type_delta.as_deref(),
             Some("hello!")
         );
-        let s2 = w.take_input_state(false);
+        let s2 = w.take_input_state();
         assert!(s2.keyboard.expect("kb").type_delta.is_none());
     }
 
@@ -317,7 +370,7 @@ mod tests {
         w.push_ime_commit("12");
         w.push_key_text(".");
 
-        let s = w.take_input_state(false);
+        let s = w.take_input_state();
         assert_eq!(s.keyboard.expect("kb").type_delta.as_deref(), Some("12."));
         assert_eq!(w.take_hud_text(), "12.");
         assert!(w.take_hud_text().is_empty());
@@ -331,7 +384,7 @@ mod tests {
             window_position: Vec2::new(400.0, 300.0),
             ..Default::default()
         };
-        let inp = w.take_input_state(false);
+        let inp = w.take_input_state();
         let mouse = inp.mouse.expect("mouse");
         let win = inp.window.expect("window");
         let nx = mouse.window_position.x / win.window_resolution.x as f32;
@@ -365,7 +418,7 @@ mod tests {
         w.push_key_text("a");
         w.mouse_delta = Vec2::new(1.0, 2.0);
         w.scroll_delta = Vec2::new(0.0, 3.0);
-        let taken = w.take_input_state(false);
+        let taken = w.take_input_state();
         let unsent = super::UnsentInput::capture(&taken);
         assert_eq!(unsent.dropped_path_count(), 1);
 
@@ -373,7 +426,7 @@ mod tests {
         w.push_key_text("b");
         w.requeue_unsent(unsent);
 
-        let next = w.take_input_state(false);
+        let next = w.take_input_state();
         let drop = next
             .window
             .and_then(|window| window.drag_and_drop_event)

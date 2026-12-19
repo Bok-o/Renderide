@@ -12,8 +12,8 @@ use super::WindowInputAccumulator;
 impl WindowInputAccumulator {
     /// Consumes accumulated deltas and returns an [`InputState`] for the host.
     ///
-    /// `host_requests_cursor_lock`: merged into [`MouseState::is_active`] (Unity / old session parity).
-    pub fn take_input_state(&mut self, host_requests_cursor_lock: bool) -> InputState {
+    /// Only an accepted grab can keep the focused mouse active outside the window.
+    pub fn take_input_state(&mut self) -> InputState {
         profiling::scope!("frontend::build_input_state");
         let type_delta = {
             let mut out = String::new();
@@ -24,7 +24,7 @@ impl WindowInputAccumulator {
         let drag_and_drop_event = self.take_drag_and_drop_if_any();
 
         let mouse = MouseState {
-            is_active: self.mouse_active || host_requests_cursor_lock,
+            is_active: self.window_focused && (self.mouse_active || self.cursor_captured),
             left_button_state: self.left_held,
             right_button_state: self.right_held,
             middle_button_state: self.middle_held,
@@ -49,8 +49,8 @@ impl WindowInputAccumulator {
         let keyboard = Some(KeyboardState {
             type_delta,
             held_keys: self.held_keys.clone(),
-            composition_active: false,
-            composition_text: None,
+            composition_active: self.preedit.is_some(),
+            composition_text: self.preedit.clone(),
         });
         InputState {
             mouse: Some(mouse),

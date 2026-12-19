@@ -46,6 +46,11 @@ impl AppDriver {
             &self.display_handle,
         ) {
             Ok(target) => {
+                #[cfg(target_os = "linux")]
+                {
+                    use winit::platform::wayland::ActiveEventLoopExtWayland;
+                    self.cursor_output_tracking.wayland = event_loop.is_wayland();
+                }
                 let window = target.window();
                 self.input.sync_window_resolution_logical(window.as_ref());
                 self.input.set_window_focused(window.has_focus());
@@ -149,6 +154,7 @@ impl ApplicationHandler for AppDriver {
             });
         if self.input.window_focused != window_has_keyboard_focus {
             self.input.set_window_focused(window_has_keyboard_focus);
+            self.sync_cursor_output();
         }
         crate::profiling::plot_window_focused(self.input.window_focused);
         if self.exit_is_requested() {
@@ -251,6 +257,9 @@ impl AppDriver {
         }
 
         apply_window_event(&mut self.input, window.as_ref(), &event);
+        if matches!(event, WindowEvent::Focused(_)) {
+            self.sync_cursor_output();
+        }
 
         if fullscreen_toggle_shortcut(&event, self.input.keyboard_modifiers())
             && let Some(target) = self.target.as_ref()
