@@ -257,7 +257,25 @@ impl AppDriver {
         }
 
         apply_window_event(&mut self.input, window.as_ref(), &event);
-        if matches!(event, WindowEvent::Focused(_)) {
+        if cfg!(target_os = "linux")
+            && matches!(event, WindowEvent::Focused(true))
+            && let Some(target) = self.target.as_mut()
+        {
+            target.gpu_mut().resume_surface_probes();
+        }
+        if matches!(event, WindowEvent::Focused(_))
+            || (self.cursor_output_tracking.wayland
+                && matches!(
+                    event,
+                    WindowEvent::PointerEntered {
+                        kind: winit::event::PointerKind::Mouse,
+                        ..
+                    } | WindowEvent::PointerLeft {
+                        kind: winit::event::PointerKind::Mouse,
+                        ..
+                    }
+                ))
+        {
             self.sync_cursor_output();
         }
 

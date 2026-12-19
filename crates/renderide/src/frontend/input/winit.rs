@@ -17,8 +17,8 @@ use winit::event::{
 use winit::window::Window;
 
 use self::event_transition::{
-    HeldKeyTransition, KeyboardEventTransition, MouseButtonSlot, host_scroll_delta_from_wheel,
-    imgui_scroll_delta_from_wheel, keyboard_event_transition, mouse_button_transition,
+    HeldKeyTransition, KeyboardEventTransition, MouseButtonSlot, keyboard_event_transition,
+    mouse_button_transition, scroll_deltas,
 };
 use super::accumulator::WindowInputAccumulator;
 
@@ -67,17 +67,11 @@ pub fn apply_window_event(
             ..
         } => {
             profiling::scope!("frontend::window_event", "mouse_button");
-            if !acc.window_focused {
-                return;
-            }
             apply_mouse_button(acc, window.scale_factor(), event, *state, *mouse_button);
         }
         WindowEvent::MouseWheel { delta, .. } => {
             profiling::scope!("frontend::window_event", "scroll");
-            if !acc.window_focused {
-                return;
-            }
-            apply_mouse_wheel(acc, delta);
+            apply_mouse_wheel(acc, delta, window.scale_factor());
         }
         WindowEvent::KeyboardInput {
             event,
@@ -137,6 +131,7 @@ fn apply_mouse_pointer_enter(
             kind: PointerKind::Mouse,
             ..
         } => {
+            acc.pointer_inside = true;
             acc.set_cursor_from_physical(*position, scale_factor);
             acc.mouse_active = true;
             true
@@ -160,6 +155,7 @@ fn apply_mouse_pointer_left(
                 acc.set_cursor_from_physical(*position, scale_factor);
             }
             // Native drag capture can outlive the pointer crossing the edge.
+            acc.pointer_inside = false;
             acc.mouse_active = false;
             if acc.dragging() {
                 static DRAG: std::sync::Once = std::sync::Once::new();
@@ -193,6 +189,10 @@ fn apply_mouse_button(
     state: ElementState,
     button: MouseButton,
 ) {
+    if !acc.window_focused && state == ElementState::Pressed {
+        static INFO: std::sync::Once = std::sync::Once::new();
+        INFO.call_once(|| logger::info!("Pointer press received before keyboard focus"));
+    }
     if let WindowEvent::PointerButton { position, .. } = event {
         acc.set_cursor_from_physical(*position, scale_factor);
         acc.mouse_active = true;
@@ -210,11 +210,15 @@ fn apply_mouse_button(
 }
 
 /// Accumulates scroll delta for a [`WindowEvent::MouseWheel`] in host and HUD units.
-fn apply_mouse_wheel(acc: &mut WindowInputAccumulator, delta: &MouseScrollDelta) {
-    acc.push_scroll_delta(
-        host_scroll_delta_from_wheel(delta),
-        imgui_scroll_delta_from_wheel(delta),
-    );
+fn apply_mouse_wheel(acc: &mut WindowInputAccumulator, delta: &MouseScrollDelta, scale: f64) {
+    if matches!(delta, MouseScrollDelta::PixelDelta(_)) {
+        static INFO: std::sync::Once = std::sync::Once::new();
+        INFO.call_once(|| {
+            logger::info!("Pixel scroll normalized to logical units at scale {scale}");
+        });
+    }
+    let (host, hud) = scroll_deltas(delta, scale);
+    acc.push_scroll_delta(host, hud);
 }
 
 /// Updates held-key list and queued text-input strings for a non-synthetic [`KeyEvent`].
@@ -248,7 +252,7 @@ fn path_to_string_lossy(path: &Path) -> String {
 /// Applies relative pointer motion when the cursor is captured (locked / confined).
 pub fn apply_device_event(acc: &mut WindowInputAccumulator, event: &DeviceEvent) {
     if acc.window_focused
-        && (!acc.absolute_fallback || acc.cursor_captured)
+        && (!acc.absolute_fallback || acc.awaiting_relative)
         && let DeviceEvent::PointerMotion { delta } = event
     {
         profiling::scope!("frontend::device_event", "mouse_motion");
@@ -379,6 +383,31 @@ mod tests {
         assert_eq!(acc.window_position, Vec2::new(14.0, 7.0));
         assert!(acc.mouse_active);
         assert!(acc.left_held);
+    }
+
+    #[test]
+    fn activation_press_and_wheel_survive_delayed_focus() {
+        let mut acc = WindowInputAccumulator::default();
+        let button = MouseButton::Left;
+        let press = ElementState::Pressed;
+        apply_mouse_button(&mut acc, 1., &pointer_button(press, button), press, button);
+        super::apply_mouse_wheel(&mut acc, &super::MouseScrollDelta::LineDelta(0., 1.), 2.);
+        let mouse = acc.take_input_state().mouse.unwrap();
+        assert!(mouse.is_active && mouse.left_button_state);
+        assert_eq!(mouse.scroll_wheel_delta.y, 120.);
+        acc.set_window_focused(true);
+        assert!(acc.take_input_state().mouse.unwrap().left_button_state);
+        acc.set_window_focused(false);
+        let release = ElementState::Released;
+        apply_mouse_button(
+            &mut acc,
+            1.,
+            &pointer_button(release, button),
+            release,
+            button,
+        );
+        let mouse = acc.take_input_state().mouse.unwrap();
+        assert!(!mouse.is_active && !mouse.left_button_state);
     }
 
     #[test]

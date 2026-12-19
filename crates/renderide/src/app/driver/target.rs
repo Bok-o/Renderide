@@ -540,6 +540,20 @@ fn create_main_window(
         WindowAttributesWindows::default().with_use_system_scroll_speed(false),
     ));
 
+    #[cfg(target_os = "linux")]
+    let attrs = {
+        use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
+        if event_loop.is_wayland() {
+            const APP_ID: &str = "renderide";
+            static INFO: std::sync::Once = std::sync::Once::new();
+            INFO.call_once(|| logger::info!("Wayland app_id={APP_ID}"));
+            attrs.with_platform_attributes(Box::new(
+                WindowAttributesWayland::default().with_name(APP_ID, APP_ID),
+            ))
+        } else {
+            attrs
+        }
+    };
     event_loop
         .create_window(attrs)
         .map(Arc::from)

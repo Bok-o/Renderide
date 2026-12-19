@@ -71,24 +71,18 @@ pub(crate) fn mouse_button_transition(
     })
 }
 
-/// Converts winit scroll units into the host-compatible scroll delta.
-pub(crate) fn host_scroll_delta_from_wheel(delta: &MouseScrollDelta) -> Vec2 {
+/// Return host and Dear ImGui units from the same logical scroll distance.
+pub(crate) fn scroll_deltas(delta: &MouseScrollDelta, scale: f64) -> (Vec2, Vec2) {
     match delta {
         MouseScrollDelta::LineDelta(x, y) => {
-            Vec2::new(*x * HOST_SCROLL_LINE_UNIT, *y * HOST_SCROLL_LINE_UNIT)
+            let lines = Vec2::new(*x, *y);
+            (lines * HOST_SCROLL_LINE_UNIT, lines)
         }
-        MouseScrollDelta::PixelDelta(p) => Vec2::new(p.x as f32, p.y as f32),
-    }
-}
-
-/// Converts winit scroll units into Dear ImGui wheel units.
-pub(crate) fn imgui_scroll_delta_from_wheel(delta: &MouseScrollDelta) -> Vec2 {
-    match delta {
-        MouseScrollDelta::LineDelta(x, y) => Vec2::new(*x, *y),
-        MouseScrollDelta::PixelDelta(p) => Vec2::new(
-            p.x as f32 / PIXELS_PER_IMGUI_WHEEL_UNIT,
-            p.y as f32 / PIXELS_PER_IMGUI_WHEEL_UNIT,
-        ),
+        MouseScrollDelta::PixelDelta(p) => {
+            let logical = p.to_logical::<f32>(scale);
+            let pixels = Vec2::new(logical.x, logical.y);
+            (pixels, pixels / PIXELS_PER_IMGUI_WHEEL_UNIT)
+        }
     }
 }
 
@@ -142,23 +136,18 @@ mod tests {
     }
 
     #[test]
-    fn line_scroll_scales_to_pixels() {
-        let delta = host_scroll_delta_from_wheel(&MouseScrollDelta::LineDelta(1.0, -2.0));
-        assert_eq!(delta, Vec2::new(120.0, -240.0));
-    }
-
-    #[test]
-    fn line_scroll_maps_directly_to_imgui_wheel_units() {
-        let delta = imgui_scroll_delta_from_wheel(&MouseScrollDelta::LineDelta(1.0, -2.0));
-        assert_eq!(delta, Vec2::new(1.0, -2.0));
-    }
-
-    #[test]
-    fn pixel_scroll_maps_to_fractional_imgui_wheel_units() {
-        let delta = imgui_scroll_delta_from_wheel(&MouseScrollDelta::PixelDelta(
-            winit::dpi::PhysicalPosition::new(35.0, -70.0),
-        ));
-        assert_eq!(delta, Vec2::new(0.5, -1.0));
+    fn scroll_uses_logical_pixels_and_unscaled_lines() {
+        for scale in [1., 1.5, 2.] {
+            assert_eq!(
+                scroll_deltas(&MouseScrollDelta::LineDelta(1., -2.), scale),
+                (Vec2::new(120., -240.), Vec2::new(1., -2.))
+            );
+            let physical = winit::dpi::PhysicalPosition::new(35. * scale, -70. * scale);
+            assert_eq!(
+                scroll_deltas(&MouseScrollDelta::PixelDelta(physical), scale),
+                (Vec2::new(35., -70.), Vec2::new(0.5, -1.))
+            );
+        }
     }
 
     #[test]

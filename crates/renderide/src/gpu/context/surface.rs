@@ -188,6 +188,12 @@ impl GpuContext {
         }
     }
 
+    pub(crate) fn resume_surface_probes(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.state.resume_probes();
+        }
+    }
+
     /// Occlusion reported by the window system lasts until the next visibility event.
     pub(crate) fn set_surface_occluded(&mut self, occluded: bool) {
         if let Some(window) = &mut self.window {
@@ -406,7 +412,7 @@ impl GpuContext {
                     Instant::now(),
                 ) {
                     static BACKOFF: std::sync::Once = std::sync::Once::new();
-                    BACKOFF.call_once(|| logger::info!("Repeated surface timeouts, probing in 100ms while IPC ticks continue (acquire {wait:?})"));
+                    BACKOFF.call_once(|| logger::info!("Repeated surface timeouts, backing off probes from 100ms to 2s while IPC ticks continue (acquire {wait:?})"));
                 }
             }
             let result = match texture {

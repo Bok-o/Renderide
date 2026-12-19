@@ -22,7 +22,6 @@ const CONFINED_RECENTER_DRIFT_PX: f32 = 96.0;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CursorOutputTracking {
     pub(crate) wayland: bool,
-    pub(crate) awaiting_relative: bool,
     ime_position: Option<Vec2>,
     last_lock_cursor: bool,
     last_lock_position: Option<IVec2>,
@@ -289,10 +288,20 @@ fn apply_cursor_output_state(
     state: &OutputState,
     track: &mut CursorOutputTracking,
 ) -> Result<(), RequestError> {
-    if !acc.window_focused {
+    // winit can accept a constraint with no pointer and does not forward
+    // compositor confirmations. Wait for pointer focus before requesting it.
+    let outside = track.wayland && !acc.pointer_inside;
+    if !acc.window_focused || outside {
+        if outside && state.lock_cursor {
+            acc.mouse_active = false;
+            static PENDING: std::sync::Once = std::sync::Once::new();
+            PENDING.call_once(|| logger::info!("Wayland cursor lock pending pointer enter"));
+            acc.relative_seen = false;
+        }
+        acc.awaiting_relative = false;
         track.last_lock_cursor = false;
         track.last_lock_position = None;
-        acc.absolute_fallback = false;
+        acc.absolute_fallback = acc.window_focused && state.lock_cursor;
         acc.cursor_captured = false;
         if track.active_grab_mode.is_some() {
             window.set_cursor_grab_mode(CursorGrabMode::None)?;
@@ -307,7 +316,7 @@ fn apply_cursor_output_state(
         && state.lock_cursor
         && acc.relative_seen
         && track.active_grab_mode == Some(CursorGrabMode::Confined)
-        && track.awaiting_relative;
+        && acc.awaiting_relative;
     if !promote && !lock_state_changed(state, track) {
         return Ok(());
     }
@@ -316,8 +325,8 @@ fn apply_cursor_output_state(
         let target = lock_cursor_position_or_center(state.lock_cursor_position, window);
         // A Wayland cursor-position hint cannot recenter a confined pointer.
         // Locked can suppress absolute events even without a relative-pointer manager.
-        track.awaiting_relative = track.wayland && !acc.relative_seen;
-        let activation = if track.awaiting_relative {
+        let wait_for_motion = track.wayland && !acc.relative_seen;
+        let activation = if wait_for_motion {
             window
                 .set_cursor_grab_mode(CursorGrabMode::Confined)
                 .map(|()| CursorGrabActivation {
@@ -345,6 +354,7 @@ fn apply_cursor_output_state(
                 let _ = window.set_cursor_grab_mode(CursorGrabMode::None);
                 track.active_grab_mode = None;
                 track.active_grab_can_warp = false;
+                acc.awaiting_relative = false;
                 acc.cursor_captured = false;
                 acc.absolute_fallback = true;
                 return Err(error);
@@ -358,8 +368,18 @@ fn apply_cursor_output_state(
                 track.wayland
             );
         });
-        acc.cursor_captured = true;
-        acc.absolute_fallback = track.awaiting_relative;
+        acc.awaiting_relative = wait_for_motion;
+        acc.absolute_fallback = track.wayland && activation.mode == CursorGrabMode::Confined;
+        acc.cursor_captured = !acc.absolute_fallback;
+        if track.wayland && acc.cursor_captured {
+            // The hint is double buffered. Queue it for the next present while
+            // the constraint is alive, not immediately before destroying it.
+            let hint = window.warp_cursor_logical(target);
+            static HINT: std::sync::Once = std::sync::Once::new();
+            HINT.call_once(|| {
+                logger::info!("Wayland lock inferred over surface, position hint={hint:?}");
+            });
+        }
         window.set_cursor_visible_mode(false);
         if !acc.absolute_fallback {
             sync_accumulator_to_cursor_anchor(window, acc, target);
@@ -369,6 +389,16 @@ fn apply_cursor_output_state(
         return Ok(());
     }
 
+    release_cursor(window, acc, state, track)
+}
+
+fn release_cursor(
+    window: &(impl CursorWindowOps + ?Sized),
+    acc: &mut WindowInputAccumulator,
+    state: &OutputState,
+    track: &mut CursorOutputTracking,
+) -> Result<(), RequestError> {
+    acc.awaiting_relative = false;
     acc.absolute_fallback = false;
     if track.active_grab_mode.is_none() {
         track.last_lock_cursor = false;
@@ -376,12 +406,16 @@ fn apply_cursor_output_state(
         return Ok(());
     }
     let release_anchor = lock_cursor_position_or_center(track.last_lock_position, window);
-    if track.active_grab_can_warp || track.active_grab_mode == Some(CursorGrabMode::Locked) {
+    if !track.wayland
+        && (track.active_grab_can_warp || track.active_grab_mode == Some(CursorGrabMode::Locked))
+    {
         let _ = window.warp_cursor_logical(release_anchor);
     }
     window.set_cursor_grab_mode(CursorGrabMode::None)?;
     acc.cursor_captured = false;
-    sync_accumulator_to_cursor_anchor(window, acc, release_anchor);
+    if !track.wayland || track.active_grab_mode == Some(CursorGrabMode::Locked) {
+        sync_accumulator_to_cursor_anchor(window, acc, release_anchor);
+    }
     window.set_cursor_visible_mode(false);
     track.last_lock_cursor = state.lock_cursor;
     track.last_lock_position = state.lock_cursor_position;
@@ -724,10 +758,16 @@ mod tests {
             lock_cursor_position: Some(IVec2::ONE),
             ..Default::default()
         };
+        acc.set_window_focused(true);
+        apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
+        assert!(window.events().is_empty());
+        assert!(!acc.take_input_state().mouse.unwrap().is_active);
+        acc.pointer_inside = true;
         for focused in [true, false, true] {
             acc.set_window_focused(focused);
             apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
-            assert_eq!(acc.cursor_captured, focused);
+            assert!(!acc.cursor_captured);
+            assert_eq!(acc.awaiting_relative, focused);
         }
         assert_eq!(
             window.events(),
@@ -749,10 +789,41 @@ mod tests {
         );
         apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
         assert_eq!(track.active_grab_mode, Some(CursorGrabMode::Locked));
+        assert!(acc.cursor_captured);
+        assert!(window.events().ends_with(&[
+            FakeCursorEvent::grab(CursorGrabMode::Locked),
+            FakeCursorEvent::warp(CursorGrabMode::Locked, Vec2::ONE),
+            FakeCursorEvent::visible(false),
+        ]));
         assert_eq!(
             acc.take_input_state().mouse.unwrap().direct_delta,
             Vec2::new(1., -2.)
         );
+        acc.pointer_inside = false;
+        apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
+        assert!(!acc.cursor_captured);
+        assert!(!acc.take_input_state().mouse.unwrap().is_active);
+    }
+
+    #[test]
+    fn wayland_confined_release_preserves_position() {
+        let window = FakeCursorWindow::new(FakeWarpRule::Never);
+        let mut acc = WindowInputAccumulator::default();
+        acc.pointer_inside = true;
+        acc.set_window_focused(true);
+        let mut track = CursorOutputTracking {
+            wayland: true,
+            ..Default::default()
+        };
+        let state = OutputState {
+            lock_cursor: true,
+            ..Default::default()
+        };
+        apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
+        acc.window_position = Vec2::new(17., 32.);
+        apply_cursor_output_state(&window, &mut acc, &OutputState::default(), &mut track).unwrap();
+        assert_eq!(acc.window_position, Vec2::new(17., 32.));
+        assert!(!acc.awaiting_relative);
     }
 
     #[test]

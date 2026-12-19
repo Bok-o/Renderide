@@ -12,7 +12,7 @@ use super::WindowInputAccumulator;
 impl WindowInputAccumulator {
     /// Consumes accumulated deltas and returns an [`InputState`] for the host.
     ///
-    /// A drag or accepted grab can keep the focused mouse active outside the window.
+    /// Pointer presses and scroll may arrive before keyboard focus.
     pub fn take_input_state(&mut self) -> InputState {
         profiling::scope!("frontend::build_input_state");
         let type_delta = {
@@ -24,8 +24,9 @@ impl WindowInputAccumulator {
         let drag_and_drop_event = self.take_drag_and_drop_if_any();
 
         let mouse = MouseState {
-            is_active: self.window_focused
-                && (self.mouse_active || self.cursor_captured || self.dragging()),
+            is_active: self.dragging()
+                || self.scroll_delta != Vec2::ZERO
+                || (self.window_focused && (self.mouse_active || self.cursor_captured)),
             left_button_state: self.left_held,
             right_button_state: self.right_held,
             middle_button_state: self.middle_held,

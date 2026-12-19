@@ -46,6 +46,9 @@ pub struct WindowInputAccumulator {
     pub button5_held: bool,
     /// Whether the cursor is inside the client area.
     pub mouse_active: bool,
+    // Wayland pointer focus survives keyboard focus changes and is independent of software anchoring.
+    pub(crate) pointer_inside: bool,
+    pub(crate) awaiting_relative: bool,
     pub(crate) cursor_captured: bool,
     pub(crate) absolute_fallback: bool,
     pub(crate) relative_seen: bool,
@@ -83,6 +86,8 @@ impl Default for WindowInputAccumulator {
             button4_held: false,
             button5_held: false,
             mouse_active: false,
+            pointer_inside: false,
+            awaiting_relative: false,
             cursor_captured: false,
             absolute_fallback: false,
             relative_seen: false,

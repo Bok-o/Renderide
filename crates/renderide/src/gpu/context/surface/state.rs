@@ -31,7 +31,7 @@ pub(super) struct SurfaceState {
     configuration: Configuration,
     retry_delay: Duration,
     probe_at: Option<Instant>,
-    previous_timeout: bool,
+    timeouts: u8,
 }
 
 impl SurfaceState {
@@ -46,19 +46,24 @@ impl SurfaceState {
             },
             retry_delay: Duration::ZERO,
             probe_at: None,
-            previous_timeout: false,
+            timeouts: 0,
         }
     }
 
     pub(super) fn request_resize(&mut self, extent: Option<(u32, u32)>) {
         if self.requested_extent != extent && extent.is_some_and(has_area) {
-            self.probe_at = None;
+            self.resume_probes();
         }
         self.requested_extent = extent;
     }
 
     pub(super) fn set_occluded(&mut self, occluded: bool) {
         self.occluded = occluded;
+        self.resume_probes();
+    }
+
+    pub(super) fn resume_probes(&mut self) {
+        self.timeouts = 0;
         self.probe_at = None;
     }
 
@@ -146,12 +151,17 @@ impl SurfaceState {
     /// A single missed acquire can be normal. Reuse the occlusion timer
     /// for consecutive misses so IPC ticks continue without a redraw.
     pub(super) fn observe_timeout(&mut self, timeout: bool, now: Instant) -> bool {
-        let defer = timeout && self.previous_timeout;
-        self.previous_timeout = timeout;
-        if defer {
-            self.defer_probe(now);
+        self.timeouts = if timeout {
+            self.timeouts.saturating_add(1)
+        } else {
+            0
+        };
+        if self.timeouts < 2 {
+            return false;
         }
-        defer
+        let delay_ms = (100_u64 << (self.timeouts - 2).min(5)).min(2000);
+        self.probe_at = Some(now + Duration::from_millis(delay_ms));
+        true
     }
 
     /// Probe periodically after wgpu occlusion or a zero live size. Neither
@@ -167,6 +177,24 @@ mod tests {
 
     const ACTIVE: (u32, u32) = (1280, 720);
     const NEW: (u32, u32) = (1920, 1080);
+
+    #[test]
+    fn repeated_probes_back_off_until_resize_or_resume() {
+        let mut state = SurfaceState::new(ACTIVE);
+        let mut now = Instant::now();
+        for ms in [0, 100, 200, 400, 800, 1600, 2000, 2000] {
+            assert_eq!(state.observe_timeout(true, now), ms != 0);
+            now += Duration::from_millis(ms);
+            assert_eq!(state.probe_at, (ms != 0).then_some(now));
+            state.update(now, ACTIVE, false, false, || ACTIVE);
+        }
+        state.request_resize(Some(NEW));
+        assert!(!state.observe_timeout(true, now));
+        assert!(state.observe_timeout(true, now));
+        state.resume_probes();
+        assert!(!state.suspended());
+        assert!(!state.observe_timeout(true, now));
+    }
 
     #[test]
     fn consecutive_timeouts_suspend_until_a_timer_tick_and_reset_on_success() {
