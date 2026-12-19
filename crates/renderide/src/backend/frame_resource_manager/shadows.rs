@@ -215,6 +215,10 @@ impl FrameResourceManager {
             let new_resolution = old_resolution.min(atlas_resolution).max(1);
             if new_resolution != old_resolution {
                 view.resolution = new_resolution;
+                // Directional depth bias, like normal bias, is measured in texels.
+                if view.kind == SHADOW_VIEW_KIND_DIRECTIONAL {
+                    metadata.light_params[3] *= old_resolution as f32 / new_resolution as f32;
+                }
                 if metadata.light_params[2].is_finite() {
                     metadata.light_params[2] *= old_resolution as f32 / new_resolution as f32;
                 }

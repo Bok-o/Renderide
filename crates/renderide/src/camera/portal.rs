@@ -139,6 +139,13 @@ pub fn host_camera_frame_for_camera_portal(
         clip_plane_normal,
         state.plane_offset,
     )?;
+    // The reflected eye must be on the rejected side of the near plane. Orient
+    // before choosing the far corner, preserving the host's signed offset.
+    let camera_plane = if mode == CameraPortalMode::Mirror && camera_plane.w > 0.0 {
+        -camera_plane
+    } else {
+        camera_plane
+    };
     let proj = oblique_reverse_z_projection(source_proj, camera_plane)?;
     if !matrix_is_valid_camera_basis(proj) {
         return None;
@@ -206,8 +213,18 @@ fn mirror_plane_from_surface(
     if !matrix_is_finite(surface_world_matrix) {
         return None;
     }
-    let (_, rotation, position) = surface_world_matrix.to_scale_rotation_translation();
-    let normal = normalize_vec3(rotation * state.plane_normal)?;
+    // Transform the plane normal by the cofactor matrix. Unlike decomposing
+    // the rotation, this also works when the mesh has zero thickness.
+    let x = surface_world_matrix.x_axis.truncate();
+    let y = surface_world_matrix.y_axis.truncate();
+    let z = surface_world_matrix.z_axis.truncate();
+    let local = normalize_vec3(state.plane_normal)?;
+    let cofactor = y.cross(z) * local.x + z.cross(x) * local.y + x.cross(y) * local.z;
+    let mut normal = cofactor.try_normalize()?;
+    if x.dot(y.cross(z)) < 0.0 {
+        normal = -normal;
+    }
+    let position = surface_world_matrix.w_axis.truncate();
     Some(PortalPlane { position, normal })
 }
 
@@ -545,6 +562,52 @@ mod tests {
             delta.abs_diff_eq(Vec3::new(0.0, 3.0, 0.0), 1e-4),
             "mirror source and grabbed surface should move together without adding head-relative bob: {delta:?}"
         );
+    }
+
+    #[test]
+    fn flat_mirror_keeps_its_plane_when_thickness_is_zero() {
+        let surface = Mat4::from_scale(Vec3::new(2.0, 3.0, 0.0));
+        let state = CameraPortalState {
+            plane_normal: Vec3::Z,
+            ..Default::default()
+        };
+        let plane = super::mirror_plane_from_surface(surface, &state).expect("flat mirror");
+        assert!(plane.normal.abs_diff_eq(Vec3::Z, 1e-6));
+        assert!(super::mirror_plane_from_surface(Mat4::ZERO, &state).is_none());
+    }
+
+    #[test]
+    fn angled_mirror_clips_behind_surface_for_either_normal_direction() {
+        let clip = CameraClipPlanes::new(0.05, 500.0);
+        let source = CameraPortalSourceView::new(
+            source_eye(Vec3::Z * 5.0, clip),
+            clip,
+            crate::camera::CameraProjectionKind::Perspective,
+        );
+        let rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_3);
+        for plane_normal in [Vec3::Z, Vec3::NEG_Z] {
+            let frame = host_camera_frame_for_camera_portal(
+                &HostCameraFrame::default(),
+                &CameraPortalState {
+                    plane_normal,
+                    ..Default::default()
+                },
+                source,
+                CameraPortalSurface::new(Mat4::from_quat(rotation)),
+                CameraPortalMode::Mirror,
+                false,
+            )
+            .expect("angled mirror");
+            let eye = frame.explicit_view.expect("mirror eye");
+            let vp = eye.proj * eye.view;
+            let front = vp.project_point3(Vec3::Z);
+            let behind = vp.project_point3(Vec3::NEG_Z);
+            assert!(
+                (0.0..=1.0).contains(&front.z),
+                "{plane_normal:?}: {front:?}"
+            );
+            assert!(behind.z > 1.0, "{plane_normal:?}: {behind:?}");
+        }
     }
 
     #[test]

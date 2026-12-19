@@ -147,9 +147,18 @@ impl RenderBackend {
     where
         I: IntoIterator<Item = (crate::camera::ViewId, glam::Vec3, &'a WorldMeshDrawPlan)>,
     {
-        self.frame_services
-            .frame_resources
-            .prepare_shadow_frame_for_views(self.shadow_quality(), views);
+        let settings = self
+            .renderer_settings
+            .as_ref()
+            .and_then(|handle| handle.read().ok())
+            .map(|settings| settings.shadows)
+            .unwrap_or_default();
+        let quality = self.shadow_quality().with_settings(settings);
+        let resources = &mut self.frame_services.frame_resources;
+        match quality {
+            Some(quality) => resources.prepare_shadow_frame_for_views(quality, views),
+            None => resources.clear_shadow_frame(),
+        }
     }
 
     /// Drains completed Hi-Z readbacks into CPU snapshots at the top of the tick.

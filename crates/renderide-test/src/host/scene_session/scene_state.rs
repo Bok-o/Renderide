@@ -9,6 +9,7 @@ use renderide_shared::ipc::HostDualQueueIpc;
 use renderide_shared::packing::memory_packable::MemoryPackable;
 use renderide_shared::packing::memory_packer::MemoryPacker;
 use renderide_shared::shared::{
+    CAMERA_PORTAL_STATE_HOST_ROW_BYTES, CameraPortalState, CameraPortalsRenderablesUpdate,
     LIGHT_STATE_HOST_ROW_BYTES, LightRenderablesUpdate, LightState, LightType,
     MeshRenderablesUpdate, MeshRendererState, MotionVectorMode, RenderSH2, RenderSpaceUpdate,
     RenderTransform, ShadowCastMode, ShadowType, TransformsUpdate,
@@ -96,6 +97,8 @@ struct SceneSharedMemoryRegions {
     packed_material_ids_bytes: Vec<u8>,
     light_additions_bytes: Vec<u8>,
     light_states_bytes: Vec<u8>,
+    portal_additions: Vec<u8>,
+    portal_states: Vec<u8>,
 }
 
 impl SceneSharedMemoryRegions {
@@ -131,6 +134,8 @@ impl SceneSharedMemoryRegions {
             packed_material_ids_bytes,
             light_additions_bytes,
             light_states_bytes,
+            portal_additions: Vec::new(),
+            portal_states: Vec::new(),
         }
     }
 
@@ -141,6 +146,8 @@ impl SceneSharedMemoryRegions {
             + self.packed_material_ids_bytes.len()
             + self.light_additions_bytes.len()
             + self.light_states_bytes.len()
+            + self.portal_additions.len()
+            + self.portal_states.len()
     }
 }
 
@@ -152,6 +159,8 @@ struct SceneSharedMemoryLayout {
     packed_material_ids: SharedMemoryBufferDescriptor,
     light_additions: SharedMemoryBufferDescriptor,
     light_states: SharedMemoryBufferDescriptor,
+    portal_additions: SharedMemoryBufferDescriptor,
+    portal_states: SharedMemoryBufferDescriptor,
 }
 
 impl SceneSharedMemoryLayout {
@@ -201,6 +210,18 @@ impl SceneSharedMemoryLayout {
             packed_material_ids,
             light_additions,
             light_states,
+            portal_additions: descriptor_for_region(
+                buffer_id,
+                capacity,
+                &mut offset,
+                regions.portal_additions.len(),
+            ),
+            portal_states: descriptor_for_region(
+                buffer_id,
+                capacity,
+                &mut offset,
+                regions.portal_states.len(),
+            ),
         }
     }
 }
@@ -210,9 +231,30 @@ pub(super) fn build_scene_state(
     prefix: &str,
     backing_dir: &Path,
     scene: &SceneSubmission,
+    mirror_target: Option<i32>,
     lockstep: &mut LockstepDriver,
 ) -> Result<SceneState, HarnessError> {
-    let regions = SceneSharedMemoryRegions::build(scene);
+    let mut regions = SceneSharedMemoryRegions::build(scene);
+    if let Some(render_texture_id) = mirror_target {
+        regions.portal_additions = encode_additions(&[0]);
+        let mut state = CameraPortalState {
+            renderable_index: 0,
+            mesh_renderer_index: 0,
+            plane_normal: Vec3::NEG_Z,
+            plane_offset: 0.01,
+            render_texture_id,
+            ..Default::default()
+        };
+        regions
+            .portal_states
+            .resize(2 * CAMERA_PORTAL_STATE_HOST_ROW_BYTES, 0);
+        let (row, sentinel) = regions
+            .portal_states
+            .split_at_mut(CAMERA_PORTAL_STATE_HOST_ROW_BYTES);
+        state.pack(&mut MemoryPacker::new(row));
+        state.renderable_index = -1;
+        state.pack(&mut MemoryPacker::new(sentinel));
+    }
     let total_bytes = regions.total_bytes();
     let cfg = SharedMemoryWriterConfig {
         prefix: prefix.to_string(),
@@ -414,7 +456,22 @@ fn write_scene_regions(
         layout.light_states,
         &regions.light_states_bytes,
         "light_states",
-    )
+    )?;
+    if !regions.portal_states.is_empty() {
+        write_region(
+            writer,
+            layout.portal_additions,
+            &regions.portal_additions,
+            "portal additions",
+        )?;
+        write_region(
+            writer,
+            layout.portal_states,
+            &regions.portal_states,
+            "portal states",
+        )?;
+    }
+    Ok(())
 }
 
 fn write_region(
@@ -462,7 +519,13 @@ fn build_render_space_update(
             additions: layout.light_additions,
         }),
         cameras_update: None,
-        camera_portals_update: None,
+        camera_portals_update: (layout.portal_states.length > 0).then_some(
+            CameraPortalsRenderablesUpdate {
+                states: layout.portal_states,
+                additions: layout.portal_additions,
+                ..Default::default()
+            },
+        ),
         reflection_probes_update: None,
         reflection_probe_sh2_taks: None,
         layers_update: None,

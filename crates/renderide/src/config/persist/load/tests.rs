@@ -47,12 +47,109 @@ fn load_settings_from_toml_str(content: &str) -> Result<RendererSettings, Box<fi
     run_pipeline(Some(content.to_string()))
 }
 
+#[test]
+fn tonemap_migration_respects_version_and_saved_curve() {
+    use crate::config::TonemapMode;
+
+    let _guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
+    assert_eq!(
+        RendererSettings::default().post_processing.tonemap.mode,
+        TonemapMode::AgX
+    );
+    for (version, mode, expected, migrated) in [
+        ("0.1.1", "none", TonemapMode::AgX, true),
+        ("0.1.1", "aces_fitted", TonemapMode::AcesFitted, true),
+        ("0.1.0", "agx", TonemapMode::AgX, true),
+        ("0.1.2", "none", TonemapMode::None, false),
+        ("0.1.10", "none", TonemapMode::None, false),
+    ] {
+        let content = format!(
+            "config_version = \"{version}\"\n[post_processing.tonemap]\nmode = \"{mode}\"\n"
+        );
+        let load = run_pipeline_tolerating_toml(&content).expect("load tonemap");
+        assert_eq!(load.settings.post_processing.tonemap.mode, expected);
+        assert_eq!(load.migrated_toml.is_some(), migrated);
+        assert!(load.drops.is_empty());
+    }
+    for content in [
+        "[post_processing]\nenabled = true",
+        "[post_processing.tonemap]",
+    ] {
+        let load = run_pipeline_tolerating_toml(content).expect("missing mode");
+        assert_eq!(load.settings.post_processing.tonemap.mode, TonemapMode::AgX);
+    }
+}
+
+#[test]
+fn unversioned_none_is_saved_as_agx_once() {
+    use crate::config::TonemapMode;
+
+    let _lock = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
+    let _guard = EnvGuard::capture(&["RENDERIDE_CONFIG"]);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = write_toml(
+        tmp.path(),
+        "[post_processing.tonemap]\nmode = \"none\" # curve\nfuture_key = 7\n",
+    );
+    // SAFETY: env mutation in test; serialized by CONFIG_ENV_TEST_LOCK.
+    unsafe { std::env::set_var("RENDERIDE_CONFIG", &path) };
+    let result = load_renderer_settings(ConfigFilePolicy::Load);
+    assert_eq!(
+        result.settings.post_processing.tonemap.mode,
+        TonemapMode::AgX
+    );
+    let saved = std::fs::read_to_string(&path).expect("read upgraded file");
+    let document: DocumentMut = saved.parse().expect("parse upgraded file");
+    assert_eq!(
+        document_config_version(&document),
+        RendererSettings::CURRENT_CONFIG_VERSION
+    );
+    assert!(saved.contains("mode = \"agx\" # curve"));
+    assert!(saved.contains("future_key = 7"));
+
+    let edited = saved.replace("\"agx\"", "\"none\"");
+    std::fs::write(&path, &edited).expect("restore pass-through");
+    let result = load_renderer_settings(ConfigFilePolicy::Load);
+    assert_eq!(
+        result.settings.post_processing.tonemap.mode,
+        TonemapMode::None
+    );
+    assert_eq!(std::fs::read_to_string(path).expect("reload"), edited);
+}
+
 fn document_config_version(document: &DocumentMut) -> &str {
     document
         .get("config_version")
         .and_then(Item::as_value)
         .and_then(|value| value.as_str())
         .expect("config_version")
+}
+
+#[test]
+fn shadow_settings_default_and_round_trip() {
+    let _guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
+    let mut settings = load_settings_from_toml_str("[display]\n").expect("legacy config");
+    assert!(settings.shadows.enabled);
+    assert_eq!(settings.shadows.directional_distance, 0);
+    assert_eq!(settings.shadows.max_local_lights, 32);
+
+    assert_eq!(settings.shadows.resolution_percent, 150);
+    let partial =
+        load_settings_from_toml_str("[shadows]\nmax_local_lights = 4\n").expect("existing shadows");
+    assert_eq!(partial.shadows.resolution_percent, 150);
+    assert_eq!(partial.shadows.max_local_lights, 4);
+
+    settings.shadows.resolution_percent = 100;
+    settings.shadows.enabled = false;
+    settings.shadows.directional_distance = 75;
+    settings.shadows.max_local_lights = 3;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    crate::config::save_renderer_settings(&path, &settings).expect("save");
+    let saved = std::fs::read_to_string(path).expect("read");
+    assert!(saved.contains("[shadows]"));
+    let loaded = load_settings_from_toml_str(&saved).expect("reload");
+    assert_eq!(loaded.shadows, settings.shadows);
 }
 
 #[test]

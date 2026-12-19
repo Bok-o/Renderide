@@ -224,6 +224,19 @@ The in-renderer ImGui config HUD edits the shared in-memory settings and persist
 
 The full schema lives next to the loader in [`crates/renderide/src/config`](crates/renderide/src/config).
 
+### Realtime shadows
+
+Use **Renderer config → Rendering → Shadows** for live changes or edit the `[shadows]` table in `config.toml` while Renderide is stopped. On Linux the default path is `$XDG_CONFIG_HOME/Renderide/config.toml` or `~/.config/Renderide/config.toml`. Older configs without a resolution setting also use the new 150% default.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `true` | Set to `false` to disable realtime shadow maps for all lights. Ambient occlusion is independent. |
+| `resolution_percent` | `150` | Scale Resonite's map edges by 50% to 200%. Use `100` for the original resolution. Explicit per-light overrides take priority. |
+| `directional_distance` | `0` | Use Resonite's distance at `0`, or set a distance in whole metres from `1` to `1000` for directional cascades. |
+| `max_local_lights` | `32` | Limit shadowed point and spot lights together per view, within Resonite's budget. Set to `0` to keep only directional shadows. |
+
+At High quality, the default requests 3072 pixels per directional cascade or spot map and 1536 per point face. The shared atlas uses the largest requested edge for every layer, subject to GPU limits and a 512 MiB budget. Four 32-bit depth layers at 3072 use 144 MiB, up from 64 MiB at 2048. Lowering the setting can reduce rendering work immediately while the atlas retains spare capacity.
+
 ## Profiling
 
 Renderide integrates with [Tracy](https://github.com/wolfpld/tracy) for CPU and GPU profiling.
