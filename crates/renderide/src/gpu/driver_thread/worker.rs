@@ -260,7 +260,17 @@ fn present_surface_if_present(
                 profiling::scope!("driver::present::surface_present");
                 // `SurfaceTexture::present` is infallible in the current wgpu API; if that
                 // changes, route the error into `errors` with `DriverErrorKind::Present`.
+                #[cfg(target_os = "linux")]
+                let start = std::time::Instant::now();
                 tex.present();
+                #[cfg(target_os = "linux")]
+                {
+                    let wait = start.elapsed();
+                    if wait >= std::time::Duration::from_millis(100) {
+                        static SLOW: std::sync::Once = std::sync::Once::new();
+                        SLOW.call_once(|| logger::warn!("Slow surface present: {wait:?}"));
+                    }
+                }
             }
         }
     };

@@ -253,7 +253,7 @@ impl AppDriver {
         apply_window_event(&mut self.input, window.as_ref(), &event);
 
         if fullscreen_toggle_shortcut(&event, self.input.keyboard_modifiers())
-            && let Some(target) = self.target.as_ref()
+            && let Some(target) = self.target.as_mut()
         {
             let fullscreen = target.toggle_borderless_fullscreen();
             self.input.set_fullscreen(fullscreen);
@@ -277,6 +277,7 @@ impl AppDriver {
                     target
                         .gpu_mut()
                         .request_surface_resize(Some((size.width, size.height)));
+                    target.retry_windowed_size();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {

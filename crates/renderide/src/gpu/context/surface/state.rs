@@ -31,6 +31,7 @@ pub(super) struct SurfaceState {
     configuration: Configuration,
     retry_delay: Duration,
     probe_at: Option<Instant>,
+    previous_timeout: bool,
 }
 
 impl SurfaceState {
@@ -45,6 +46,7 @@ impl SurfaceState {
             },
             retry_delay: Duration::ZERO,
             probe_at: None,
+            previous_timeout: false,
         }
     }
 
@@ -141,6 +143,17 @@ impl SurfaceState {
         self.probe_at = None;
     }
 
+    /// A single missed acquire can be normal. Reuse the occlusion timer
+    /// for consecutive misses so IPC ticks continue without a redraw.
+    pub(super) fn observe_timeout(&mut self, timeout: bool, now: Instant) -> bool {
+        let defer = timeout && self.previous_timeout;
+        self.previous_timeout = timeout;
+        if defer {
+            self.defer_probe(now);
+        }
+        defer
+    }
+
     /// Probe periodically after wgpu occlusion or a zero live size. Neither
     /// observation guarantees a matching winit visibility event.
     pub(super) fn defer_probe(&mut self, now: Instant) {
@@ -154,6 +167,30 @@ mod tests {
 
     const ACTIVE: (u32, u32) = (1280, 720);
     const NEW: (u32, u32) = (1920, 1080);
+
+    #[test]
+    fn consecutive_timeouts_suspend_until_a_timer_tick_and_reset_on_success() {
+        let now = Instant::now();
+        let mut state = SurfaceState::new(ACTIVE);
+        assert!(!state.observe_timeout(true, now));
+        assert!(state.can_acquire(ACTIVE));
+        assert!(state.observe_timeout(true, now));
+        assert!(state.suspended());
+        state.update(
+            now + Duration::from_millis(99),
+            ACTIVE,
+            false,
+            false,
+            || ACTIVE,
+        );
+        assert!(!state.can_acquire(ACTIVE));
+        let due = now + Duration::from_millis(100);
+        state.update(due, ACTIVE, false, false, || ACTIVE);
+        assert!(state.can_acquire(ACTIVE));
+        assert!(!state.observe_timeout(false, due));
+        assert!(!state.observe_timeout(true, due));
+        assert!(state.can_acquire(ACTIVE));
+    }
 
     #[test]
     fn resize_burst_and_mode_change_apply_once_at_the_latest_extent() {

@@ -396,6 +396,19 @@ impl GpuContext {
                 return Ok(None);
             };
             let (texture, wait) = timed_surface_get_current_texture(surface);
+            if cfg!(target_os = "linux") {
+                if wait >= Duration::from_millis(100) {
+                    static SLOW: std::sync::Once = std::sync::Once::new();
+                    SLOW.call_once(|| logger::warn!("Slow surface acquire: {wait:?}"));
+                }
+                if window.state.observe_timeout(
+                    matches!(texture, wgpu::CurrentSurfaceTexture::Timeout),
+                    Instant::now(),
+                ) {
+                    static BACKOFF: std::sync::Once = std::sync::Once::new();
+                    BACKOFF.call_once(|| logger::info!("Repeated surface timeouts, probing in 100ms while IPC ticks continue (acquire {wait:?})"));
+                }
+            }
             let result = match texture {
                 wgpu::CurrentSurfaceTexture::Success(texture)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
