@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_draw_candidate_routes_missing_material_to_null_fallback() {
+    fn evaluate_draw_candidate_rejects_missing_material() {
         let scene = SceneCoordinator::new();
         let mesh_pool = MeshPool::default_pool();
         let store = MaterialPropertyStore::new();
@@ -348,59 +348,6 @@ mod tests {
             tangent_blendshape_deform_active: false,
             material_asset_id: -1,
             property_block_id: Some(100),
-            world_aabb: None,
-            particle_draw: ParticleDrawParams::default(),
-        };
-
-        let item = evaluate_draw_candidate(
-            &ctx,
-            &cache,
-            candidate,
-            RasterFrontFace::Clockwise,
-            RasterPrimitiveTopology::TriangleList,
-            None,
-            0.0,
-        )
-        .expect("missing material draw item");
-
-        assert_eq!(item.lookup_ids.material_asset_id, -1);
-        assert_eq!(item.lookup_ids.mesh_property_block_slot0, None);
-        assert_eq!(item.batch_key.material_asset_id, -1);
-        assert_eq!(item.batch_key.property_block_slot0, None);
-        assert_eq!(item.batch_key.shader_asset_id, -1);
-        assert_eq!(item.batch_key.pipeline, RasterPipelineKind::Null);
-    }
-
-    #[test]
-    fn evaluate_draw_candidate_rejects_malformed_negative_material_id() {
-        let scene = SceneCoordinator::new();
-        let mesh_pool = MeshPool::default_pool();
-        let store = MaterialPropertyStore::new();
-        let material_dict = MaterialDictionary::new(&store);
-        let router = MaterialRouter::new(RasterPipelineKind::Null);
-        let registry = PropertyIdRegistry::new();
-        let property_ids = MaterialPipelinePropertyIds::new(&registry);
-        let cache = FrameMaterialBatchCache::new();
-        let ctx = test_draw_context(&scene, &mesh_pool, &material_dict, &router, &property_ids);
-        let candidate = DrawCandidate {
-            space_id: RenderSpaceId(3),
-            node_id: 9,
-            renderable_index: 42,
-            instance_id: MeshRendererInstanceId(99),
-            mesh_asset_id: 7,
-            slot_index: 0,
-            material_stack_order: None,
-            first_index: 0,
-            index_count: 3,
-            is_overlay: false,
-            sorting_order: 0,
-            shadow_cast_mode: ShadowCastMode::On,
-            skinned: false,
-            world_space_deformed: false,
-            blendshape_deformed: false,
-            tangent_blendshape_deform_active: false,
-            material_asset_id: -2,
-            property_block_id: None,
             world_aabb: None,
             particle_draw: ParticleDrawParams::default(),
         };
