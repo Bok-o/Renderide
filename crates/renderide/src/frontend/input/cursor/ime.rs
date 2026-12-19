@@ -1,5 +1,7 @@
 //! IME enable request construction for the renderer window.
 
+use crate::shared::OutputState;
+use glam::Vec2;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window,
@@ -11,12 +13,55 @@ pub fn enable_ime_on_window(window: &dyn Window) {
         logger::warn!("IME enable request could not be built from default request data");
         return;
     };
-    let _ = window.request_ime_update(ImeRequest::Enable(request));
+    request_ime(window, ImeRequest::Enable(request));
+}
+
+fn request_ime(window: &dyn Window, request: ImeRequest) -> bool {
+    if let Err(error) = window.request_ime_update(request) {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| logger::warn!("IME request failed: {error:?}"));
+        return false;
+    }
+    true
+}
+
+pub(super) fn sync_ime(window: &dyn Window, state: &OutputState, last: &mut Option<Vec2>) {
+    if !state.keyboard_input_active {
+        *last = None;
+        if window.ime_capabilities().is_some() {
+            request_ime(window, ImeRequest::Disable);
+        }
+        return;
+    }
+    if window.ime_capabilities().is_none() {
+        *last = None;
+        enable_ime_on_window(window);
+    }
+    let Some(pos) = state.composition_cursor_position.filter(|p| p.is_finite()) else {
+        return;
+    };
+    if *last == Some(pos)
+        || !window
+            .ime_capabilities()
+            .is_some_and(|caps| caps.cursor_area())
+    {
+        return;
+    }
+    // Use the same logical window coordinates as the host cursor anchor.
+    let data = ImeRequestData::default().with_cursor_area(
+        LogicalPosition::new(pos.x, pos.y).into(),
+        LogicalSize::new(1, 1).into(),
+    );
+    if request_ime(window, ImeRequest::Update(data)) {
+        *last = Some(pos);
+        static INFO: std::sync::Once = std::sync::Once::new();
+        INFO.call_once(|| logger::info!("IME host caret update accepted"));
+    }
 }
 
 pub(super) fn default_ime_enable_request() -> Option<ImeEnableRequest> {
     let position = LogicalPosition::new(0, 0);
-    let size = LogicalSize::new(0, 0);
+    let size = LogicalSize::new(1, 1);
     let ime_caps = ImeCapabilities::new()
         .with_hint_and_purpose()
         .with_cursor_area();

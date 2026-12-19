@@ -268,19 +268,11 @@ impl AppDriver {
 
         if let Some(output_state) = self.runtime.take_pending_output_state() {
             self.apply_host_vr_haptics(&output_state);
-            if let Some(target) = self.target.as_ref()
-                && let Err(error) = apply_output_state_to_window(
-                    target.window().as_ref(),
-                    &mut self.input,
-                    &output_state,
-                    &mut self.cursor_output_tracking,
-                )
-            {
-                logger::debug!("apply_output_state_to_window: {error:?}");
-            }
+            self.sync_cursor_output();
         }
 
         if let Some(target) = self.target.as_ref()
+            && self.input.cursor_captured
             && self.runtime.host_cursor_lock_requested()
         {
             let lock_pos = self
@@ -295,6 +287,19 @@ impl AppDriver {
             ) {
                 logger::trace!("apply_per_frame_cursor_lock_when_locked: {error:?}");
             }
+        }
+    }
+
+    pub(super) fn sync_cursor_output(&mut self) {
+        if let (Some(target), Some(state)) =
+            (self.target.as_ref(), self.runtime.last_output_state())
+        {
+            let _ = apply_output_state_to_window(
+                target.window().as_ref(),
+                &mut self.input,
+                state,
+                &mut self.cursor_output_tracking,
+            );
         }
     }
 
@@ -367,8 +372,7 @@ impl AppDriver {
     }
 
     fn build_lock_step_inputs(&mut self) -> crate::shared::InputState {
-        let lock = self.runtime.host_cursor_lock_requested();
-        let mut inputs = self.input.take_input_state(lock);
+        let mut inputs = self.input.take_input_state();
         crate::diagnostics::sanitize_input_state_for_imgui_host(
             &mut inputs,
             self.runtime.debug_hud_last_want_capture_mouse(),
