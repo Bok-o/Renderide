@@ -3,7 +3,7 @@
 //! The snapshot is built lazily when the lock-step send needs it; deltas are
 //! drained here so they don't double-count across consecutive frame starts.
 
-use glam::IVec2;
+use glam::{IVec2, Vec2};
 
 use crate::shared::{DragAndDropEvent, InputState, KeyboardState, MouseState, WindowState};
 
@@ -63,6 +63,25 @@ impl WindowInputAccumulator {
         }
     }
 
+    /// Puts one-shot input from a snapshot that never reached the host back into the queue.
+    ///
+    /// [`Self::take_input_state`] drains deltas, typed text and dropped files. When the
+    /// begin-frame send is then skipped (lock-step gate closed, IPC queue full), those would
+    /// otherwise be lost; held-button and held-key state is re-sent every frame and needs no
+    /// requeue. Requeued data goes in front of anything that arrived since the take.
+    pub fn requeue_unsent(&mut self, unsent: UnsentInput) {
+        self.mouse_delta += unsent.mouse_delta;
+        self.scroll_delta += unsent.scroll_delta;
+        if let Some(text) = unsent.type_delta {
+            self.ime_commit_buffer.insert_str(0, &text);
+        }
+        if let Some(drop) = unsent.drag_and_drop_event {
+            let mut paths: Vec<String> = drop.paths.into_iter().flatten().collect();
+            paths.append(&mut self.pending_drop_paths);
+            self.pending_drop_paths = paths;
+        }
+    }
+
     fn take_drag_and_drop_if_any(&mut self) -> Option<DragAndDropEvent> {
         if self.pending_drop_paths.is_empty() {
             return None;
@@ -75,5 +94,37 @@ impl WindowInputAccumulator {
             paths,
             drop_point: self.last_cursor_pixel,
         })
+    }
+}
+
+/// One-shot parts of an [`InputState`] that must not be lost if its frame-start is never sent.
+#[derive(Debug, Default)]
+pub struct UnsentInput {
+    mouse_delta: Vec2,
+    scroll_delta: Vec2,
+    type_delta: Option<String>,
+    drag_and_drop_event: Option<DragAndDropEvent>,
+}
+
+impl UnsentInput {
+    /// Copies the one-shot fields of `input` (cheap: dropped files and typed text are rare).
+    pub fn capture(input: &InputState) -> Self {
+        let mouse = input.mouse.as_ref();
+        Self {
+            mouse_delta: mouse.map_or(Vec2::ZERO, |m| m.direct_delta),
+            scroll_delta: mouse.map_or(Vec2::ZERO, |m| m.scroll_wheel_delta),
+            type_delta: input.keyboard.as_ref().and_then(|k| k.type_delta.clone()),
+            drag_and_drop_event: input
+                .window
+                .as_ref()
+                .and_then(|w| w.drag_and_drop_event.clone()),
+        }
+    }
+
+    /// Number of dropped file paths carried (for logging).
+    pub fn dropped_path_count(&self) -> usize {
+        self.drag_and_drop_event
+            .as_ref()
+            .map_or(0, |d| d.paths.len())
     }
 }

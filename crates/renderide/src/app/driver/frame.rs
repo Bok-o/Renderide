@@ -11,7 +11,7 @@ use winit::window::Window;
 
 use crate::crash_context::{self, RenderMode};
 use crate::frontend::input::{
-    apply_output_state_to_window, apply_per_frame_cursor_lock_when_locked,
+    UnsentInput, apply_output_state_to_window, apply_per_frame_cursor_lock_when_locked,
 };
 use crate::frontend::{HostWaitReason, LockstepPipelineAction};
 use crate::present::present_clear_frame;
@@ -400,7 +400,10 @@ impl AppDriver {
         self.runtime.record_lockstep_pipeline_decision();
         if self.runtime.should_send_begin_frame() {
             let inputs = self.build_lock_step_inputs();
-            self.runtime.pre_frame(inputs)
+            let unsent = UnsentInput::capture(&inputs);
+            let sent = self.runtime.pre_frame(inputs);
+            self.after_lock_step_send(sent, unsent);
+            sent
         } else {
             profiling::scope!("lock_step::skipped");
             false
@@ -417,10 +420,30 @@ impl AppDriver {
     fn one_credit_lock_step_exchange_for_action(&mut self, action: LockstepPipelineAction) -> bool {
         if action == LockstepPipelineAction::SendEarlyNextFrame {
             let inputs = self.build_lock_step_inputs();
-            self.runtime.pre_frame_one_credit(inputs)
+            let unsent = UnsentInput::capture(&inputs);
+            let sent = self.runtime.pre_frame_one_credit(inputs);
+            self.after_lock_step_send(sent, unsent);
+            sent
         } else {
             profiling::scope!("lock_step::one_credit_skipped");
             false
+        }
+    }
+
+    /// Keeps one-shot input (dropped files, typed text, deltas) when a built snapshot was not sent.
+    fn after_lock_step_send(&mut self, sent: bool, unsent: UnsentInput) {
+        let dropped = unsent.dropped_path_count();
+        if sent {
+            if dropped > 0 {
+                logger::info!("Sent {dropped} dropped file path(s) to the host");
+            }
+        } else {
+            if dropped > 0 {
+                logger::debug!(
+                    "Frame start not sent; keeping {dropped} dropped file path(s) for the next one"
+                );
+            }
+            self.input.requeue_unsent(unsent);
         }
     }
 

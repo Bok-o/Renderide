@@ -3,8 +3,9 @@
 //! [`DebugHudInput`] is the per-frame snapshot built from winit's
 //! [`crate::frontend::input::WindowInputAccumulator`]; [`apply_input`] feeds it into ImGui's
 //! [`imgui::Io`] before each frame so the HUD's input matches the renderer's logical input.
-//! [`sanitize_input_state_for_imgui_host`] strips pointer, scroll, drag/drop, and keyboard data
-//! from the [`InputState`] sent to the host while ImGui reports it captured the previous frame.
+//! [`sanitize_input_state_for_imgui_host`] strips pointer, scroll, and keyboard data
+//! (not dropped files) from the [`InputState`] sent to the host while ImGui reports it captured
+//! the previous frame.
 
 use glam::Vec2;
 use imgui::{Io, Key as ImGuiKey, MouseButton as ImGuiMouseButton};
@@ -120,7 +121,11 @@ const SUPPORTED_KEY_EVENTS: &[(Key, ImGuiKey)] = &[
     (Key::KeypadEquals, ImGuiKey::KeypadEqual),
 ];
 
-/// Strips pointer, scroll, drag/drop, and keyboard data from `input` when ImGui reported capture on the previous frame.
+/// Strips pointer, scroll, and keyboard data from `input` when ImGui reported capture on the previous frame.
+///
+/// Dropped files always pass through: the HUD cannot accept files, and during an OS drag the
+/// renderer window gets no pointer events, so the previous frame's capture flags say nothing
+/// about where the files were dropped.
 ///
 /// The renderer feeds ImGui from the same winit accumulator as the host; this keeps [`InputState`]
 /// sent in [`crate::shared::FrameStartData`] from receiving clicks and keys that belong to the HUD.
@@ -130,19 +135,14 @@ pub fn sanitize_input_state_for_imgui_host(
     want_capture_mouse: bool,
     want_capture_keyboard: bool,
 ) {
-    if want_capture_mouse {
-        if let Some(ref mut mouse) = input.mouse {
-            mouse.left_button_state = false;
-            mouse.right_button_state = false;
-            mouse.middle_button_state = false;
-            mouse.button4_state = false;
-            mouse.button5_state = false;
-            mouse.direct_delta = Vec2::ZERO;
-            mouse.scroll_wheel_delta = Vec2::ZERO;
-        }
-        if let Some(ref mut window) = input.window {
-            window.drag_and_drop_event = None;
-        }
+    if want_capture_mouse && let Some(ref mut mouse) = input.mouse {
+        mouse.left_button_state = false;
+        mouse.right_button_state = false;
+        mouse.middle_button_state = false;
+        mouse.button4_state = false;
+        mouse.button5_state = false;
+        mouse.direct_delta = Vec2::ZERO;
+        mouse.scroll_wheel_delta = Vec2::ZERO;
     }
     if want_capture_keyboard && let Some(ref mut keyboard) = input.keyboard {
         keyboard.type_delta = None;
@@ -366,7 +366,7 @@ mod sanitize_input_state_tests {
         assert_eq!(m.scroll_wheel_delta, Vec2::ZERO);
         assert_eq!(m.desktop_position, Vec2::new(10.0, 20.0));
 
-        assert!(input.window.expect("window").drag_and_drop_event.is_none());
+        assert!(input.window.expect("window").drag_and_drop_event.is_some());
     }
 
     #[test]

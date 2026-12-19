@@ -90,6 +90,7 @@ pub fn apply_window_event(
         }
         WindowEvent::DragDropped { paths, position } => {
             profiling::scope!("frontend::window_event", "dropped_file");
+            logger::info!("Files dropped on window: {} path(s)", paths.len());
             apply_drag_dropped_paths(acc, window.scale_factor(), paths, *position);
         }
         _ => {}
