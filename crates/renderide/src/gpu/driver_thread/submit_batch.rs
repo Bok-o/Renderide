@@ -4,9 +4,6 @@
 //! [`wgpu::CommandBuffer`]s, the optional swapchain [`wgpu::SurfaceTexture`] to present,
 //! a completion-notification callback, and an optional [`SubmitWait`] oneshot for callers
 //! (e.g. headless capture) that must block until the batch is processed.
-//!
-//! [`DriverMessage`] is the private enum actually pushed into the ring; it carries a
-//! shutdown sentinel used by [`super::DriverThread::Drop`].
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
@@ -97,6 +94,39 @@ pub struct SubmitBatch {
     pub frame_seq: u64,
 }
 
+impl SubmitBatch {
+    /// A FIFO barrier carrying only its completion signal.
+    pub(super) fn flush(wait: SubmitWait) -> Self {
+        Self {
+            wait: Some(wait),
+            ..Self::empty(DriverSubmitKind::Flush)
+        }
+    }
+
+    /// Complete an already-acquired frame even if render graph execution returned early.
+    pub(crate) fn present_only(surface: wgpu::SurfaceTexture) -> Self {
+        Self {
+            surface_texture: Some(surface),
+            ..Self::empty(DriverSubmitKind::Presentation)
+        }
+    }
+
+    fn empty(submit_kind: DriverSubmitKind) -> Self {
+        Self {
+            submit_kind,
+            command_buffers: Vec::new(),
+            retained_resources: GpuRetainedResources::new(),
+            surface_texture: None,
+            on_submitted_work_done: Vec::new(),
+            frame_timing: None,
+            frame_bracket_readback: None,
+            wait: None,
+            xr_finalize: None,
+            frame_seq: 0,
+        }
+    }
+}
+
 /// Oneshot used by the driver thread to signal a specific batch has been processed.
 ///
 /// Pair with [`SubmitWait::new`], which returns both the sender (moved into a
@@ -117,31 +147,5 @@ impl SubmitWait {
     /// driver runs (e.g. when the caller timed out), in which case there is nothing to do.
     pub(super) fn signal(self) {
         let _ = self.sender.send(());
-    }
-}
-
-/// Internal payload the main thread pushes into the ring.
-///
-/// The shutdown variant lets [`super::DriverThread::Drop`] terminate the driver loop
-/// without forcing consumers of the public API to handle a sentinel value. The
-/// [`Submit`](Self::Submit) variant is boxed so the enum stays small in the ring's slot array
-/// even though [`SubmitBatch`] itself is many hundreds of bytes.
-pub(super) enum DriverMessage {
-    /// A frame's command-buffer batch ready for submit + present.
-    Submit(Box<SubmitBatch>),
-    /// Tells the driver loop to exit. Any batches left in the ring after this message are
-    /// dropped (their surface textures are dropped without presenting).
-    Shutdown,
-}
-
-impl DriverMessage {
-    /// Marks a carried surface texture as presented before the message is dropped after device loss.
-    pub(super) fn present_surface_texture_after_device_loss(self) {
-        let Self::Submit(mut batch) = self else {
-            return;
-        };
-        if let Some(surface_texture) = batch.surface_texture.take() {
-            surface_texture.present();
-        }
     }
 }

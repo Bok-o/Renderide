@@ -24,6 +24,7 @@ use super::exit::RunExit;
 use super::headless::run_headless;
 
 pub(crate) use config::{GpuStartupConfig, effective_renderer_log_level};
+pub(crate) use runtime::wait_for_renderer_init_data;
 pub(crate) use services::ExternalShutdownCoordinator;
 
 /// Runs the renderer process until the selected app driver exits normally.
@@ -32,10 +33,15 @@ pub fn run() -> Result<RunExit, RunError> {
 
     let logging = logging::init_logging()?;
     let app_config = config::load_app_config(logging.log_level_cli);
-    let mut runtime = runtime::build_runtime(&app_config.load)?;
+    let headless_params = get_headless_params();
+    let mut runtime = runtime::build_runtime(&app_config.load, headless_params.is_some())?;
+    if runtime.shutdown_requested() {
+        logger::info!("Host requested shutdown during IPC initialization");
+        return Ok(RunExit::Clean);
+    }
     let services = services::install_app_services(app_config.load.settings.watchdog);
 
-    if let Some(headless_params) = get_headless_params() {
+    if let Some(headless_params) = headless_params {
         let AppServices {
             external_shutdown,
             watchdog,
@@ -46,6 +52,7 @@ pub fn run() -> Result<RunExit, RunError> {
             headless_params,
             external_shutdown,
             app_config.gpu,
+            main_heartbeat.as_ref(),
         );
         drop(main_heartbeat);
         drop(watchdog);

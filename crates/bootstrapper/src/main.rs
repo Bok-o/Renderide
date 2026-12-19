@@ -50,7 +50,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    bootstrapper::panic_hook::install(log_path);
+    bootstrapper::panic_hook::install(log_path.clone());
 
     bootstrapper::vr_prompt::sanitize_linux_display_env();
 
@@ -86,6 +86,8 @@ fn main() {
     };
     if let Err(e) = bootstrapper::run(opts) {
         logger::error!("{e}");
+        logger::flush();
+        dialog::show_launch_error(&e, &log_path);
         std::process::exit(1);
     }
 }

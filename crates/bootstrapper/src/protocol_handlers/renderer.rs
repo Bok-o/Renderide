@@ -1,32 +1,37 @@
 //! Renderer launch command handling.
 
-use std::process::{Child, Command};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use interprocess::Publisher;
-
+use crate::BootstrapError;
 use crate::child_lifetime::ChildLifetimeGroup;
 use crate::config::ResoBootConfig;
-use crate::process_state::SharedChildSlot;
+use crate::process_state::{ChildSlotPoisoned, SharedChildSlot, terminate_child};
 use crate::protocol::LoopAction;
 use crate::renderer_link;
 
+/// Allow a brief backlog on bootstrapper_out without stalling the heartbeat loop.
+const ACK_RETRIES: usize = 50;
+const ACK_RETRY_DELAY: Duration = Duration::from_millis(20);
+
 /// Spawns the renderer and registers it for lifetime and exit-watchdog management.
-///
-/// If a renderer was already registered, the previous process is killed and reaped first.
 pub(super) fn handle_start_renderer(
     renderer_args: &[String],
-    outgoing: &mut Publisher,
+    enqueue: impl FnMut(&[u8]) -> bool,
     config: &ResoBootConfig,
     lifetime: &ChildLifetimeGroup,
     renderer_child: &SharedChildSlot,
-) -> LoopAction {
-    let mut args: Vec<String> = renderer_args.to_vec();
-    if let Some(ref level) = config.renderide_log_level {
-        args.push("-LogLevel".to_string());
-        args.push(level.as_arg().to_string());
+    cancel: &AtomicBool,
+) -> Result<LoopAction, BootstrapError> {
+    if !renderer_child
+        .begin_replacement(cancel)
+        .map_err(slot_error)?
+    {
+        return Ok(LoopAction::Break);
     }
-    let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
+    let args = launch_args(renderer_args, config.renderide_log_level);
     renderer_link::ensure_link(config);
 
     logger::info!(
@@ -37,53 +42,23 @@ pub(super) fn handle_start_renderer(
     );
     let mut renderer_cmd = Command::new(&config.renderite_executable);
     renderer_cmd
-        .args(&args_refs)
+        .args(&args)
         .current_dir(&config.renderite_directory);
     lifetime.prepare_command(&mut renderer_cmd);
-    match renderer_cmd.spawn() {
-        Ok(process) => {
-            handle_spawned_renderer(&args, outgoing, config, lifetime, renderer_child, process);
-        }
-        Err(e) => {
-            logger::error!("Failed to start renderer: {}", e);
-        }
-    }
-    LoopAction::Continue
-}
-
-/// Registers a spawned renderer and notifies the Host on success.
-fn handle_spawned_renderer(
-    args: &[String],
-    outgoing: &mut Publisher,
-    config: &ResoBootConfig,
-    lifetime: &ChildLifetimeGroup,
-    renderer_child: &SharedChildSlot,
-    mut process: Child,
-) {
-    if let Err(e) = lifetime.register_spawned(&process) {
-        logger::error!("Renderer started but could not join lifetime group: {}", e);
-        let _ = process.kill();
-        let _ = process.wait();
-        return;
-    }
-
+    let process = renderer_cmd.spawn().map_err(|e| {
+        BootstrapError::RendererStartup(format!(
+            "Could not run {} in {} ({e}). Check that the renderer is installed beside the launcher and can be executed.",
+            config.renderite_executable.display(),
+            config.renderite_directory.display(),
+        ))
+    })?;
     let pid = process.id();
-    match renderer_child.replace(process) {
-        Ok(Some(mut old)) => {
-            logger::info!(
-                "Replacing previous renderer PID {} with new process",
-                old.id()
-            );
-            let _ = old.kill();
-            let _ = old.wait();
-        }
-        Ok(None) => {}
-        Err(_) => {
-            logger::error!(
-                "Renderer started but renderer_child mutex was poisoned; terminating spawned renderer"
-            );
-            return;
-        }
+    let process = lifetime
+        .register_spawned(process, "renderer")
+        .map_err(|e| BootstrapError::RendererStartup(e.to_string()))?;
+
+    if let Some(old) = renderer_child.replace(process).map_err(slot_error)? {
+        terminate_child(old, "previous renderer");
     }
     logger::info!(
         "Renderer started PID {} cwd={} args={}",
@@ -91,8 +66,105 @@ fn handle_spawned_renderer(
         config.renderite_directory.display(),
         args.join(" ")
     );
+    acknowledge_start(pid, enqueue, cancel, ACK_RETRY_DELAY)
+}
+
+fn slot_error(_: ChildSlotPoisoned) -> BootstrapError {
+    BootstrapError::RendererStartup(
+        "Could not track the renderer process because its lock was poisoned. Restart Renderide."
+            .into(),
+    )
+}
+
+fn launch_args(renderer_args: &[String], level: Option<logger::LogLevel>) -> Vec<String> {
+    let mut args = renderer_args.to_vec();
+    if let Some(level) = level {
+        args.push("-LogLevel".to_string());
+        args.push(level.as_arg().to_string());
+    }
+    args
+}
+
+fn acknowledge_start(
+    pid: u32,
+    mut enqueue: impl FnMut(&[u8]) -> bool,
+    cancel: &AtomicBool,
+    retry_delay: Duration,
+) -> Result<LoopAction, BootstrapError> {
     let response = format!("RENDERITE_STARTED:{pid}");
-    if !outgoing.try_enqueue(response.as_bytes()) {
-        logger::warn!("Failed to enqueue RENDERITE_STARTED:{pid} on bootstrapper_out");
+    for attempt in 0..=ACK_RETRIES {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(LoopAction::Break);
+        }
+        if enqueue(response.as_bytes()) {
+            return Ok(LoopAction::Continue);
+        }
+        if attempt < ACK_RETRIES {
+            std::thread::sleep(retry_delay);
+        }
+    }
+    Err(BootstrapError::RendererStartup(format!(
+        "Could not send {response} to the Host. The bootstrapper_out queue stayed full after {ACK_RETRIES} retries. Check the Host log for IPC errors."
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_renderer_appends_log_level() {
+        let args = launch_args(&["-Screen".into()], Some(logger::LogLevel::Warn));
+        assert_eq!(args, ["-Screen", "-LogLevel", "warn"]);
+    }
+
+    #[test]
+    fn acknowledgement_retries_the_same_pid_until_delivered() {
+        let mut attempts = 0;
+        let action = acknowledge_start(
+            42,
+            |message| {
+                assert_eq!(message, b"RENDERITE_STARTED:42");
+                attempts += 1;
+                attempts == 3
+            },
+            &AtomicBool::new(false),
+            Duration::ZERO,
+        );
+        assert_eq!(action.unwrap(), LoopAction::Continue);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn permanently_full_queue_fails_after_bounded_retries() {
+        let mut attempts = 0;
+        let error = acknowledge_start(
+            42,
+            |_| {
+                attempts += 1;
+                false
+            },
+            &AtomicBool::new(false),
+            Duration::ZERO,
+        )
+        .expect_err("full queue must stop launch");
+        assert_eq!(attempts, 1 + ACK_RETRIES);
+        assert!(error.to_string().contains("RENDERITE_STARTED:42"));
+        assert!(error.to_string().contains("bootstrapper_out"));
+    }
+
+    #[test]
+    fn cancellation_interrupts_acknowledgement_retries() {
+        let cancel = AtomicBool::new(false);
+        let result = acknowledge_start(
+            42,
+            |_| {
+                assert!(!cancel.swap(true, Ordering::SeqCst));
+                false
+            },
+            &cancel,
+            Duration::ZERO,
+        );
+        assert_eq!(result.unwrap(), LoopAction::Break);
     }
 }

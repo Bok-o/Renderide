@@ -9,7 +9,7 @@ use crate::assets::mesh::{MeshDerivedStreamDemand, MeshDerivedStreamMask};
 use crate::graph_inputs::{OffscreenWriteTarget, PreRecordViewResourceLayout, ViewWinding};
 use crate::materials::{
     EmbeddedTangentFallbackMode, MaterialPipelineDesc, MaterialPipelineVariantSpec,
-    RasterPipelineKind, SHADER_PERM_MULTIVIEW_STEREO, ShaderPermutation,
+    MaterialRegistry, RasterPipelineKind, SHADER_PERM_MULTIVIEW_STEREO, ShaderPermutation,
 };
 use crate::passes::{
     WorldMeshForwardDepthPrepassPipelineKey, WorldMeshForwardNormalPipelineKey,
@@ -431,8 +431,17 @@ impl<'a> BackendGraphAccess<'a> {
             return;
         };
         let targets = context.targets();
+        let headless = self
+            .materials
+            .material_registry()
+            .is_some_and(MaterialRegistry::is_headless);
         let mut item_index = 0usize;
         while let Some(item) = collection.items.get(item_index) {
+            let next = next_material_warmup_run_start(&collection.items, item_index);
+            let shader_specialization = WorldMeshDrawItem::batch_shader_specialization(
+                &collection.items[item_index..next],
+                headless,
+            );
             for target in targets.iter() {
                 let mut front_face = item.batch_key.front_face;
                 if front_face_flip_for_warmup_target(context.view_winding, target) {
@@ -440,7 +449,7 @@ impl<'a> BackendGraphAccess<'a> {
                 }
                 let variant = MaterialPipelineVariantSpec {
                     permutation: target.shader_perm,
-                    shader_specialization: item.batch_key.shader_specialization,
+                    shader_specialization,
                     blend_mode: item.batch_key.blend_mode,
                     render_state: item.batch_key.render_state,
                     pass_routing: item.batch_key.pass_routing(),
@@ -450,7 +459,7 @@ impl<'a> BackendGraphAccess<'a> {
                 let warmup_key = MaterialPipelineWarmupKey {
                     kind: item.batch_key.pipeline.clone(),
                     desc: target.pass_desc,
-                    variant,
+                    variant: variant.canonical_for(&item.batch_key.pipeline),
                 };
                 if warmed_pipelines.insert(warmup_key.clone()) {
                     self.materials.queue_material_pipeline_warmup(
@@ -466,7 +475,7 @@ impl<'a> BackendGraphAccess<'a> {
                 self.materials
                     .pre_warm_embedded_material_layout(stem.as_ref());
             }
-            item_index = next_material_warmup_run_start(&collection.items, item_index);
+            item_index = next;
         }
     }
 

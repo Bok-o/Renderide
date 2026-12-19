@@ -13,8 +13,11 @@ use crate::runtime::RendererRuntime;
 /// Max time to wait for host init data after IPC connect.
 const IPC_INIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Builds the renderer runtime and completes IPC init when queue parameters are present.
-pub(crate) fn build_runtime(config: &ConfigLoadResult) -> Result<RendererRuntime, RunError> {
+/// Connects IPC. The windowed driver needs host init data before creating its window.
+pub(crate) fn build_runtime(
+    config: &ConfigLoadResult,
+    headless: bool,
+) -> Result<RendererRuntime, RunError> {
     crash_context::set_tick_phase(TickPhase::RuntimeInit);
     let params = get_connection_parameters();
     if let Some(params) = params.as_ref() {
@@ -41,7 +44,9 @@ pub(crate) fn build_runtime(config: &ConfigLoadResult) -> Result<RendererRuntime
     if params.is_some() && runtime.is_ipc_connected() {
         logger::info!("IPC connected (Primary/Background)");
         crash_context::set_render_mode(RenderMode::IpcDesktop);
-        wait_for_renderer_init_data(&mut runtime)?;
+        if !headless {
+            wait_for_renderer_init_data(&mut runtime)?;
+        }
     } else if params.is_some() {
         logger::warn!("IPC params present but connection state unexpected");
     } else {
@@ -52,7 +57,8 @@ pub(crate) fn build_runtime(config: &ConfigLoadResult) -> Result<RendererRuntime
     Ok(runtime)
 }
 
-fn wait_for_renderer_init_data(runtime: &mut RendererRuntime) -> Result<(), RunError> {
+/// Accepts the initial host command and sends the renderer's initialization reply.
+pub(crate) fn wait_for_renderer_init_data(runtime: &mut RendererRuntime) -> Result<(), RunError> {
     crash_context::set_init_state(CrashInitState::WaitingForInitData);
     let start = Instant::now();
     let deadline = Instant::now() + IPC_INIT_WAIT_TIMEOUT;

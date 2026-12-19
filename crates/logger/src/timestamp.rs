@@ -1,15 +1,20 @@
-//! UTC wall-clock timestamps for log file names (`YYYY-MM-DD_HH-MM-SS`) and per-line prefixes
+//! UTC wall-clock timestamps for log file names (`YYYY-MM-DD_HH-MM-SS_mmm_PID`) and per-line prefixes
 //! (`HH:MM:SS.mmm`), derived from [`std::time::SystemTime`] without extra dependencies.
 
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Returns a filename-safe UTC timestamp: `YYYY-MM-DD_HH-MM-SS`, used for log file names.
+/// Returns a sortable UTC log stem with milliseconds and the process ID to distinguish
+/// concurrent launches, even when the system clock gives them the same timestamp.
 ///
-/// If [`SystemTime::now`] is before [`UNIX_EPOCH`], returns the literal `unknown`.
+/// If [`SystemTime::now`] is before [`UNIX_EPOCH`], uses `unknown` for the timestamp.
 pub fn log_filename_timestamp() -> String {
-    let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return "unknown".to_string();
+    log_filename_stem(SystemTime::now(), std::process::id())
+}
+
+fn log_filename_stem(now: SystemTime, pid: u32) -> String {
+    let Ok(dur) = now.duration_since(UNIX_EPOCH) else {
+        return format!("unknown_{pid}");
     };
     let secs = dur.as_secs();
     let day_secs = secs % 86400;
@@ -17,7 +22,8 @@ pub fn log_filename_timestamp() -> String {
     let minute = (day_secs / 60) % 60;
     let second = day_secs % 60;
     let (year, month, day) = days_since_epoch_to_ymd(secs / 86400);
-    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
+    let millis = dur.subsec_millis();
+    format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}_{millis:03}_{pid}")
 }
 
 /// Appends a line-prefix UTC timestamp `HH:MM:SS.mmm` to `out` without allocating.
@@ -124,13 +130,22 @@ mod tests {
     #[test]
     fn log_filename_timestamp_format() {
         let s = log_filename_timestamp();
-        assert_eq!(s.len(), 19);
-        assert!(s.contains('_'));
-        let (date, time) = s.split_once('_').expect("timestamp contains underscore");
-        assert_eq!(date.len(), 10);
-        assert_eq!(time.len(), 8);
-        assert!(date.chars().filter(|c| *c == '-').count() == 2);
-        assert!(time.chars().filter(|c| *c == '-').count() == 2);
+        assert!(s.ends_with(&format!("_{}", std::process::id())));
+        assert!(
+            s.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '_'))
+        );
+    }
+
+    #[test]
+    fn simultaneous_launches_have_distinct_sortable_log_names() {
+        let now = UNIX_EPOCH + std::time::Duration::from_millis(7);
+        let a = log_filename_stem(now, 42);
+        let b = log_filename_stem(now, 43);
+        let later = log_filename_stem(now + std::time::Duration::from_millis(10), 1);
+        assert_eq!(a, "1970-01-01_00-00-00_007_42");
+        assert_ne!(a, b);
+        assert!(b < later);
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub(crate) enum ExitReason {
     FatalIpc,
     /// The active GPU device was reported lost by wgpu.
     GpuDeviceLost,
+    /// The GPU submit/present worker exited unexpectedly or stopped responding.
+    GpuDriverFailed,
     /// Winit could not create the main window.
     WindowCreateFailed,
     /// Desktop GPU initialization failed.
@@ -57,9 +59,10 @@ impl ExitReason {
     pub(crate) const fn run_exit(self) -> RunExit {
         match self {
             Self::FatalIpc => RunExit::Code(4),
-            Self::WindowCreateFailed | Self::DesktopGpuInitFailed | Self::GpuDeviceLost => {
-                RunExit::Code(1)
-            }
+            Self::WindowCreateFailed
+            | Self::DesktopGpuInitFailed
+            | Self::GpuDeviceLost
+            | Self::GpuDriverFailed => RunExit::Code(1),
             Self::OpenxrInitFailed | Self::OpenxrMirrorSurfaceFailed => RunExit::Code(2),
             Self::WindowClosed | Self::ExternalShutdown | Self::OpenxrExit | Self::HostShutdown => {
                 RunExit::Clean
@@ -76,6 +79,7 @@ impl ExitReason {
                 | Self::OpenxrExit
                 | Self::HostShutdown
                 | Self::GpuDeviceLost
+                | Self::GpuDriverFailed
         )
     }
 }
@@ -182,6 +186,7 @@ mod tests {
     #[test]
     fn gpu_device_loss_maps_to_gpu_failure_code() {
         assert_eq!(ExitReason::GpuDeviceLost.run_exit(), RunExit::Code(1));
+        assert_eq!(ExitReason::GpuDriverFailed.run_exit(), RunExit::Code(1));
     }
 
     #[test]
@@ -191,6 +196,7 @@ mod tests {
         assert!(ExitReason::OpenxrExit.uses_graceful_shutdown());
         assert!(ExitReason::HostShutdown.uses_graceful_shutdown());
         assert!(ExitReason::GpuDeviceLost.uses_graceful_shutdown());
+        assert!(ExitReason::GpuDriverFailed.uses_graceful_shutdown());
         assert!(!ExitReason::FatalIpc.uses_graceful_shutdown());
         assert!(!ExitReason::OpenxrInitFailed.uses_graceful_shutdown());
     }

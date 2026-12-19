@@ -28,7 +28,6 @@ use super::sync::mapped_buffer_health::GpuMappedBufferHealth;
 use crate::gpu::flight_recorder::{GpuFlightEventKind, GpuFlightRecorder};
 use mapped_buffer_recovery::MappedBufferRecoveryFrame;
 use thiserror::Error;
-use winit::window::Window;
 
 mod depth_attachment;
 mod headless_targets;
@@ -51,9 +50,7 @@ pub struct GpuContext {
     /// command buffers and hands a [`super::driver_thread::SubmitBatch`] to the driver.
     ///
     /// Declared **first** so it drops before `queue`, `surface`, and `device`. On drop the
-    /// driver pushes a shutdown sentinel, the worker drains remaining batches (dropping any
-    /// unpresented [`wgpu::SurfaceTexture`] cleanly), and the thread joins -- after which
-    /// the queue and surface are safe to tear down.
+    /// driver closes the queue and waits a bounded time for pending work to drain.
     submission: GpuSubmissionState,
     /// Adapter metadata from construction (for diagnostics).
     adapter_info: wgpu::AdapterInfo,
@@ -74,30 +71,13 @@ pub struct GpuContext {
     flight_recorder: Arc<GpuFlightRecorder>,
     /// Last device-loss generation observed by the app frame loop.
     seen_device_lost_generation: u64,
-    /// Kept as `'static` so the context can move independently of the window borrow; the window
-    /// must outlive this value (owned alongside it in the app handler). [`None`] in headless mode
-    /// (see [`Self::new_headless`]).
-    surface: Option<wgpu::Surface<'static>>,
-    /// Whether the active window surface has successfully completed [`wgpu::Surface::configure`].
-    ///
-    /// wgpu leaves a surface unconfigured when configure reports a validation error. Presentation
-    /// paths must check this before calling [`wgpu::Surface::get_current_texture`], because an
-    /// unconfigured surface can otherwise be reported as a fatal error by backends that have not
-    /// installed a surface error sink yet.
-    surface_configured: bool,
+    /// Window and original GPU handles, retained even when surface recreation fails.
+    /// Only headless contexts have no window.
+    window: Option<surface::WindowSurface>,
     /// Surface configuration. In headless mode this is synthesized to describe the offscreen color
     /// format and target extent so [`Self::config_format`] / [`Self::surface_extent_px`] still
     /// return useful values.
     config: wgpu::SurfaceConfiguration,
-    /// Surface-advertised present modes captured at init from
-    /// [`wgpu::SurfaceCapabilities::present_modes`]. Drives explicit-mode fallback chains in
-    /// [`crate::config::PresentationModeSetting::resolve_present_mode`] when [`Self::set_present_mode`]
-    /// reconfigures the swapchain at runtime. Empty in headless mode (no surface, no caps to query).
-    supported_present_modes: Vec<wgpu::PresentMode>,
-    /// Window the surface was created from, kept so swapchain Lost/Outdated recovery can call
-    /// [`Window::surface_size`] without threading `&Window` through every render-path signature.
-    /// [`None`] in headless mode (no winit window exists).
-    window: Option<Arc<dyn Window>>,
     /// Depth target matching [`Self::config`] extent; recreated after resize.
     depth_attachment: Option<(wgpu::Texture, wgpu::TextureView)>,
     depth_extent_px: (u32, u32),
@@ -227,24 +207,39 @@ impl GpuContext {
         self.device_health.is_lost()
     }
 
-    /// Abandons the configured window surface after device loss so wgpu does not unconfigure it.
+    /// Poll the worker without repeating a blocking wait during a known stall.
+    pub(crate) fn driver_ready(&self) -> Result<(), super::driver_thread::DriverWaitError> {
+        self.gpu_queue_access_gate.poll_recovery();
+        self.submission.driver_thread.ready()
+    }
+
+    /// Whether the worker exited unexpectedly or exceeded the continuous stall limit.
+    pub(crate) fn driver_failed(&self) -> bool {
+        self.driver_ready() == Err(super::driver_thread::DriverWaitError::Failed)
+    }
+
+    /// Abandons the configured window surface after GPU failure so wgpu does not unconfigure it.
     ///
     /// wgpu's Vulkan backend validates that every swapchain semaphore has been released when
     /// `Surface::drop` unconfigures the swapchain. If the device is already lost,
     /// `SurfaceTexture::present` can fail before wgpu clears the acquired texture record, leaving
     /// the surface impossible to tear down cleanly inside wgpu. The process is exiting on this
     /// path, so leaking the surface is preferable to a secondary panic that hides the device loss.
-    pub(crate) fn abandon_surface_after_device_loss(&mut self) {
-        if !self.device_lost() {
+    pub(crate) fn abandon_surface_after_gpu_failure(&mut self) {
+        // Normal shutdown also closes the ring. Only a latched failure makes
+        // surface teardown unsafe after the worker has joined.
+        if !self.device_lost() && !self.device_health.driver_failed() {
             return;
         }
-        let Some(surface) = self.surface.take() else {
-            self.surface_configured = false;
+        let Some(surface) = self
+            .window
+            .as_mut()
+            .and_then(|window| window.surface.take())
+        else {
             return;
         };
-        self.surface_configured = false;
         logger::warn!(
-            "GPU device lost; abandoning configured wgpu surface during shutdown to avoid Vulkan swapchain unconfigure with a possibly outstanding SurfaceTexture"
+            "GPU unavailable, abandoning configured wgpu surface during shutdown to avoid Vulkan swapchain unconfigure with a possibly outstanding SurfaceTexture"
         );
         let _surface = std::mem::ManuallyDrop::new(surface);
     }
@@ -286,6 +281,7 @@ impl GpuContext {
 
 impl Drop for GpuContext {
     fn drop(&mut self) {
-        self.abandon_surface_after_device_loss();
+        self.submission.driver_thread.shutdown();
+        self.abandon_surface_after_gpu_failure();
     }
 }

@@ -1,14 +1,18 @@
 use std::mem::size_of;
+use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use hashbrown::HashMap;
 
 use super::{
-    PaddedShadowCasterDraw, PaddedShadowLayerUniforms, clamp_shadow_resolution,
-    clamp_shadow_texture_resolution, shadow_atlas_array_view_descriptor,
+    PaddedShadowCasterDraw, PaddedShadowLayerUniforms, ShadowAtlasResources,
+    clamp_shadow_resolution, shadow_atlas_array_view_descriptor,
     shadow_atlas_layer_view_descriptor, shadow_pipeline_state,
 };
 use crate::backend::frame_resource_manager::ShadowRenderView;
+use crate::backend::shadow_atlas_budget::{
+    SHADOW_RESOLUTION_PROMOTION_FRAMES, ShadowAtlasCapacity,
+};
 use crate::gpu::{SHADOW_VIEW_KIND_DIRECTIONAL, SHADOW_VIEW_KIND_POINT, SHADOW_VIEW_KIND_SPOT};
 use crate::mesh_deform::PER_DRAW_UNIFORM_STRIDE;
 use crate::world_mesh::test_fixtures::{DummyDrawItemSpec, dummy_world_mesh_draw_item};
@@ -60,11 +64,61 @@ fn shadow_resolution_clamps_to_device_limit() {
 #[test]
 fn shadow_texture_resolution_clamps_to_atlas_budget() {
     let limits = limits(8192, 64);
+    let mut atlas = ShadowAtlasCapacity::new(1);
+    assert!(atlas.update(&limits, 4096, 16, wgpu::TextureFormat::Depth32Float));
+    assert_eq!(atlas.resolution, 2896);
+}
 
-    assert_eq!(
-        clamp_shadow_texture_resolution(&limits, 4096, 16, wgpu::TextureFormat::Depth32Float),
-        2896
-    );
+#[test]
+fn ultra_cascades_reuse_the_atlas_while_a_point_light_crosses_the_frustum() {
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let limits = Arc::new(limits(8192, 64));
+    let mut atlas = ShadowAtlasResources::new(&device, Arc::clone(&limits)).expect("shadow atlas");
+    let initial = atlas.sync(&device, &limits, 4096, 4, 0);
+    assert!(initial.changed);
+    assert_eq!(initial.resolution, 4096);
+    let expanded = atlas.sync(&device, &limits, 4096, 10, 0);
+    assert!(expanded.changed);
+    assert_eq!(expanded.resolution, 3663);
+    let version = atlas.version();
+
+    for _ in 0..SHADOW_RESOLUTION_PROMOTION_FRAMES * 2 {
+        for layers in [4, 10] {
+            let sync = atlas.sync(&device, &limits, 4096, layers, 0);
+            assert!(!sync.changed);
+            assert_eq!(sync.resolution, 3663);
+        }
+    }
+    for _ in 1..SHADOW_RESOLUTION_PROMOTION_FRAMES {
+        assert!(!atlas.sync(&device, &limits, 4096, 4, 0).changed);
+    }
+    assert_eq!(atlas.version(), version);
+    assert_eq!(atlas.layer_views.len(), 10);
+    let promoted = atlas.sync(&device, &limits, 4096, 4, 0);
+    assert!(promoted.changed);
+    assert_eq!(promoted.resolution, 4096);
+    assert_eq!(atlas.layer_views.len(), 4);
+    assert_eq!(atlas.version(), version + 1);
+    assert!(!atlas.sync(&device, &limits, 4096, 4, 0).changed);
+}
+
+#[test]
+fn atlas_promotion_resets_on_changed_demand_and_never_delays_new_layers() {
+    let limits = limits(8192, 64);
+    let format = wgpu::TextureFormat::Depth32Float;
+    let mut atlas = ShadowAtlasCapacity::new(1);
+    assert!(atlas.update(&limits, 4096, 10, format));
+    for (resolution, layers) in [(1, 1), (4096, 5)] {
+        for _ in 1..SHADOW_RESOLUTION_PROMOTION_FRAMES {
+            assert!(!atlas.update(&limits, 4096, 4, format));
+        }
+        assert!(!atlas.update(&limits, resolution, layers, format));
+    }
+    assert_eq!((atlas.resolution, atlas.layers), (3663, 10));
+    assert!(atlas.update(&limits, 4096, 16, format));
+    assert_eq!((atlas.resolution, atlas.layers), (2896, 16));
+    assert!(!atlas.update(&limits, 2048, 4, format));
+    assert_eq!((atlas.resolution, atlas.layers), (2896, 16));
 }
 
 #[test]

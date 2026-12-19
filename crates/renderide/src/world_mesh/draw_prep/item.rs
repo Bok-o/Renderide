@@ -5,8 +5,10 @@ use std::borrow::Cow;
 
 use glam::{Mat4, Vec3};
 
-use crate::materials::RasterPrimitiveTopology;
 use crate::materials::host_data::MaterialPropertyLookupIds;
+use crate::materials::{
+    MaterialShaderSpecializationKey, RasterPipelineKind, RasterPrimitiveTopology,
+};
 use crate::particles::ParticleDrawParams;
 use crate::reflection_probes::specular::ReflectionProbeDrawSelection;
 #[cfg(test)]
@@ -193,6 +195,29 @@ pub struct WorldMeshDrawItem {
     pub ui_rect_clip_local: Option<glam::Vec4>,
     /// Particle renderer metadata consumed by draw shaders and diagnostics.
     pub particle_draw: ParticleDrawParams,
+}
+
+impl WorldMeshDrawItem {
+    /// Use the same specialization for warmup and recording. WARP can stall on
+    /// the first draw of the full PBS shader even after pipeline creation. Omit
+    /// probe sampling only if every instance in this material run has zero indices.
+    pub(crate) fn batch_shader_specialization(
+        batch: &[Self],
+        headless: bool,
+    ) -> MaterialShaderSpecializationKey {
+        let key = &batch[0].batch_key;
+        if headless
+            && !key.uses_render_buffer_billboard
+            && matches!(key.pipeline, RasterPipelineKind::EmbeddedStem(_))
+            && !batch
+                .iter()
+                .any(|item| item.reflection_probes.has_selection())
+        {
+            key.shader_specialization.without_reflection_probes()
+        } else {
+            key.shader_specialization
+        }
+    }
 }
 
 /// Returns the submesh index range that should be drawn for one renderer material slot.

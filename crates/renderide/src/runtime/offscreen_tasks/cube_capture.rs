@@ -22,6 +22,8 @@ use crate::runtime::frame::view_plan::{FrameViewPlan, OffscreenTargetHandles};
 use crate::scene::SceneCoordinator;
 use crate::world_mesh::WorldMeshDrawCollectParallelism;
 
+use super::CaptureBudget;
+
 /// Number of faces in a cubemap.
 pub(in crate::runtime) const CUBE_FACE_COUNT: usize = CUBEMAP_ARRAY_LAYERS as usize;
 
@@ -235,11 +237,28 @@ impl CubeCaptureExtent {
     pub(in crate::runtime) const fn viewport(self) -> (u32, u32) {
         (self.face_size, self.face_size)
     }
+
+    /// All color mips and one full-size depth attachment per face.
+    pub(super) fn target_bytes(self, color_format: wgpu::TextureFormat) -> u64 {
+        let color = crate::assets::texture::estimate_gpu_cubemap_bytes(
+            color_format,
+            self.face_size,
+            self.mip_levels,
+        );
+        let edge = u64::from(self.face_size);
+        let depth = (edge * edge)
+            .saturating_mul(u64::from(CUBEMAP_ARRAY_LAYERS))
+            .saturating_mul(super::DEPTH_STENCIL_BYTES_PER_TEXEL);
+        color.saturating_add(depth)
+    }
 }
 
 /// Error returned while allocating shared cubemap capture targets.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::runtime) enum CubeCaptureTargetError {
+    /// The complete capture exceeds the allowed working memory.
+    #[error(transparent)]
+    Budget(#[from] super::CaptureBudgetError),
     /// Face edge exceeds the current device's two-dimensional texture limit.
     #[error("cubemap capture size {size} exceeds max_texture_dimension_2d={max}")]
     SizeExceedsLimit {
@@ -274,11 +293,12 @@ pub(in crate::runtime) struct CubeCaptureTargets {
 
 impl CubeCaptureTargets {
     /// Allocates textures and views for a six-face cubemap capture.
-    pub(in crate::runtime) fn create(
+    pub(super) fn create(
         gpu: &GpuContext,
         extent: CubeCaptureExtent,
         color_format: wgpu::TextureFormat,
         color_usage: wgpu::TextureUsages,
+        budget: CaptureBudget,
         label_prefix: &'static str,
     ) -> Result<Self, CubeCaptureTargetError> {
         let max_dim = gpu.limits().max_texture_dimension_2d();
@@ -293,6 +313,7 @@ impl CubeCaptureTargets {
                 max: gpu.limits().max_texture_array_layers(),
             });
         }
+        budget.check(extent.target_bytes(color_format))?;
         let size = wgpu::Extent3d {
             width: extent.face_size,
             height: extent.face_size,
@@ -566,6 +587,28 @@ mod tests {
         cube_face_world_matrix_for_basis(Vec3::ZERO, face, mode)
             .transform_vector3(Vec3::new(x, y, 1.0))
             .normalize()
+    }
+
+    #[test]
+    fn capture_budget_counts_color_mips_depth_and_additional_bytes_without_wrapping() {
+        let cube = CubeCaptureExtent::new(4, 3);
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let color = 6 * (16 + 4 + 1) * 8;
+        let depth = 6 * 16 * 8;
+        let remaining = super::super::MAX_CAPTURE_BYTES - color - depth;
+        let targets = cube.target_bytes(format);
+        assert!(CaptureBudget::standard(remaining).check(targets).is_ok());
+        assert!(
+            CaptureBudget::standard(remaining + 1)
+                .check(targets)
+                .is_err()
+        );
+        assert!(CaptureBudget::standard(u64::MAX).check(targets).is_err());
+        assert!(
+            CaptureBudget::standard(0)
+                .check(CubeCaptureExtent::new(u32::MAX, 1).target_bytes(format))
+                .is_err()
+        );
     }
 
     #[test]

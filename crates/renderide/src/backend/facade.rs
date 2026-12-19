@@ -386,7 +386,7 @@ impl RenderBackend {
         );
     }
 
-    /// Registers a completed OnChanges runtime reflection-probe cubemap capture.
+    /// Registers a completed runtime reflection-probe cubemap capture.
     pub(crate) fn register_runtime_reflection_probe_capture(
         &mut self,
         capture: crate::reflection_probes::specular::RuntimeReflectionProbeCapture,
@@ -394,14 +394,22 @@ impl RenderBackend {
         self.reflection_probes.register_runtime_capture(capture);
     }
 
-    /// Highest runtime reflection-probe generation whose final specular IBL is ready.
-    pub(crate) fn reflection_probe_final_ready_generation(
+    /// Checks whether a host SH2 request still needs a raw cubemap.
+    pub(crate) fn reflection_probe_sh2_needs_capture(
         &self,
-        space_id: i32,
-        renderable_index: i32,
-    ) -> Option<u64> {
+        key: crate::reflection_probes::specular::RuntimeReflectionProbeCaptureKey,
+    ) -> bool {
+        self.reflection_probes.sh2_needs_capture(key)
+    }
+
+    /// Checks whether the requested generation still has a source and has finished filtering.
+    pub(crate) fn reflection_probe_capture_status(
+        &self,
+        key: crate::reflection_probes::specular::RuntimeReflectionProbeCaptureKey,
+        generation: u64,
+    ) -> crate::reflection_probes::specular::RuntimeCaptureStatus {
         self.reflection_probes
-            .final_ready_generation(space_id, renderable_index)
+            .runtime_capture_status(key, generation)
     }
 
     /// Advances nonblocking SH2 GPU jobs and schedules queued projection work.

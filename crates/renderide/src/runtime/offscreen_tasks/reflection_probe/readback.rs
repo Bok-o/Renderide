@@ -1,25 +1,49 @@
 //! Readback layout, GPU copy, and host packing for reflection-probe bake tasks.
 
-use std::time::Duration;
-
 use crate::gpu::GpuContext;
+use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::shared::ReflectionProbeRenderTask;
 use crate::skybox::ibl_cache::{SkyboxIblConvolver, mip_extent};
 
-use super::super::readback::{AwaitBufferMapError, align_u32_up, align_u64_up, await_buffer_map};
+use super::super::readback::{align_u32_up, align_u64_up};
+use super::super::{CaptureBudget, MAX_CAPTURE_RESULT_BYTES};
 use super::{
     CUBE_FACE_COUNT, ProbeCubeFace, ProbeMipReadback, ProbeOutputFormat, ProbeReadbackLayout,
     ProbeTaskExtent, RGBA16F_BYTES_PER_PIXEL, ReflectionProbeBakeError,
 };
 
-const PROBE_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES: i32 = 256 * 1024 * 1024;
+static ZERO_RESULT_LOG: LogThrottle = LogThrottle::new();
+
+impl ProbeReadbackLayout {
+    /// The convolver, padded GPU buffer and owned CPU copy coexist during readback.
+    pub(super) fn capture_budget(&self, extent: ProbeTaskExtent) -> CaptureBudget {
+        let additional_bytes =
+            self.buffer_size
+                .saturating_mul(2)
+                .saturating_add(SkyboxIblConvolver::scratch_bytes(
+                    extent.size,
+                    extent.mip_levels,
+                ));
+        CaptureBudget::probe_bake(additional_bytes)
+    }
+}
+
+fn validate_probe_result_length(actual: i32) -> Result<(), ReflectionProbeBakeError> {
+    if actual > MAX_CAPTURE_RESULT_BYTES {
+        return Err(ReflectionProbeBakeError::ResultDescriptorTooLarge {
+            actual,
+            max: MAX_CAPTURE_RESULT_BYTES,
+        });
+    }
+    Ok(())
+}
 
 impl From<AwaitBufferMapError> for ReflectionProbeBakeError {
     fn from(err: AwaitBufferMapError) -> Self {
         match err {
-            AwaitBufferMapError::DeviceLost(s) => Self::DeviceLost(s),
+            AwaitBufferMapError::Poll(error) => Self::Poll(error),
             AwaitBufferMapError::Timeout => Self::ReadbackTimeout,
             AwaitBufferMapError::Map(s) => Self::Map(s),
         }
@@ -32,6 +56,7 @@ pub(in crate::runtime) fn compute_probe_readback_layout(
     output_format: ProbeOutputFormat,
     max_buffer_size: u64,
 ) -> Result<ProbeReadbackLayout, ReflectionProbeBakeError> {
+    validate_probe_result_length(task.result_data.length)?;
     if task.mip_origins.len() != CUBE_FACE_COUNT {
         return Err(ReflectionProbeBakeError::InvalidMipOriginFaces {
             actual: task.mip_origins.len(),
@@ -132,8 +157,8 @@ pub(in crate::runtime) fn readback_reflection_probe_cube(
     layout: &ProbeReadbackLayout,
 ) -> Result<Vec<u8>, ReflectionProbeBakeError> {
     profiling::scope!("reflection_probe_task::gpu_copy_and_map");
+    gpu.flush_driver()?;
     let readback = create_probe_readback_buffer(gpu, layout);
-    gpu.flush_driver();
     let mut encoder = gpu
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -141,7 +166,7 @@ pub(in crate::runtime) fn readback_reflection_probe_cube(
         });
     let _convolve_resources = convolver
         .encode_existing_cube_mips(
-            gpu,
+            gpu.device(),
             &mut encoder,
             cube_texture,
             extent.size,
@@ -167,7 +192,7 @@ pub(in crate::runtime) fn readback_reflection_probe_cube(
     let slice = readback.slice(..);
     {
         profiling::scope!("reflection_probe_task::map_readback");
-        await_buffer_map(slice, gpu.device(), PROBE_READBACK_TIMEOUT)?;
+        await_buffer_map(slice, gpu.device())?;
     }
     let mapped = {
         profiling::scope!("reflection_probe_task::copy_mapped_readback");
@@ -244,12 +269,7 @@ pub(in crate::runtime) fn write_probe_task_result(
 ) -> Result<(), ReflectionProbeBakeError> {
     profiling::scope!("reflection_probe_task::shared_memory_write");
     let required = probe_result_required_byte_count(layout)?;
-    if task.result_data.length > MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES {
-        return Err(ReflectionProbeBakeError::ResultDescriptorTooSmall {
-            required,
-            actual: 0,
-        });
-    }
+    validate_probe_result_length(task.result_data.length)?;
     let mut result = Err(ReflectionProbeBakeError::SharedMemoryMapFailed);
     let mapped_shm = shm.access_mut_bytes(&task.result_data, |bytes| {
         if bytes.len() < required {
@@ -419,20 +439,11 @@ pub(in crate::runtime) fn zero_probe_task_result(
     task: &ReflectionProbeRenderTask,
 ) -> bool {
     profiling::scope!("reflection_probe_task::zero_result");
-    if task.result_data.length > MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES {
+    let ok = (1..=MAX_CAPTURE_RESULT_BYTES).contains(&task.result_data.length)
+        && shm.access_mut_bytes(&task.result_data, |bytes| bytes.fill(0));
+    if !ok && ZERO_RESULT_LOG.should_log(4, 128).is_some() {
         logger::warn!(
-            "ReflectionProbeRenderTask zero-fill rejected oversized result buffer_id={} offset={} length={} cap={}",
-            task.result_data.buffer_id,
-            task.result_data.offset,
-            task.result_data.length,
-            MAX_REFLECTION_PROBE_RESULT_DESCRIPTOR_BYTES
-        );
-        return false;
-    }
-    let ok = shm.access_mut_bytes(&task.result_data, |bytes| bytes.fill(0));
-    if !ok {
-        logger::warn!(
-            "ReflectionProbeRenderTask zero-fill failed for result buffer_id={} offset={} length={}",
+            "ReflectionProbeRenderTask zero-fill failed for result buffer_id={} offset={} length={} cap={MAX_CAPTURE_RESULT_BYTES}",
             task.result_data.buffer_id,
             task.result_data.offset,
             task.result_data.length
@@ -447,6 +458,14 @@ mod tests {
 
     use super::super::{RGBA8_BYTES_PER_PIXEL, mip_levels_for_edge};
     use super::*;
+
+    #[test]
+    fn map_timeout_is_a_probe_bake_failure() {
+        assert!(matches!(
+            ReflectionProbeBakeError::from(AwaitBufferMapError::Timeout),
+            ReflectionProbeBakeError::ReadbackTimeout
+        ));
+    }
 
     fn task_with_origins(size: i32, hdr: bool) -> ReflectionProbeRenderTask {
         let size_u32 = u32::try_from(size).expect("test size must fit u32");
@@ -477,6 +496,90 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn probe_bake_budget_admits_2048_hdr_and_ldr_with_convolution_scratch() {
+        let format = super::super::PROBE_TASK_COLOR_FORMAT;
+        for size in [1024, 2048] {
+            for hdr in [true, false] {
+                let task = task_with_origins(size, hdr);
+                let extent = ProbeTaskExtent::from_task(&task).unwrap();
+                let layout = compute_probe_readback_layout(
+                    &task,
+                    extent,
+                    ProbeOutputFormat::from_hdr(hdr),
+                    u64::MAX,
+                )
+                .unwrap();
+                let cube_bytes: u64 = (0..extent.mip_levels)
+                    .map(|mip| u64::from(mip_extent(extent.size, mip)).pow(2) * 6 * 8)
+                    .sum();
+                let scratch_level = u64::from(mip_extent(extent.size, 1)).pow(2) * 6 * 8;
+                let budget = layout.capture_budget(extent);
+                assert_eq!(
+                    budget.additional_bytes,
+                    2 * layout.buffer_size + cube_bytes + scratch_level
+                );
+                let targets = extent.cube().target_bytes(format);
+                budget.check(targets).expect("supported probe bake");
+                if size == 2048 {
+                    // The larger allowance is exclusive to serial host bakes.
+                    assert!(
+                        CaptureBudget::standard(budget.additional_bytes)
+                            .check(targets)
+                            .is_err()
+                    );
+                }
+            }
+        }
+        assert_eq!(SkyboxIblConvolver::scratch_bytes(u32::MAX, 1), u64::MAX);
+    }
+
+    #[test]
+    fn probe_bake_rejects_4096_hdr_and_ldr_even_without_readback_copies() {
+        for hdr in [true, false] {
+            let task = task_with_origins(4096, hdr);
+            let extent = ProbeTaskExtent::from_task(&task).unwrap();
+            assert!(matches!(
+                compute_probe_readback_layout(
+                    &task,
+                    extent,
+                    ProbeOutputFormat::from_hdr(hdr),
+                    u64::MAX
+                ),
+                Err(ReflectionProbeBakeError::ResultDescriptorTooLarge { .. })
+            ));
+            // The working set independently exceeds the bake limit even before readback.
+            let scratch = SkyboxIblConvolver::scratch_bytes(extent.size, extent.mip_levels);
+            let targets = extent
+                .cube()
+                .target_bytes(super::super::PROBE_TASK_COLOR_FORMAT);
+            let err = CaptureBudget::probe_bake(scratch)
+                .check(targets)
+                .unwrap_err();
+            assert_eq!(err.limit, 2 * 1024 * 1024 * 1024);
+            assert_eq!(err.bytes, targets + scratch);
+        }
+    }
+
+    #[test]
+    fn probe_bake_budget_rejects_excess_scratch_with_a_valid_result_descriptor() {
+        // This LDR result fits the IPC window and only crosses the limit with scratch.
+        let task = task_with_origins(2688, false);
+        let extent = ProbeTaskExtent::from_task(&task).unwrap();
+        let layout =
+            compute_probe_readback_layout(&task, extent, ProbeOutputFormat::Rgba8, u64::MAX)
+                .unwrap();
+        let targets = extent
+            .cube()
+            .target_bytes(super::super::PROBE_TASK_COLOR_FORMAT);
+        assert!(
+            CaptureBudget::probe_bake(2 * layout.buffer_size)
+                .check(targets)
+                .is_ok()
+        );
+        assert!(layout.capture_budget(extent).check(targets).is_err());
     }
 
     #[test]
@@ -562,6 +665,17 @@ mod tests {
                 mip: 1,
                 origin: -5
             }
+        ));
+    }
+
+    #[test]
+    fn probe_rejects_oversized_result_before_readback_or_target_allocation() {
+        let mut task = task_with_origins(4, false);
+        task.result_data.length = MAX_CAPTURE_RESULT_BYTES + 1;
+        let extent = ProbeTaskExtent::from_task(&task).unwrap();
+        assert!(matches!(
+            compute_probe_readback_layout(&task, extent, ProbeOutputFormat::Rgba8, u64::MAX),
+            Err(ReflectionProbeBakeError::ResultDescriptorTooLarge { .. })
         ));
     }
 

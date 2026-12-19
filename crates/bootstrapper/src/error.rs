@@ -6,6 +6,9 @@ use thiserror::Error;
 /// Top-level failure from [`crate::run`].
 #[derive(Debug, Error)]
 pub enum BootstrapError {
+    /// The renderer could not be started, registered, or acknowledged to the Host.
+    #[error("Renderer startup failed. {0}")]
+    RendererStartup(String),
     /// Forwarded I/O error (filesystem, processes, etc.).
     #[error("io: {0}")]
     Io(

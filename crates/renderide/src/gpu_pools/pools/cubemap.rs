@@ -181,7 +181,7 @@ impl GpuCubemap {
         limits: &GpuLimits,
         fmt: &SetCubemapFormat,
     ) -> Option<CubemapAllocationDesc> {
-        let wgpu_format = resolve_cubemap_wgpu_format(device, fmt);
+        let wgpu_format = resolve_cubemap_wgpu_format(device.features(), fmt);
         cubemap_allocation_desc(limits, fmt, wgpu_format)
     }
 

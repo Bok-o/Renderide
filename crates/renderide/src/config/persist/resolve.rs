@@ -367,8 +367,11 @@ mod tests {
     #[test]
     fn find_workspace_root_negative_without_renderide_crate() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // The temp directory may be inside a checkout. A manifest alone must not
+        // change which workspace (if any) the search finds.
+        let enclosing_root = find_renderide_workspace_root(dir.path());
         fs::write(dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
-        assert!(find_renderide_workspace_root(dir.path()).is_none());
+        assert_eq!(find_renderide_workspace_root(dir.path()), enclosing_root);
     }
 
     #[test]

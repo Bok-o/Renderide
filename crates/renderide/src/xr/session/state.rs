@@ -20,8 +20,27 @@ pub use lifecycle::TrackedSessionState;
 use lifecycle::is_visible_tracked;
 
 use crate::gpu::driver_thread::{
-    XrFinalizeErrorSlot, XrFinalizeReceiver, XrProjectionDepthFinalize,
+    XrFinalizeErrorSlot, XrFinalizeReceiver, XrProjectionDepthFinalize, XrSwapchain,
 };
+
+/// The driver can finish xrEndFrame before the app consumes its signal. A pending
+/// signal therefore takes precedence over the frame-open flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameCompletion {
+    Idle,
+    NeedsEmptyEnd,
+    FinalizeQueued,
+}
+
+fn frame_completion(open: bool, pending: Option<&XrFinalizeReceiver>) -> FrameCompletion {
+    if pending.is_some() {
+        FrameCompletion::FinalizeQueued
+    } else if open {
+        FrameCompletion::NeedsEmptyEnd
+    } else {
+        FrameCompletion::Idle
+    }
+}
 
 /// Owns OpenXR session objects (constructed in [`super::super::bootstrap::init_wgpu_openxr`]).
 pub struct XrSessionState {
@@ -51,6 +70,8 @@ pub struct XrSessionState {
     pub(super) shutdown_requested: Arc<AtomicBool>,
     /// Blocks until the compositor signals frame timing.
     pub(super) frame_wait: xr::FrameWaiter,
+    /// A completed xrWaitFrame whose matching xrBeginFrame is waiting for the queue.
+    pub(super) pending_begin: Option<xr::FrameState>,
     /// Submits composition layers to the compositor. Behind a [`Mutex`] so the driver
     /// thread can call `frame_stream.end()` for the deferred finalize while the main
     /// thread keeps `frame_stream.begin()` on the next tick.
@@ -59,6 +80,8 @@ pub struct XrSessionState {
     /// so the projection-layer finalize on the driver thread can hold a reference
     /// independent of the main-thread session borrow.
     pub(super) stage: Arc<xr::Space>,
+    /// Last valid stage-space position per eye, zero until the first sample.
+    last_eye_positions: [xr::Vector3f; 2],
     /// Scratch buffer for `xrPollEvent`.
     pub(super) event_storage: xr::EventDataBuffer,
     /// Receiver for the in-flight finalize signal queued by the previous tick. The next
@@ -94,7 +117,7 @@ pub(in crate::xr) struct XrSessionStateDescriptor {
 /// Caller-provided data for one deferred OpenXR projection-layer finalize.
 pub(crate) struct XrProjectionFinalizeInput {
     /// Color swapchain whose acquired image must be released before `xrEndFrame`.
-    pub(crate) swapchain: Arc<Mutex<xr::Swapchain<xr::Vulkan>>>,
+    pub(crate) swapchain: Arc<Mutex<XrSwapchain>>,
     /// Imported wgpu wrapper for the acquired OpenXR color swapchain image.
     pub(crate) imported_color_texture: wgpu::Texture,
     /// Color swapchain image index acquired for this frame.
@@ -123,8 +146,10 @@ impl XrSessionState {
             exit_requested: false,
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             frame_wait: desc.frame_wait,
+            pending_begin: None,
             frame_stream: Arc::new(Mutex::new(desc.frame_stream)),
             stage: Arc::new(desc.stage),
+            last_eye_positions: Default::default(),
             event_storage: xr::EventDataBuffer::new(),
             pending_finalize: None,
             finalize_error_slot: Arc::new(Mutex::new(None)),
@@ -162,6 +187,13 @@ impl XrSessionState {
         self.frame_open.load(Ordering::Acquire)
     }
 
+    /// After xrBeginFrame, a skipped projection (including a color image timeout)
+    /// must still queue exactly one xrEndFrame with no layers.
+    pub(crate) fn needs_empty_end(&self) -> bool {
+        frame_completion(self.frame_open(), self.pending_finalize.as_ref())
+            == FrameCompletion::NeedsEmptyEnd
+    }
+
     /// OpenXR instance handle (swapchain creation, view enumeration).
     pub fn xr_instance(&self) -> &xr::Instance {
         &self.xr_instance
@@ -196,6 +228,7 @@ impl XrSessionState {
         match rx.try_recv() {
             Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 if let Some(error) = self.take_finalize_error() {
+                    self.observe_runtime_error(error);
                     logger::warn!("OpenXR finalize failed during shutdown: {error:?}");
                 }
                 true
@@ -219,14 +252,16 @@ impl XrSessionState {
                 self.session_running = false;
                 Ok(())
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                self.observe_runtime_error(error);
+                Err(error)
+            }
         }
     }
 
     /// Whether OpenXR is quiet enough for the app driver to leave the event loop.
     pub(crate) fn shutdown_quiesced(&self) -> bool {
-        !self.frame_open()
-            && self.pending_finalize.is_none()
+        frame_completion(self.frame_open(), self.pending_finalize.as_ref()) == FrameCompletion::Idle
             && (self.exit_requested || !self.session_running)
     }
 
@@ -293,5 +328,58 @@ impl XrSessionState {
     /// The next `wait_frame` consumes this before issuing `xrBeginFrame`.
     pub(crate) fn set_pending_finalize(&mut self, rx: XrFinalizeReceiver) {
         self.pending_finalize = Some(rx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameCompletion, frame_completion};
+    use crate::gpu::GpuQueueAccessGate;
+    use crate::gpu::driver_thread::wait_for_previous_finalize;
+    use crate::xr::HmdSubmitOutcome;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    #[test]
+    fn skipped_projection_ends_once_and_next_wait_requires_the_finalize_signal() {
+        let gate = GpuQueueAccessGate::new();
+        let mut pending = None;
+        // A timed-out color image stays acquired, but does not own an XR frame.
+        let outcome = HmdSubmitOutcome::RenderedWithoutProjection;
+        assert!(!outcome.projection_queued());
+        assert_eq!(
+            frame_completion(true, pending.as_ref()),
+            FrameCompletion::NeedsEmptyEnd
+        );
+
+        let (end_frame, rx) = mpsc::sync_channel(1);
+        pending = Some(rx);
+        assert_eq!(
+            frame_completion(true, pending.as_ref()),
+            FrameCompletion::FinalizeQueued
+        );
+        assert_eq!(
+            wait_for_previous_finalize(&mut pending, &gate, Duration::ZERO),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert_eq!(
+            frame_completion(true, pending.as_ref()),
+            FrameCompletion::FinalizeQueued
+        );
+
+        // The worker clears frame_open before notifying the app.
+        assert_eq!(
+            frame_completion(false, pending.as_ref()),
+            FrameCompletion::FinalizeQueued
+        );
+        end_frame.send(()).unwrap();
+        assert_eq!(
+            wait_for_previous_finalize(&mut pending, &gate, Duration::ZERO),
+            Ok(())
+        );
+        assert_eq!(
+            frame_completion(false, pending.as_ref()),
+            FrameCompletion::Idle
+        );
     }
 }

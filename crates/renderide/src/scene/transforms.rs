@@ -31,10 +31,7 @@ use super::error::SceneError;
 use super::ids::RenderSpaceId;
 use super::pose::render_transform_identity;
 use super::render_space::RenderSpaceState;
-use super::world::{
-    WorldTransformCache, mark_descendants_uncomputed, mark_descendants_uncomputed_from_roots,
-    rebuild_children,
-};
+use super::world::{WorldTransformCache, mark_descendants_uncomputed, rebuild_children};
 
 const TRANSFORM_POSE_UPDATE_TERMINATOR_ROWS: usize = 1;
 const MAX_TRANSFORM_ROWS: usize = 1_000_000;
@@ -348,6 +345,7 @@ pub fn apply_transforms_update_extracted(
         removals::apply_transform_parent_updates_extracted(
             space,
             cache,
+            sid,
             &extracted.parent_updates,
             &mut changed,
             &mut invalidate_world,
@@ -384,13 +382,13 @@ pub fn apply_transforms_update_extracted(
     }
     if full_invalidate_world {
         profiling::scope!("scene::apply_transforms::invalidate_all_descendants");
-        mark_descendants_uncomputed(&cache.hierarchy.children, &mut cache.computed);
+        mark_descendants_uncomputed(&mut cache.hierarchy, &mut cache.computed, None);
     } else if invalidate_world {
         profiling::scope!("scene::apply_transforms::invalidate_changed_descendants");
-        mark_descendants_uncomputed_from_roots(
-            &cache.hierarchy.children,
+        mark_descendants_uncomputed(
+            &mut cache.hierarchy,
             &mut cache.computed,
-            changed.indices(),
+            Some(changed.indices()),
         );
     }
     {
@@ -405,6 +403,7 @@ mod tests {
     use glam::{Quat, Vec3};
 
     use super::*;
+    use crate::scene::world::compute_world_matrices_for_space;
     use crate::shared::RenderTransform;
 
     fn node_tagged(i: f32) -> RenderTransform {
@@ -426,6 +425,98 @@ mod tests {
         };
         cache.hierarchy.visit_epoch = vec![0; nodes_len];
         cache
+    }
+
+    fn parent_update(transform_id: i32, new_parent_id: i32) -> TransformParentUpdate {
+        TransformParentUpdate {
+            transform_id,
+            new_parent_id,
+        }
+    }
+
+    #[test]
+    fn new_transform_cycles_fall_back_to_local_transforms() {
+        let mut space = RenderSpaceState::default();
+        let mut cache = WorldTransformCache::default();
+        let update = ExtractedTransformsUpdate {
+            target_transform_count: 4,
+            parent_updates: vec![
+                parent_update(0, 1),
+                parent_update(1, 0),
+                parent_update(2, 1),
+                parent_update(3, 3),
+            ],
+            pose_updates: (0..4)
+                .map(|transform_id| TransformPoseUpdate {
+                    transform_id,
+                    pose: node_tagged((transform_id + 1) as f32),
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        assert!(apply_transforms_update_extracted(
+            &mut space,
+            &mut cache,
+            RenderSpaceId(1),
+            &update,
+            &mut Vec::new(),
+        ));
+        assert_eq!(space.node_parents, [-1, -1, 1, -1]);
+        compute_world_matrices_for_space(1, &space.nodes, &space.node_parents, &mut cache)
+            .expect("repaired hierarchy");
+        assert_eq!(cache.world_matrices[0].w_axis.x, 1.0);
+        assert_eq!(cache.world_matrices[1].w_axis.x, 2.0);
+        assert_eq!(cache.world_matrices[2].w_axis.x, 5.0);
+    }
+
+    #[test]
+    fn closing_an_existing_chain_invalidates_the_cycle_and_its_descendants_only() {
+        let mut space = RenderSpaceState {
+            nodes: vec![node_tagged(1.0); 5],
+            node_parents: vec![1, 2, 3, -1, -1],
+            ..Default::default()
+        };
+        let mut cache = empty_cache(5);
+        cache.computed.fill(true);
+        let update = ExtractedTransformsUpdate {
+            target_transform_count: 5,
+            parent_updates: vec![parent_update(3, 1)],
+            ..Default::default()
+        };
+
+        apply_transforms_update_extracted(
+            &mut space,
+            &mut cache,
+            RenderSpaceId(1),
+            &update,
+            &mut Vec::new(),
+        );
+        assert_eq!(space.node_parents, [1, -1, -1, -1, -1]);
+        assert_eq!(cache.computed, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn reparenting_checks_the_final_batch_before_detaching_cycles() {
+        let mut space = RenderSpaceState {
+            nodes: vec![node_tagged(1.0); 2],
+            node_parents: vec![-1, 0],
+            ..Default::default()
+        };
+        let update = ExtractedTransformsUpdate {
+            target_transform_count: 2,
+            parent_updates: vec![parent_update(0, 1), parent_update(1, -1)],
+            ..Default::default()
+        };
+
+        apply_transforms_update_extracted(
+            &mut space,
+            &mut empty_cache(2),
+            RenderSpaceId(1),
+            &update,
+            &mut Vec::new(),
+        );
+        assert_eq!(space.node_parents, [1, -1]);
     }
 
     #[test]

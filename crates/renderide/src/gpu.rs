@@ -28,6 +28,7 @@ mod sync;
 mod vr_mirror;
 
 pub(crate) mod bind_layout;
+pub(crate) mod camera_target_blit;
 pub(crate) mod depth;
 pub(crate) mod display_blit;
 pub(crate) mod driver_thread;
@@ -38,6 +39,7 @@ pub(crate) mod limits;
 pub(crate) mod msaa_depth_resolve;
 pub(crate) mod present;
 pub(crate) mod profiling;
+pub(crate) mod readback;
 
 // --- Cross-layer re-exports (renderide-internal contract; not part of any external API) ---
 pub(crate) use context::{FrameSubmitKind, GpuContext, GpuError, WindowDisplayHandle};

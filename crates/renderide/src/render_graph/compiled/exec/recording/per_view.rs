@@ -360,8 +360,12 @@ impl CompiledRenderGraph {
                 upload_batch,
             )?;
         }
-        let offscreen_copy_recorded =
-            record_offscreen_color_copy(&mut *targets.encoder, offscreen_color_copy, profiler);
+        let offscreen_copy_recorded = record_offscreen_color_copy(
+            scope.shared.device,
+            &mut *targets.encoder,
+            offscreen_color_copy,
+            profiler,
+        );
         let recorded_gpu_query = gpu_query.is_some();
         if let Some(query) = gpu_query
             && let Some(prof) = profiler
@@ -375,6 +379,9 @@ impl CompiledRenderGraph {
             .unwrap_or_default();
         if offscreen_color_copy.is_some() {
             command_stats.record_copy_result(offscreen_copy_recorded);
+            if offscreen_copy_recorded {
+                command_stats.record_opened_render_pass();
+            }
         }
         Ok(PerViewInlineEncodeOutput {
             encode_ms: elapsed_ms(encode_start),
@@ -467,6 +474,9 @@ impl CompiledRenderGraph {
             max_finish_ms = f64::max(max_finish_ms, copy_finish_ms);
             let mut stats = crate::render_graph::blackboard::GraphCommandStats::default();
             stats.record_copy_result(recorded);
+            if recorded {
+                stats.record_opened_render_pass();
+            }
             parallel_stats.add(stats);
             command_buffers.push(command_buffer);
         } else if offscreen_color_copy.is_some() {

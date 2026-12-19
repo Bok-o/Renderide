@@ -5,10 +5,8 @@ use hashbrown::{HashMap, HashSet};
 use crate::gpu::{FrameSubmitKind, GpuContext};
 use crate::gpu::{GpuReflectionProbeMetadata, REFLECTION_PROBE_ATLAS_FORMAT};
 use crate::reflection_probes::ReflectionProbeCubemapAssets;
-use crate::scene::{RenderSpaceId, SceneCoordinator, reflection_probe_solid_color};
-use crate::shared::{
-    ReflectionProbeTimeSlicingMode, ReflectionProbeType, RenderSH2, RenderingContext,
-};
+use crate::scene::{ReflectionProbeEntry, RenderSpaceId, SceneCoordinator};
+use crate::shared::{ReflectionProbeTimeSlicingMode, RenderSH2, RenderingContext};
 use crate::skybox::ibl_cache::{
     IblBakePolicy, SkyboxIblCache, SkyboxIblKey, build_key, clamp_face_size, mip_extent,
     mip_levels_for_edge,
@@ -18,7 +16,7 @@ use crate::{profiling, reflection_probes::ReflectionProbeSh2System};
 
 use super::atlas::{AtlasCopyJob, ReflectionProbeAtlas, max_atlas_slots};
 use super::captures::{
-    RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
+    RuntimeCaptureStatus, RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
     RuntimeReflectionProbeCaptureStore,
 };
 use super::resources::ReflectionProbeSpecularResources;
@@ -62,8 +60,8 @@ pub struct ReflectionProbeSpecularSystem {
     last_stats: MaintainStats,
     /// Last source that finished IBL and optional SH2 work for each probe.
     last_ready: HashMap<ProbeIdentity, LastReadyProbe>,
-    /// Highest runtime capture generation with a completed final specular IBL cube.
-    runtime_final_ready_generation: HashMap<ProbeIdentity, u64>,
+    /// Current runtime capture generations with completed final specular IBL cubes.
+    runtime_final_ready_generation: HashMap<RuntimeReflectionProbeCaptureKey, u64>,
     version: u64,
 }
 
@@ -94,24 +92,30 @@ impl ReflectionProbeSpecularSystem {
         }
     }
 
-    /// Highest runtime capture generation whose final specular IBL cube is ready.
-    pub(crate) fn final_ready_generation(
+    /// Only the requested instance and generation can satisfy a pending capture.
+    pub(crate) fn runtime_capture_status(
         &self,
-        space_id: i32,
-        renderable_index: i32,
-    ) -> Option<u64> {
-        self.runtime_final_ready_generation
-            .get(&ProbeIdentity {
-                space_id: RenderSpaceId(space_id),
-                renderable_index,
-            })
-            .copied()
+        key: RuntimeReflectionProbeCaptureKey,
+        generation: u64,
+    ) -> RuntimeCaptureStatus {
+        if self.runtime_final_ready_generation.get(&key) == Some(&generation) {
+            RuntimeCaptureStatus::Ready
+        } else if self
+            .captures
+            .get(key)
+            .is_some_and(|source| source.generation == generation)
+        {
+            RuntimeCaptureStatus::Filtering
+        } else {
+            RuntimeCaptureStatus::Missing
+        }
     }
 
     /// Registers a completed runtime cubemap capture for a dynamic reflection probe.
     pub(crate) fn register_runtime_capture(&mut self, capture: RuntimeReflectionProbeCapture) {
         self.dirty_spaces.insert(capture.key.space_id);
         self.sync_signature = None;
+        self.runtime_final_ready_generation.remove(&capture.key);
         self.captures.insert(capture);
     }
 
@@ -187,13 +191,8 @@ impl ReflectionProbeSpecularSystem {
         self.selection
             .set_max_local_reflection_probes(params.max_local_reflection_probes);
         self.collect_probe_resources(&mut params, face_size, &mut collected, &mut stats);
-        self.captures.retain_active(&collected.active_capture_keys);
-        self.last_ready
-            .retain(|identity, _probe| collected.active_identities.contains(identity));
-        self.runtime_final_ready_generation
-            .retain(|identity, _generation| collected.active_identities.contains(identity));
-        self.ibl_cache
-            .prune_completed_except(&collected.active_keys);
+        let retired = self.retain_active_sources(&collected);
+        params.sh2_system.purge_runtime_generations(&retired);
         collected.ready.sort_unstable_by_key(|probe| {
             (probe.identity.space_id.0, probe.identity.renderable_index)
         });
@@ -210,6 +209,21 @@ impl ReflectionProbeSpecularSystem {
         );
         plot_maintain_stats(&stats);
         self.last_stats = stats;
+    }
+
+    fn retain_active_sources(&mut self, collected: &CollectedProbeResources) -> HashSet<u64> {
+        self.last_ready
+            .retain(|identity, _probe| collected.active_identities.contains(identity));
+        // A solid color is still a valid probe identity, but has no runtime generation.
+        self.runtime_final_ready_generation
+            .retain(|key, _generation| collected.active_capture_keys.contains(key));
+        self.ibl_cache.purge_where(|key| {
+            matches!(key, SkyboxIblKey::RuntimeCubemap { .. })
+                && !collected.active_keys.contains(key)
+        });
+        self.ibl_cache
+            .prune_completed_except(&collected.active_keys);
+        self.captures.retain_active(&collected.active_capture_keys)
     }
 
     fn collect_probe_resources(
@@ -286,27 +300,12 @@ impl ReflectionProbeSpecularSystem {
         &mut self,
         params: &mut ReflectionProbeSpecularMaintainParams<'_>,
         space_id: RenderSpaceId,
-        probe: &crate::scene::ReflectionProbeEntry,
+        probe: &ReflectionProbeEntry,
         face_size: u32,
         summary: &mut CachedSpaceSummary,
         stats: &mut MaintainStats,
     ) {
-        let identity = ProbeIdentity {
-            space_id,
-            renderable_index: probe.renderable_index,
-        };
-        if matches!(
-            probe.state.r#type,
-            ReflectionProbeType::OnChanges | ReflectionProbeType::Realtime
-        ) && !reflection_probe_solid_color(probe.state)
-        {
-            summary
-                .active_capture_keys
-                .insert(RuntimeReflectionProbeCaptureKey {
-                    space_id,
-                    renderable_index: probe.renderable_index,
-                });
-        }
+        let identity = summary.note_probe(space_id, probe);
         let Some(source) = resolve_probe_source(space_id, probe, params.assets, &self.captures)
         else {
             return;
@@ -332,9 +331,11 @@ impl ReflectionProbeSpecularSystem {
             .filter(|_cube| !params.reflection_probe_sh2_enabled || sh2.is_some())
             .map(|cube| (key.clone(), cube.mip_levels, sh2.is_some()));
         if let Some((key, mip_levels, has_sh2)) = current_ready {
-            if let Some(generation) = runtime_generation {
+            if let (Some(capture_key), Some(generation)) =
+                (identity.capture_key, runtime_generation)
+            {
                 self.runtime_final_ready_generation
-                    .insert(identity, generation);
+                    .insert(capture_key, generation);
             }
             summary.ready.push(ReadyProbeSummary {
                 identity,
@@ -379,28 +380,12 @@ impl ReflectionProbeSpecularSystem {
         &mut self,
         params: &mut ReflectionProbeSpecularMaintainParams<'_>,
         space_id: RenderSpaceId,
-        probe: &crate::scene::ReflectionProbeEntry,
+        probe: &ReflectionProbeEntry,
         face_size: u32,
         cache: &mut CachedSpace,
         stats: &mut MaintainStats,
     ) {
-        let identity = ProbeIdentity {
-            space_id,
-            renderable_index: probe.renderable_index,
-        };
-        if matches!(
-            probe.state.r#type,
-            ReflectionProbeType::OnChanges | ReflectionProbeType::Realtime
-        ) && !reflection_probe_solid_color(probe.state)
-        {
-            cache
-                .summary
-                .active_capture_keys
-                .insert(RuntimeReflectionProbeCaptureKey {
-                    space_id,
-                    renderable_index: probe.renderable_index,
-                });
-        }
+        let identity = cache.summary.note_probe(space_id, probe);
         let Some(source) = resolve_probe_source(space_id, probe, params.assets, &self.captures)
         else {
             return;
@@ -420,21 +405,25 @@ impl ReflectionProbeSpecularSystem {
         {
             stats.scheduled_ibl_bakes = stats.scheduled_ibl_bakes.saturating_add(1);
         }
-        let Some(spatial) =
-            spatial_probe_for_state(params.scene, space_id, probe, params.render_context, 0)
-        else {
-            return;
-        };
         let current_ready = self
             .ibl_cache
             .completed_cube(&key)
             .filter(|_cube| !params.reflection_probe_sh2_enabled || sh2.is_some())
             .map(|cube| (cube.texture.clone(), cube.mip_levels));
+        // Filtering can finish even if the current bounds exclude the probe from selection.
+        if current_ready.is_some()
+            && let (Some(capture_key), Some(generation)) =
+                (identity.capture_key, runtime_generation)
+        {
+            self.runtime_final_ready_generation
+                .insert(capture_key, generation);
+        }
+        let Some(spatial) =
+            spatial_probe_for_state(params.scene, space_id, probe, params.render_context, 0)
+        else {
+            return;
+        };
         if let Some((texture, mip_levels)) = current_ready {
-            if let Some(generation) = runtime_generation {
-                self.runtime_final_ready_generation
-                    .insert(identity, generation);
-            }
             let mut metadata = metadata_for_spatial(&spatial, probe.state, sh2.as_ref());
             metadata.params[1] = mip_levels.saturating_sub(1) as f32;
             self.last_ready.insert(
@@ -789,6 +778,10 @@ struct ProbeIdentity {
     space_id: RenderSpaceId,
     /// Dense reflection-probe renderable index.
     renderable_index: i32,
+    /// Distinguishes replacements in the same slot, including non-runtime probes.
+    instance_id: u64,
+    /// Avoid reusing a runtime fallback after changing to a solid or baked source.
+    capture_key: Option<RuntimeReflectionProbeCaptureKey>,
 }
 
 /// Last known source that can be sampled immediately for one probe.
@@ -890,6 +883,23 @@ struct CachedSpaceSummary {
 }
 
 impl CachedSpaceSummary {
+    fn note_probe(
+        &mut self,
+        space_id: RenderSpaceId,
+        probe: &ReflectionProbeEntry,
+    ) -> ProbeIdentity {
+        let capture_key = RuntimeReflectionProbeCaptureKey::for_probe(space_id, probe);
+        if let Some(key) = capture_key {
+            self.active_capture_keys.insert(key);
+        }
+        ProbeIdentity {
+            space_id,
+            renderable_index: probe.renderable_index,
+            instance_id: probe.instance_id,
+            capture_key,
+        }
+    }
+
     fn normalize(&mut self) {
         self.ready.sort_unstable_by(|a, b| {
             (a.identity.space_id.0, a.identity.renderable_index)

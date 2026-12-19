@@ -18,6 +18,22 @@ pub(super) const PER_DRAW_UNIFORM_STRIDE: usize = crate::mesh_deform::PER_DRAW_U
 pub(super) const INITIAL_PER_DRAW_UNIFORM_SLOTS: usize =
     crate::mesh_deform::INITIAL_PER_DRAW_UNIFORM_SLOTS;
 
+/// Slab rows must fit the allocation, the binding, and the draw path's 32-bit addressing.
+pub(super) fn per_draw_slab_slots(limits: &wgpu::Limits, supports_base_instance: bool) -> usize {
+    let stride = PER_DRAW_UNIFORM_STRIDE as u64;
+    let bytes = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size)
+        .min(isize::MAX as u64);
+    let addressable_rows = if supports_base_instance {
+        u64::from(u32::MAX)
+    } else {
+        // Only the starting byte of the last row must fit the dynamic offset.
+        u64::from(u32::MAX) / stride + 1
+    };
+    (bytes / stride).min(addressable_rows) as usize
+}
+
 /// Builds a [`GpuLimits`] snapshot from a device and adapter (downlevel flags from `adapter`).
 ///
 /// Fails when core WebGPU-style minimums for this codebase are not met (bind groups, storage
@@ -41,18 +57,11 @@ pub(super) fn try_new(
     let supports_float32_filterable = features.contains(wgpu::Features::FLOAT32_FILTERABLE);
     let texture_compression_features = features
         & (wgpu::Features::TEXTURE_COMPRESSION_BC
+            | wgpu::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
 
-    let max_binding = wgpu_limits.max_storage_buffer_binding_size;
-    let stride = PER_DRAW_UNIFORM_STRIDE as u64;
-    let max_per_draw_slab_slots = (max_binding / stride) as usize;
-
-    if max_per_draw_slab_slots < INITIAL_PER_DRAW_UNIFORM_SLOTS {
-        return Err(GpuLimitsError::Requirement(
-            "max_storage_buffer_binding_size too small for initial per-draw slab (256x512 B rows)",
-        ));
-    }
+    let max_per_draw_slab_slots = per_draw_slab_slots(&wgpu_limits, supports_base_instance);
 
     let limits = GpuLimits {
         wgpu: wgpu_limits,
@@ -155,9 +164,9 @@ fn validate_wgpu_minimums(l: &wgpu::Limits) -> Result<(), GpuLimitsError> {
         ));
     }
     let min_slab = (INITIAL_PER_DRAW_UNIFORM_SLOTS * PER_DRAW_UNIFORM_STRIDE) as u64;
-    if l.max_storage_buffer_binding_size < min_slab {
+    if l.max_storage_buffer_binding_size.min(l.max_buffer_size) < min_slab {
         return Err(GpuLimitsError::Requirement(
-            "max_storage_buffer_binding_size must fit initial per-draw slab (131072 bytes)",
+            "buffer and storage binding limits must fit initial per-draw slab (131072 bytes)",
         ));
     }
     if l.min_storage_buffer_offset_alignment > PER_DRAW_UNIFORM_STRIDE as u32 {
@@ -175,19 +184,31 @@ fn validate_wgpu_minimums(l: &wgpu::Limits) -> Result<(), GpuLimitsError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PER_DRAW_UNIFORM_STRIDE, validate_wgpu_minimums};
+    use super::{PER_DRAW_UNIFORM_STRIDE, per_draw_slab_slots, validate_wgpu_minimums};
 
     #[test]
     fn max_per_draw_slots_formula() {
-        // Synthetic limits struct for math only (not a real device).
-        let l = wgpu::Limits {
-            max_storage_buffer_binding_size: 256 * 1024, // 256 KiB
+        let mut limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 128 * 1024 * 1024,
             ..Default::default()
         };
-        let max_binding = l.max_storage_buffer_binding_size;
-        let stride = PER_DRAW_UNIFORM_STRIDE as u64;
-        let slots = (max_binding / stride) as usize;
-        assert_eq!(slots, 512);
+        assert_eq!(per_draw_slab_slots(&limits, true), 262_144);
+        limits.max_buffer_size = (3 * PER_DRAW_UNIFORM_STRIDE - 1) as u64;
+        assert_eq!(per_draw_slab_slots(&limits, false), 2);
+        assert!(validate_wgpu_minimums(&limits).is_err());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn downlevel_slab_never_wraps_a_dynamic_offset() {
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: 1 << 33,
+            max_buffer_size: 1 << 33,
+            ..Default::default()
+        };
+        let rows = per_draw_slab_slots(&limits, false);
+        assert_eq!(rows * PER_DRAW_UNIFORM_STRIDE, 1 << 32);
+        assert_eq!(per_draw_slab_slots(&limits, true), rows * 2);
     }
 
     #[test]

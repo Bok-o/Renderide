@@ -8,7 +8,7 @@ use crate::gpu::bind_layout::texture_layout_entry;
 use crate::gpu_resource::{OnceGpu, RenderPipelineMap};
 use crate::render_graph::gpu_cache::create_wgsl_shader_module;
 
-use super::CameraTaskTargets;
+use super::{CameraReadbackCommands, CameraTaskTargets};
 
 /// Returns whether a reverse-Z depth sample marks rendered geometry coverage.
 #[cfg(test)]
@@ -19,10 +19,12 @@ pub(in crate::runtime) fn depth_marks_coverage(reverse_z_depth: f32) -> bool {
 /// Writes alpha 1 to covered CameraRenderTask pixels while preserving existing alpha elsewhere.
 pub(in crate::runtime) fn apply_camera_task_alpha_coverage(
     gpu: &mut GpuContext,
+    commands: &mut CameraReadbackCommands,
     targets: &CameraTaskTargets,
 ) {
     apply_alpha_coverage_to_target(
         gpu,
+        commands,
         targets.color_view.as_ref(),
         targets.depth_texture.as_ref(),
         targets.color_format,
@@ -33,6 +35,7 @@ pub(in crate::runtime) fn apply_camera_task_alpha_coverage(
 /// Writes alpha 1 to covered pixels on an arbitrary camera-task render target.
 pub(in crate::runtime) fn apply_alpha_coverage_to_target(
     gpu: &mut GpuContext,
+    commands: &mut CameraReadbackCommands,
     color_view: &wgpu::TextureView,
     depth_texture: &wgpu::Texture,
     color_format: wgpu::TextureFormat,
@@ -63,12 +66,10 @@ pub(in crate::runtime) fn apply_alpha_coverage_to_target(
         "runtime::camera_task_alpha_coverage_bind_group"
     );
 
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+    let encoder = &mut commands.encoder;
     let pass_query = gpu
         .gpu_profiler_mut()
-        .map(|p| p.begin_pass_query("camera_task::alpha_coverage.pass", &mut encoder));
+        .map(|p| p.begin_pass_query("camera_task::alpha_coverage.pass", encoder));
     let timestamp_writes = crate::profiling::render_pass_timestamp_writes(pass_query.as_ref());
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -94,14 +95,10 @@ pub(in crate::runtime) fn apply_alpha_coverage_to_target(
     if let Some(query) = pass_query
         && let Some(prof) = gpu.gpu_profiler_mut()
     {
-        prof.end_query(&mut encoder, query);
-        prof.resolve_queries(&mut encoder);
+        prof.end_query(encoder, query);
     }
-    let command_buffer = {
-        profiling::scope!("CommandEncoder::finish::camera_task_alpha_coverage");
-        encoder.finish()
-    };
-    gpu.queue().submit(std::iter::once(command_buffer));
+    commands.retained.retain_texture_view(color_view.clone());
+    commands.retained.retain_bind_group(bind_group);
 }
 
 fn pipeline_cache() -> &'static CameraTaskAlphaCoveragePipelineCache {

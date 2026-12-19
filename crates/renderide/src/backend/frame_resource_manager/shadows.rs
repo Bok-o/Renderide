@@ -20,6 +20,7 @@ use crate::world_mesh::{
     DrawGroup, InstancePlan, WorldMeshDrawItem, WorldMeshDrawPlan, WorldMeshPhase,
 };
 
+use super::super::per_draw_resources::warn_per_draw_slab_overflow;
 use super::super::shadow_atlas_format::select_shadow_atlas_format;
 use super::manager::FrameResourceManager;
 
@@ -272,34 +273,10 @@ fn append_shadow_views_for_view(
     let Some(collection) = view.draw_plan.as_prefetched() else {
         return;
     };
-    let shadow_draws = collection
-        .items
-        .iter()
-        .filter(|item| {
-            item.shadow_cast_mode != ShadowCastMode::Off
-                && shadow_caster_policy_for_pipeline(&item.batch_key.pipeline).casts()
-        })
-        .cloned()
-        .collect::<Arc<[WorldMeshDrawItem]>>();
-    if shadow_draws.is_empty() {
-        return;
-    }
     let Some(lights) = manager.per_view_lights.get_mut(view.view_id) else {
         return;
     };
     let caster_set_index = plan.caster_sets.len();
-    let supports_base_instance = manager
-        .limits
-        .as_deref()
-        .is_none_or(|limits| limits.supports_base_instance);
-    let instance_plan = build_shadow_caster_plan(&shadow_draws, supports_base_instance);
-    let slab_slot_offset = plan.requested_draw_slots;
-    plan.requested_draw_slots = plan.requested_draw_slots.saturating_add(shadow_draws.len());
-    plan.caster_sets.push(ShadowCasterSet {
-        draws: shadow_draws,
-        instance_plan,
-        slab_slot_offset,
-    });
 
     let mut local_shadowed = 0u32;
     for light in &mut lights.lights {
@@ -323,6 +300,18 @@ fn append_shadow_views_for_view(
         if remaining == 0 {
             clear_light_shadow_assignment(light);
             continue;
+        }
+        // Reserve rows once, when the first light in this view actually needs them.
+        if plan.caster_sets.len() == caster_set_index {
+            let Some(caster_set) = shadow_caster_set_for_slab(
+                &collection.items,
+                manager.limits.as_deref(),
+                plan.requested_draw_slots,
+            ) else {
+                return;
+            };
+            plan.requested_draw_slots += caster_set.draws.len();
+            plan.caster_sets.push(caster_set);
         }
         let view_count = requested_count.min(remaining as u32);
         let start = plan.metadata.len() as u32;
@@ -363,6 +352,36 @@ fn append_shadow_views_for_view(
         light.shadow_view_count = view_count;
         light.shadow_flags = 0;
     }
+}
+
+/// All views share a single caster slab. Only clone and group draws that fit after prior sets.
+fn shadow_caster_set_for_slab(
+    draws: &[WorldMeshDrawItem],
+    limits: Option<&GpuLimits>,
+    slab_slot_offset: usize,
+) -> Option<ShadowCasterSet> {
+    let capacity = limits.map_or(usize::MAX, |limits| limits.max_per_draw_slab_slots);
+    let mut casters = draws.iter().filter(|item| {
+        item.shadow_cast_mode != ShadowCastMode::Off
+            && shadow_caster_policy_for_pipeline(&item.batch_key.pipeline).casts()
+    });
+    let draws = casters
+        .by_ref()
+        .take(capacity.saturating_sub(slab_slot_offset))
+        .cloned()
+        .collect::<Arc<[_]>>();
+    if casters.next().is_some() {
+        warn_per_draw_slab_overflow("shadow", capacity);
+    }
+    if draws.is_empty() {
+        return None;
+    }
+    let supports_base_instance = limits.is_none_or(|limits| limits.supports_base_instance);
+    Some(ShadowCasterSet {
+        instance_plan: build_shadow_caster_plan(&draws, supports_base_instance),
+        draws,
+        slab_slot_offset,
+    })
 }
 
 fn build_shadow_caster_plan(

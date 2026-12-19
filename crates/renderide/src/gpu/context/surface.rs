@@ -1,18 +1,168 @@
-//! Surface lifecycle methods on [`GpuContext`]: present mode hot-reload, resize,
-//! swapchain acquire-with-recovery, and small surface accessors.
+//! Window surface configuration, resize coalescing, and acquire recovery.
 
+mod state;
+
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use winit::window::Window;
+
 use crate::config::PresentationModeSetting;
+use crate::gpu::adapter::msaa_support::MsaaSupport;
 use crate::gpu::flight_recorder::{
     GpuFlightEventKind, GpuFlightSurfaceReconfigureOutcome, GpuFlightSurfaceReconfigureSite,
 };
 
-use super::GpuContext;
+use self::state::{SurfaceState, SurfaceUpdate, has_area};
+use super::{GpuContext, GpuError, GpuMsaa};
+
+/// A window can be hidden without being minimized or receiving an occlusion event.
+fn window_hidden(window: &dyn Window) -> bool {
+    window.is_minimized() == Some(true) || window.is_visible() == Some(false)
+}
+
+/// A window remains windowed while its old surface is being replaced. The instance
+/// and adapter must be the ones used to create the desktop or OpenXR device.
+pub(super) struct WindowSurface {
+    pub(super) surface: Option<wgpu::Surface<'static>>,
+    handle: Arc<dyn Window>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    presentation_mode: PresentationModeSetting,
+    supported_present_modes: Vec<wgpu::PresentMode>,
+    state: SurfaceState,
+}
+
+impl WindowSurface {
+    pub(super) fn new(
+        window: Arc<dyn Window>,
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        surface: wgpu::Surface<'static>,
+        config: &wgpu::SurfaceConfiguration,
+        presentation_mode: PresentationModeSetting,
+        supported_present_modes: Vec<wgpu::PresentMode>,
+    ) -> Self {
+        Self {
+            surface: Some(surface),
+            handle: window,
+            instance,
+            adapter,
+            presentation_mode,
+            supported_present_modes,
+            state: SurfaceState::new((config.width, config.height)),
+        }
+    }
+
+    pub(super) fn initial_config(
+        surface: &wgpu::Surface<'_>,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        window: &dyn Window,
+        presentation_mode: PresentationModeSetting,
+        max_frame_latency: u32,
+    ) -> Result<(wgpu::SurfaceConfiguration, Vec<wgpu::PresentMode>), GpuError> {
+        let size = window.surface_size();
+        let extent = if window_hidden(window) {
+            (0, 0)
+        } else {
+            (size.width, size.height)
+        };
+        let caps = surface.get_capabilities(adapter);
+        let config = window_config(&caps, extent, None, presentation_mode, max_frame_latency)?;
+        if has_area(extent) {
+            GpuContext::configure_surface_checked(surface, device, &config)
+                .map_err(GpuError::SurfaceConfigure)?;
+        }
+        Ok((config, caps.present_modes))
+    }
+
+    /// Called only after the driver has released the preceding surface texture.
+    fn configure(
+        &mut self,
+        update: SurfaceUpdate,
+        device: &wgpu::Device,
+        active: &wgpu::SurfaceConfiguration,
+        extent: (u32, u32),
+    ) -> Result<wgpu::SurfaceConfiguration, GpuError> {
+        let config = match update {
+            SurfaceUpdate::Configure => wgpu::SurfaceConfiguration {
+                width: extent.0,
+                height: extent.1,
+                present_mode: self
+                    .presentation_mode
+                    .resolve_present_mode(&self.supported_present_modes),
+                ..active.clone()
+            },
+            SurfaceUpdate::Recreate => {
+                // Release the previous swapchain first. Some platforms allow only
+                // one swapchain per native window, even across surface handles.
+                self.surface = None;
+                let surface = self
+                    .instance
+                    .create_surface(Arc::clone(&self.handle))
+                    .map_err(|error| GpuError::Surface(error.to_string()))?;
+                let caps = surface.get_capabilities(&self.adapter);
+                let config = window_config(
+                    &caps,
+                    extent,
+                    Some(active.format),
+                    self.presentation_mode,
+                    active.desired_maximum_frame_latency,
+                )?;
+                self.supported_present_modes = caps.present_modes;
+                self.surface = Some(surface);
+                config
+            }
+        };
+        let surface = self.surface.as_ref().ok_or(GpuError::SurfaceUnsupported)?;
+        GpuContext::configure_surface_checked(surface, device, &config)
+            .map_err(GpuError::SurfaceConfigure)?;
+        Ok(config)
+    }
+}
+
+/// Keep the existing format when it is still advertised so a change in preference
+/// order alone does not rebuild format-dependent resources.
+fn window_config(
+    caps: &wgpu::SurfaceCapabilities,
+    (width, height): (u32, u32),
+    previous_format: Option<wgpu::TextureFormat>,
+    presentation_mode: PresentationModeSetting,
+    desired_maximum_frame_latency: u32,
+) -> Result<wgpu::SurfaceConfiguration, GpuError> {
+    if caps.present_modes.is_empty()
+        || !caps.usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
+        return Err(GpuError::SurfaceUnsupported);
+    }
+    let format = previous_format
+        .filter(|format| caps.formats.contains(format))
+        .or_else(|| caps.formats.first().copied())
+        .ok_or(GpuError::SurfaceUnsupported)?;
+    let alpha_mode = [
+        wgpu::CompositeAlphaMode::Opaque,
+        wgpu::CompositeAlphaMode::Inherit,
+    ]
+    .into_iter()
+    .find(|mode| caps.alpha_modes.contains(mode))
+    .or_else(|| caps.alpha_modes.first().copied())
+    .ok_or(GpuError::SurfaceUnsupported)?;
+    Ok(wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width,
+        height,
+        present_mode: presentation_mode.resolve_present_mode(&caps.present_modes),
+        desired_maximum_frame_latency,
+        alpha_mode,
+        view_formats: Vec::new(),
+    })
+}
 
 impl GpuContext {
     /// Configures `surface` and reports wgpu validation/internal/OOM errors to the caller.
-    pub(super) fn configure_surface_checked(
+    fn configure_surface_checked(
         surface: &wgpu::Surface<'_>,
         device: &wgpu::Device,
         config: &wgpu::SurfaceConfiguration,
@@ -30,152 +180,145 @@ impl GpuContext {
             .map_or(Ok(()), |error| Err(format_wgpu_error(error)))
     }
 
-    fn configure_current_surface(&mut self) -> Result<(), String> {
-        if self.device_lost() {
-            self.surface_configured = false;
-            return Err(String::from("device lost"));
+    /// Keep only the most recent physical size. None requests a live size query
+    /// after winit finishes applying a scale-factor change.
+    pub(crate) fn request_surface_resize(&mut self, extent: Option<(u32, u32)>) {
+        if let Some(window) = &mut self.window {
+            window.state.request_resize(extent);
         }
-        if self.surface.is_none() {
-            self.surface_configured = false;
-            return Ok(());
+    }
+
+    /// Occlusion reported by the window system lasts until the next visibility event.
+    pub(crate) fn set_surface_occluded(&mut self, occluded: bool) {
+        if let Some(window) = &mut self.window {
+            window.state.set_occluded(occluded);
         }
-        self.wait_for_previous_present();
-        let Some(surface) = self.surface.as_ref() else {
-            self.surface_configured = false;
-            return Ok(());
+    }
+
+    /// Whether host ticks should proceed without waiting for OS redraws or vsync.
+    pub(crate) fn surface_suspended(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.state.suspended() || window_hidden(window.handle.as_ref()))
+    }
+
+    /// Whether a desktop view or mirror can be presented this frame.
+    pub(crate) fn can_present(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| {
+            window.surface.is_some() && window.state.can_acquire(self.surface_extent_px())
+        })
+    }
+
+    /// Apply resize, hot reload and any due recreation together before planning views.
+    pub(crate) fn prepare_window_surface(&mut self, mode: Option<PresentationModeSetting>) {
+        let old = self.surface_extent_px();
+        let Some(window) = &mut self.window else {
+            return;
         };
-        match Self::configure_surface_checked(surface, &self.device, &self.config) {
-            Ok(()) => {
-                self.surface_configured = true;
-                Ok(())
+        if let Some(mode) = mode {
+            window.presentation_mode = mode;
+        }
+        let resolved = window
+            .presentation_mode
+            .resolve_present_mode(&window.supported_present_modes);
+        let Some((update, extent)) = window.state.update(
+            Instant::now(),
+            old,
+            self.config.present_mode != resolved,
+            window_hidden(window.handle.as_ref()),
+            || {
+                let size = window.handle.surface_size();
+                (size.width, size.height)
+            },
+        ) else {
+            return;
+        };
+        let site = match update {
+            SurfaceUpdate::Recreate => GpuFlightSurfaceReconfigureSite::Recreate,
+            SurfaceUpdate::Configure if extent != old => GpuFlightSurfaceReconfigureSite::Resize,
+            SurfaceUpdate::Configure if self.config.present_mode != resolved => {
+                GpuFlightSurfaceReconfigureSite::PresentMode
+            }
+            SurfaceUpdate::Configure => GpuFlightSurfaceReconfigureSite::Recovery,
+        };
+        self.apply_surface_update(update, site, old, extent);
+    }
+
+    fn apply_surface_update(
+        &mut self,
+        update: SurfaceUpdate,
+        site: GpuFlightSurfaceReconfigureSite,
+        old: (u32, u32),
+        extent: (u32, u32),
+    ) {
+        profiling::scope!("gpu::reconfigure_surface");
+        if self.device_lost() {
+            self.record_surface_reconfigure(
+                site,
+                GpuFlightSurfaceReconfigureOutcome::SkippedDeviceLost,
+                old,
+                extent,
+            );
+            return;
+        }
+        if self.wait_for_previous_present().is_err() || self.device_lost() {
+            // Leave the request pending. The driver's stall policy owns this retry.
+            return;
+        }
+        let Some(window) = &mut self.window else {
+            return;
+        };
+        match window.configure(update, &self.device, &self.config, extent) {
+            Ok(config) => {
+                window.state.configured();
+                let format_changed = config.format != self.config.format;
+                if format_changed {
+                    let features = self.device.features();
+                    self.msaa = GpuMsaa::new(MsaaSupport::discover(
+                        &window.adapter,
+                        config.format,
+                        crate::gpu::main_forward_depth_stencil_format(features),
+                        features,
+                        "GPU (surface recovery)",
+                    ));
+                }
+                self.config = config;
+                if extent != old {
+                    self.depth_attachment = None;
+                    self.depth_extent_px = (0, 0);
+                }
+                if extent != old || format_changed {
+                    self.invalidate_primary_offscreen_targets();
+                }
+                self.record_surface_reconfigure(
+                    site,
+                    GpuFlightSurfaceReconfigureOutcome::Succeeded,
+                    old,
+                    extent,
+                );
+                logger::info!(
+                    "Surface {site} succeeded: old_extent={old:?} extent={extent:?} format={:?} present_mode={:?} alpha_mode={:?}",
+                    self.config.format,
+                    self.config.present_mode,
+                    self.config.alpha_mode,
+                );
             }
             Err(error) => {
-                self.surface_configured = false;
-                Err(error)
+                window.state.retry_recreate(Instant::now());
+                self.record_surface_reconfigure(
+                    site,
+                    GpuFlightSurfaceReconfigureOutcome::Failed(error.to_string()),
+                    old,
+                    extent,
+                );
+                logger::warn!("Surface {site} failed at {extent:?}, deferring recreation: {error}");
             }
         }
     }
 
-    /// Updates the swapchain present mode and reconfigures the surface (hot-reload from settings).
-    ///
-    /// Resolves [`PresentationModeSetting`] against the surface's actual capabilities via
-    /// [`PresentationModeSetting::resolve_present_mode`] so explicit unsupported modes fall back
-    /// before `surface.configure`.
-    /// Early-returns when the resolved mode matches the active configuration, so per-frame calls
-    /// from the runtime are cheap.
-    pub fn set_present_mode(&mut self, mode: PresentationModeSetting) {
-        if self.device_lost() {
-            self.record_surface_reconfigure(
-                GpuFlightSurfaceReconfigureSite::PresentMode,
-                GpuFlightSurfaceReconfigureOutcome::SkippedDeviceLost,
-                self.surface_extent_px(),
-                self.surface_extent_px(),
-            );
-            return;
-        }
-        let resolved = mode.resolve_present_mode(&self.supported_present_modes);
-        if self.config.present_mode == resolved
-            && (self.surface.is_none() || self.surface_configured)
-        {
-            return;
-        }
-        let previous = self.config.present_mode;
-        let old_extent = self.surface_extent_px();
-        self.config.present_mode = resolved;
-        if let Err(error) = self.configure_current_surface() {
-            self.record_surface_reconfigure(
-                GpuFlightSurfaceReconfigureSite::PresentMode,
-                GpuFlightSurfaceReconfigureOutcome::Failed(error.clone()),
-                old_extent,
-                self.surface_extent_px(),
-            );
-            logger::warn!(
-                "Present mode reconfigure failed: {:?} -> {:?} (presentation_mode={:?} extent={}x{} format={:?}): {error}",
-                previous,
-                self.config.present_mode,
-                mode,
-                self.config.width,
-                self.config.height,
-                self.config.format,
-            );
-            return;
-        }
-        self.record_surface_reconfigure(
-            GpuFlightSurfaceReconfigureSite::PresentMode,
-            GpuFlightSurfaceReconfigureOutcome::Succeeded,
-            old_extent,
-            self.surface_extent_px(),
-        );
-        logger::info!(
-            "Present mode set: {:?} -> {:?} (presentation_mode={:?} extent={}x{} format={:?})",
-            previous,
-            self.config.present_mode,
-            mode,
-            self.config.width,
-            self.config.height,
-            self.config.format,
-        );
-    }
-
-    /// Swapchain pixel size `(width, height)`.
+    /// Last successfully configured extent, retained while the window is hidden.
     pub fn surface_extent_px(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
-    }
-
-    /// Reconfigures the swapchain after resize or after [`wgpu::CurrentSurfaceTexture::Lost`] /
-    /// [`wgpu::CurrentSurfaceTexture::Outdated`].
-    pub fn reconfigure(&mut self, width: u32, height: u32) {
-        profiling::scope!("gpu::reconfigure_surface");
-        let old = (self.config.width, self.config.height);
-        if self.device_lost() {
-            self.surface_configured = false;
-            self.record_surface_reconfigure(
-                GpuFlightSurfaceReconfigureSite::Resize,
-                GpuFlightSurfaceReconfigureOutcome::SkippedDeviceLost,
-                old,
-                old,
-            );
-            logger::warn!("Surface reconfigure skipped because the GPU device is lost");
-            return;
-        }
-        self.config.width = width.max(1);
-        self.config.height = height.max(1);
-        self.depth_attachment = None;
-        self.depth_extent_px = (0, 0);
-        self.invalidate_primary_offscreen_targets();
-        if let Err(error) = self.configure_current_surface() {
-            self.record_surface_reconfigure(
-                GpuFlightSurfaceReconfigureSite::Resize,
-                GpuFlightSurfaceReconfigureOutcome::Failed(error.clone()),
-                old,
-                self.surface_extent_px(),
-            );
-            logger::warn!(
-                "Surface reconfigure failed: old_extent={}x{} new_extent={}x{} format={:?} present_mode={:?}: {error}",
-                old.0,
-                old.1,
-                self.config.width,
-                self.config.height,
-                self.config.format,
-                self.config.present_mode,
-            );
-            return;
-        }
-        self.record_surface_reconfigure(
-            GpuFlightSurfaceReconfigureSite::Resize,
-            GpuFlightSurfaceReconfigureOutcome::Succeeded,
-            old,
-            self.surface_extent_px(),
-        );
-        logger::info!(
-            "Surface reconfigured: old_extent={}x{} new_extent={}x{} format={:?} present_mode={:?}",
-            old.0,
-            old.1,
-            self.config.width,
-            self.config.height,
-            self.config.format,
-            self.config.present_mode,
-        );
     }
 
     /// Records a surface reconfiguration event in the GPU flight recorder.
@@ -196,21 +339,9 @@ impl GpuContext {
         });
     }
 
-    /// Whether this context drives a real swapchain surface (vs. headless offscreen primary target).
+    /// A missing surface during recovery does not make a window headless.
     pub fn is_headless(&self) -> bool {
-        self.surface.is_none()
-    }
-
-    /// Live `surface_size` of the window stored inside this context, if windowed.
-    ///
-    /// Re-queries the window each call so callers handling `WindowEvent::ScaleFactorChanged` can
-    /// pick up the new logical size without holding a separate `Arc<dyn Window>`. Returns [`None`] in
-    /// headless mode.
-    pub fn window_surface_size(&self) -> Option<(u32, u32)> {
-        self.window.as_ref().map(|w| {
-            let s = w.surface_size();
-            (s.width, s.height)
-        })
+        self.window.is_none()
     }
 
     /// Swapchain color format from the active surface configuration.
@@ -223,58 +354,69 @@ impl GpuContext {
         self.config.present_mode
     }
 
-    /// Acquires the next frame, reconfiguring once on [`wgpu::CurrentSurfaceTexture::Lost`] or
-    /// [`wgpu::CurrentSurfaceTexture::Outdated`].
-    ///
-    /// Returns [`wgpu::CurrentSurfaceTexture::Lost`] when this context is headless (no surface).
-    /// Uses the stored [`Self::window`] for size queries on recovery so render-path callers do
-    /// not have to thread `&Window` through their signatures.
-    pub fn acquire_with_recovery(
-        &mut self,
-    ) -> Result<wgpu::SurfaceTexture, wgpu::CurrentSurfaceTexture> {
-        if self.device_lost() {
-            return Err(wgpu::CurrentSurfaceTexture::Lost);
-        }
-        let Some(surface) = self.surface.as_ref() else {
-            return Err(wgpu::CurrentSurfaceTexture::Lost);
+    /// Returns true only if a first loss was repaired in place. A second loss
+    /// schedules recreation at a later frame boundary, before render planning.
+    pub(in crate::gpu) fn recover_surface_loss(&mut self) -> bool {
+        let Some(window) = &mut self.window else {
+            return false;
         };
-        if !self.surface_configured {
-            logger::debug!("surface acquire skipped because the surface is not configured");
-            return Err(wgpu::CurrentSurfaceTexture::Validation);
+        if !window.state.lost(Instant::now()) {
+            logger::warn!("Surface still unavailable after configuration, scheduling recreation");
+            return false;
         }
-        self.wait_for_previous_present();
-        let (first_acquire, first_acquire_wait) = timed_surface_get_current_texture(surface);
-        self.record_frame_timing_excluded_wait(first_acquire_wait);
-        match first_acquire {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                logger::info!(
-                    "surface Lost or Outdated -- reconfiguring (current_extent={}x{} present_mode={:?})",
-                    self.config.width,
-                    self.config.height,
-                    self.config.present_mode,
-                );
-                let size = self.window.as_ref().map(|w| w.surface_size());
-                if let Some(s) = size {
-                    self.reconfigure(s.width, s.height);
-                }
-                if !self.surface_configured {
-                    return Err(wgpu::CurrentSurfaceTexture::Validation);
-                }
-                let Some(surface) = self.surface.as_ref() else {
-                    return Err(wgpu::CurrentSurfaceTexture::Lost);
-                };
-                let (second_acquire, second_acquire_wait) =
-                    timed_surface_get_current_texture(surface);
-                self.record_frame_timing_excluded_wait(second_acquire_wait);
-                match second_acquire {
-                    wgpu::CurrentSurfaceTexture::Success(t)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
-                    other => Err(other),
-                }
+        self.prepare_window_surface(None);
+        self.can_present()
+    }
+
+    /// Acquire after the previous present, retrying once for transient loss.
+    /// `Ok(None)` skips a hidden or unconfigured surface. Only actual wgpu
+    /// acquisition errors can reach the validation handler in the present path.
+    pub(in crate::gpu) fn acquire_with_recovery(
+        &mut self,
+    ) -> Result<Option<wgpu::SurfaceTexture>, wgpu::CurrentSurfaceTexture> {
+        if self.device_lost() || self.is_headless() {
+            return Err(wgpu::CurrentSurfaceTexture::Lost);
+        }
+        if !self.can_present() {
+            return Ok(None);
+        }
+        if self.wait_for_previous_present().is_err() {
+            return Err(wgpu::CurrentSurfaceTexture::Timeout);
+        }
+        // Only the first loss can retry here. A second loss schedules a later
+        // recreation even when the in-place configure reported success.
+        loop {
+            if self.device_lost() {
+                return Err(wgpu::CurrentSurfaceTexture::Lost);
             }
-            other => Err(other),
+            let Some(window) = &mut self.window else {
+                return Ok(None);
+            };
+            let Some(surface) = &window.surface else {
+                return Ok(None);
+            };
+            let (texture, wait) = timed_surface_get_current_texture(surface);
+            let result = match texture {
+                wgpu::CurrentSurfaceTexture::Success(texture)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                    window.state.acquired();
+                    Ok(Some(texture))
+                }
+                wgpu::CurrentSurfaceTexture::Occluded => {
+                    window.state.defer_probe(Instant::now());
+                    Err(wgpu::CurrentSurfaceTexture::Occluded)
+                }
+                other => Err(other),
+            };
+            self.record_frame_timing_excluded_wait(wait);
+            match result {
+                Err(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
+                    if !self.recover_surface_loss() {
+                        return Ok(None);
+                    }
+                }
+                other => return other,
+            }
         }
     }
 }
@@ -306,5 +448,61 @@ fn format_wgpu_error(error: wgpu::Error) -> String {
         } => {
             format!("{description} ({source})")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{CompositeAlphaMode, PresentMode, SurfaceCapabilities, TextureFormat};
+
+    #[test]
+    fn replacement_uses_fresh_capabilities_and_preserves_latency() {
+        let mut caps = SurfaceCapabilities {
+            formats: vec![TextureFormat::Rgba8Unorm],
+            present_modes: vec![PresentMode::Mailbox, PresentMode::Fifo],
+            alpha_modes: vec![CompositeAlphaMode::Inherit],
+            ..Default::default()
+        };
+        let previous = TextureFormat::Bgra8UnormSrgb;
+        let config_for = |caps: &SurfaceCapabilities| {
+            window_config(
+                caps,
+                (1920, 1080),
+                Some(previous),
+                PresentationModeSetting::Immediate,
+                3,
+            )
+            .expect("compatible surface")
+        };
+        let changed = config_for(&caps);
+        assert_eq!(changed.format, TextureFormat::Rgba8Unorm);
+        assert_eq!(changed.present_mode, PresentMode::Mailbox);
+        assert_eq!(changed.alpha_mode, CompositeAlphaMode::Inherit);
+        assert_eq!(changed.desired_maximum_frame_latency, 3);
+        caps.formats.push(previous);
+        caps.present_modes.push(PresentMode::Immediate);
+        caps.alpha_modes.push(CompositeAlphaMode::Opaque);
+        let restored = config_for(&caps);
+        assert_eq!(restored.format, previous);
+        assert_eq!(restored.present_mode, PresentMode::Immediate);
+        assert_eq!(restored.alpha_mode, CompositeAlphaMode::Opaque);
+    }
+
+    #[test]
+    fn incomplete_capabilities_never_produce_a_configuration() {
+        let mut caps = SurfaceCapabilities::default();
+        let unsupported = |caps: &SurfaceCapabilities| {
+            matches!(
+                window_config(caps, (1, 1), None, PresentationModeSetting::Immediate, 2),
+                Err(GpuError::SurfaceUnsupported)
+            )
+        };
+        assert!(unsupported(&caps));
+        caps.present_modes.push(PresentMode::Fifo);
+        assert!(unsupported(&caps));
+        caps.formats.push(TextureFormat::Bgra8Unorm);
+        caps.alpha_modes.clear();
+        assert!(unsupported(&caps));
     }
 }

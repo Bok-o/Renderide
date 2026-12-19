@@ -1,7 +1,8 @@
 //! Window, GPU, and OpenXR target creation for the winit driver.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
@@ -31,9 +32,40 @@ const GPU_SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Fully initialized windowed render target.
 pub(super) struct RenderTarget {
     window: Arc<dyn Window>,
+    monitor_refresh: MonitorRefresh,
     gpu: GpuContext,
     output_device: HeadOutputDevice,
     mode: RenderTargetMode,
+}
+
+/// Keep the last valid rate across minimization or a monitor disconnect.
+/// Querying the current video mode can call into the display driver.
+#[derive(Default)]
+struct MonitorRefresh {
+    millihertz: Option<NonZeroU32>,
+    next_check: Option<Instant>,
+    window_moved: bool,
+}
+
+impl MonitorRefresh {
+    fn sample(
+        &mut self,
+        now: Instant,
+        suspended: bool,
+        read: impl FnOnce() -> Option<NonZeroU32>,
+    ) -> Option<NonZeroU32> {
+        // Take one initial sample. While presenting, only sample again after
+        // a possible monitor change. Coalesce movement events during a drag.
+        if self
+            .next_check
+            .is_none_or(|deadline| (suspended || self.window_moved) && now >= deadline)
+        {
+            self.millihertz = read().or(self.millihertz);
+            self.next_check = Some(now + Duration::from_secs(1));
+            self.window_moved = false;
+        }
+        self.millihertz
+    }
 }
 
 /// Device mode for the windowed render target.
@@ -106,6 +138,7 @@ impl RenderTarget {
 
         Ok(Self {
             window,
+            monitor_refresh: MonitorRefresh::default(),
             gpu,
             output_device,
             mode,
@@ -115,6 +148,25 @@ impl RenderTarget {
     /// Main winit window.
     pub(super) fn window(&self) -> &Arc<dyn Window> {
         &self.window
+    }
+
+    /// Moving to another display may change the refresh rate even at the same DPI.
+    pub(super) fn monitor_may_have_changed(&mut self) {
+        self.monitor_refresh.window_moved = true;
+    }
+
+    /// Sample while visible too, since a hidden window can lose its monitor.
+    pub(super) fn monitor_refresh_millihertz(
+        &mut self,
+        now: Instant,
+        suspended: bool,
+    ) -> Option<NonZeroU32> {
+        self.monitor_refresh.sample(now, suspended, || {
+            self.window
+                .current_monitor()?
+                .current_video_mode()?
+                .refresh_rate_millihertz()
+        })
     }
 
     /// Returns whether the main winit window is currently fullscreen.
@@ -153,10 +205,9 @@ impl RenderTarget {
         );
         if self.window.surface_size() != size
             && let Some(actual) = self.window.request_surface_size(size.into())
-            && actual.width > 0
-            && actual.height > 0
         {
-            self.reconfigure_physical_size(actual.width, actual.height);
+            self.gpu
+                .request_surface_resize(Some((actual.width, actual.height)));
         }
     }
 
@@ -199,26 +250,19 @@ impl RenderTarget {
         }
     }
 
-    /// Reconfigures swapchain/depth using explicit physical dimensions.
-    pub(super) fn reconfigure_physical_size(&mut self, width: u32, height: u32) {
-        profiling::scope!("startup::reconfigure_gpu");
-        self.gpu.reconfigure(width, height);
-    }
-
-    /// Reconfigures using the live window size, falling back to cached surface extent.
-    pub(super) fn reconfigure_for_window(&mut self) {
-        profiling::scope!("startup::reconfigure_gpu");
-        let (width, height) = self
-            .gpu
-            .window_surface_size()
-            .unwrap_or_else(|| self.gpu.surface_extent_px());
-        self.gpu.reconfigure(width, height);
-    }
-
     /// Advances graceful target shutdown and returns `true` once resources are quiescent.
     pub(super) fn poll_graceful_shutdown(&mut self, shutdown: &mut GracefulShutdown) -> bool {
         profiling::scope!("app::target_graceful_shutdown");
-        self.gpu.wait_for_previous_present();
+        // Let the event loop enforce its deadline. A failed worker may still own the
+        // Vulkan queue, so don't enter wgpu or the compositor again in that case.
+        match self.gpu.driver_ready() {
+            Ok(()) => {}
+            Err(crate::gpu::driver_thread::DriverWaitError::NotReady) => return false,
+            Err(crate::gpu::driver_thread::DriverWaitError::Failed) => return true,
+        }
+        if self.gpu.present_pending() {
+            return false;
+        }
         match &mut self.mode {
             RenderTargetMode::Desktop => true,
             RenderTargetMode::Openxr { session } => {
@@ -289,7 +333,50 @@ fn poll_openxr_shutdown(
 
 #[cfg(test)]
 mod tests {
-    use super::should_poll_gpu_for_openxr_shutdown;
+    use std::num::NonZeroU32;
+    use std::time::{Duration, Instant};
+
+    use super::{MonitorRefresh, should_poll_gpu_for_openxr_shutdown};
+
+    #[test]
+    fn monitor_refresh_is_cached_and_survives_missing_video_modes() {
+        let mut refresh = MonitorRefresh::default();
+        let start = Instant::now();
+        let rate = NonZeroU32::new(59_940);
+        let new_rate = NonZeroU32::new(144_000);
+        assert_eq!(refresh.sample(start, false, || rate), rate);
+        assert_eq!(
+            refresh.sample(start + Duration::from_millis(10), true, || new_rate),
+            rate
+        );
+        assert_eq!(
+            refresh.sample(start + Duration::from_secs(1), true, || None),
+            rate
+        );
+        assert_eq!(
+            refresh.sample(start + Duration::from_secs(2), true, || new_rate),
+            new_rate
+        );
+    }
+
+    #[test]
+    fn visible_window_only_resamples_after_moving_and_coalesces_drag_events() {
+        let mut refresh = MonitorRefresh::default();
+        let start = Instant::now();
+        let rate = NonZeroU32::new(60_000);
+        let new_rate = NonZeroU32::new(120_000);
+        assert_eq!(refresh.sample(start, false, || rate), rate);
+        let later = start + Duration::from_secs(2);
+        assert_eq!(refresh.sample(later, false, || new_rate), rate);
+        refresh.window_moved = true;
+        assert_eq!(refresh.sample(later, false, || new_rate), new_rate);
+        refresh.window_moved = true;
+        assert_eq!(refresh.sample(later, false, || rate), new_rate);
+        assert_eq!(
+            refresh.sample(later + Duration::from_secs(1), false, || rate),
+            rate
+        );
+    }
 
     #[test]
     fn openxr_shutdown_polls_gpu_while_device_is_healthy() {

@@ -115,8 +115,14 @@ impl AppDriver {
     ) {
         profiling::scope!("tick::present_and_diagnostics");
         super::tick_phase_trace("present_and_diagnostics");
-        let plan = self.compute_presentation_plan(hmd_projection_ended);
-        self.present_plan(plan);
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.gpu().can_present())
+        {
+            let plan = self.compute_presentation_plan(hmd_projection_ended);
+            self.present_plan(plan);
+        }
         if !hmd_projection_ended {
             self.queue_empty_openxr_frame_if_needed(xr_tick);
         }

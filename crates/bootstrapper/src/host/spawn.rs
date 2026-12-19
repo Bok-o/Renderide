@@ -26,9 +26,7 @@ fn finish_spawn(mut cmd: Command, lifetime: &ChildLifetimeGroup) -> std::io::Res
         cmd.get_current_dir()
     );
     lifetime.prepare_command(&mut cmd);
-    let child = cmd.spawn()?;
-    lifetime.register_spawned(&child)?;
-    Ok(child)
+    lifetime.register_spawned(cmd.spawn()?, "Host")
 }
 
 /// The optional config must outlive dotnet startup.
@@ -55,11 +53,11 @@ pub fn spawn_host(
 
         let dotnet = paths::find_dotnet_for_host(&resonite_dir);
         let host_dll: PathBuf = resonite_dir.join(paths::RENDERITE_HOST_DLL);
-        if !host_dll.exists() {
+        if !host_dll.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "Renderite.Host.dll not found at {}. Install Resonite with Renderite.",
+                    "Expected a regular file at {}. Verify the Resonite game files in Steam.",
                     host_dll.display()
                 ),
             ));

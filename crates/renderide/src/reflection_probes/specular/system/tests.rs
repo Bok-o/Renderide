@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::{ReflectionProbeClear, ReflectionProbeState, ReflectionProbeType};
 
 #[test]
 fn closed_space_filter_matches_runtime_cubemap_space() {
@@ -8,7 +9,7 @@ fn closed_space_filter_matches_runtime_cubemap_space() {
     assert!(specular_ibl_key_matches_closed_spaces(
         &SkyboxIblKey::RuntimeCubemap {
             render_space_id: 7,
-            renderable_index: 0,
+            instance_id: 7,
             generation: 1,
             mip_levels: 1,
             storage_v_inverted: true,
@@ -55,36 +56,93 @@ fn mark_dirty_spaces_invalidates_sync_signature() {
 }
 
 #[test]
-fn final_ready_generation_reports_runtime_probe_generation() {
+fn final_ready_generation_requires_the_same_instance_mode_and_generation() {
     let mut system = ReflectionProbeSpecularSystem::new();
-    system.runtime_final_ready_generation.insert(
-        ProbeIdentity {
-            space_id: RenderSpaceId(7),
-            renderable_index: 3,
-        },
-        42,
+    let key = capture_key(3);
+    system.runtime_final_ready_generation.insert(key, 42);
+    assert_eq!(
+        system.runtime_capture_status(key, 42),
+        RuntimeCaptureStatus::Ready
     );
-
-    assert_eq!(system.final_ready_generation(7, 3), Some(42));
-    assert_eq!(system.final_ready_generation(7, 4), None);
+    assert_eq!(
+        system.runtime_capture_status(key, 41),
+        RuntimeCaptureStatus::Missing
+    );
+    assert_eq!(
+        system.runtime_capture_status(capture_key(4), 42),
+        RuntimeCaptureStatus::Missing
+    );
+    let realtime = RuntimeReflectionProbeCaptureKey {
+        realtime: true,
+        ..key
+    };
+    assert_eq!(
+        system.runtime_capture_status(realtime, 42),
+        RuntimeCaptureStatus::Missing
+    );
 }
 
 #[test]
 fn purge_spaces_removes_final_ready_generations() {
     let mut system = ReflectionProbeSpecularSystem::new();
-    system.runtime_final_ready_generation.insert(
-        ProbeIdentity {
-            space_id: RenderSpaceId(7),
-            renderable_index: 3,
-        },
-        42,
-    );
+    let key = capture_key(3);
+    system.runtime_final_ready_generation.insert(key, 42);
     let mut spaces = HashSet::new();
     spaces.insert(RenderSpaceId(7));
 
     system.purge_render_space_resources(&spaces);
 
-    assert_eq!(system.final_ready_generation(7, 3), None);
+    assert_eq!(
+        system.runtime_capture_status(key, 42),
+        RuntimeCaptureStatus::Missing
+    );
+}
+
+#[test]
+fn swap_move_preserves_only_the_surviving_generation_and_solid_color_cancels_it() {
+    let mut system = ReflectionProbeSpecularSystem::new();
+    let removed = capture_key(3);
+    let moved = capture_key(4);
+    system.runtime_final_ready_generation.insert(removed, 41);
+    system.runtime_final_ready_generation.insert(moved, 42);
+    let mut probe = ReflectionProbeEntry {
+        instance_id: moved.instance_id,
+        renderable_index: 0,
+        transform_id: 1,
+        state: ReflectionProbeState {
+            r#type: ReflectionProbeType::OnChanges,
+            intensity: 1.0,
+            ..Default::default()
+        },
+    };
+    let mut cache = CachedSpace::default();
+    let identity = cache.summary.note_probe(moved.space_id, &probe);
+    cache.summary.active_identities.insert(identity);
+    let mut collected = CollectedProbeResources::default();
+    collected.extend_cached(&cache);
+    system.retain_active_sources(&collected);
+    assert_eq!(
+        system.runtime_capture_status(removed, 41),
+        RuntimeCaptureStatus::Missing
+    );
+    assert_eq!(
+        system.runtime_capture_status(moved, 42),
+        RuntimeCaptureStatus::Ready
+    );
+
+    probe.state.clear_flags = ReflectionProbeClear::Color;
+    probe.state.flags = 1;
+    let mut cache = CachedSpace::default();
+    let solid = cache.summary.note_probe(moved.space_id, &probe);
+    assert_ne!(identity, solid);
+    cache.summary.active_identities.insert(solid);
+    let mut collected = CollectedProbeResources::default();
+    collected.extend_cached(&cache);
+    system.retain_active_sources(&collected);
+    assert_eq!(
+        system.runtime_capture_status(moved, 42),
+        RuntimeCaptureStatus::Missing
+    );
 }
 
 #[test]
@@ -157,15 +215,14 @@ fn sync_signature_tracks_selection_inputs() {
 
 #[test]
 fn collected_resources_extend_cached_preserves_cached_probe_sets() {
+    let capture_key = capture_key(9);
     let identity = ProbeIdentity {
-        space_id: RenderSpaceId(3),
+        space_id: capture_key.space_id,
         renderable_index: 9,
+        instance_id: 9,
+        capture_key: Some(capture_key),
     };
-    let key = runtime_key(RenderSpaceId(3), 9);
-    let capture_key = RuntimeReflectionProbeCaptureKey {
-        space_id: RenderSpaceId(3),
-        renderable_index: 9,
-    };
+    let key = runtime_key(capture_key.space_id, 9);
     let cache = CachedSpace {
         summary: CachedSpaceSummary {
             active_keys: std::iter::once(key.clone()).collect(),
@@ -202,6 +259,8 @@ fn ready_summary(
         identity: ProbeIdentity {
             space_id,
             renderable_index,
+            instance_id: renderable_index as u64,
+            capture_key: None,
         },
         key: runtime_key(space_id, renderable_index),
         mip_levels,
@@ -209,10 +268,18 @@ fn ready_summary(
     }
 }
 
+fn capture_key(instance_id: u64) -> RuntimeReflectionProbeCaptureKey {
+    RuntimeReflectionProbeCaptureKey {
+        space_id: RenderSpaceId(7),
+        instance_id,
+        realtime: false,
+    }
+}
+
 fn runtime_key(space_id: RenderSpaceId, renderable_index: i32) -> SkyboxIblKey {
     SkyboxIblKey::RuntimeCubemap {
         render_space_id: space_id.0,
-        renderable_index,
+        instance_id: renderable_index as u64,
         generation: 1,
         mip_levels: 1,
         storage_v_inverted: true,

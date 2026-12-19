@@ -21,6 +21,30 @@ fn cubemap_source_key_invalidates_on_storage_orientation() {
 }
 
 #[test]
+fn retired_generations_release_only_the_obsolete_runtime_projection() {
+    let mut system = ReflectionProbeSh2System::new();
+    let source = |generation| Sh2SourceKey::RuntimeCubemap {
+        render_space_id: 7,
+        instance_id: 3,
+        generation,
+        size: 128,
+        sample_size: DEFAULT_SAMPLE_SIZE,
+    };
+    let uploaded = cubemap_key(7, 1, 1);
+    for key in [source(1), source(2), uploaded.clone()] {
+        system.completed.insert(key.clone(), RenderSH2::default());
+        system.touched_this_pass.insert(key);
+    }
+    system.failed.insert(source(3));
+    system.purge_runtime_generations(&[1, 3].into_iter().collect());
+    assert!(!system.completed.contains_key(&source(1)));
+    assert!(!system.touched_this_pass.contains(&source(1)));
+    assert!(system.failed.is_empty());
+    assert!(system.completed.contains_key(&source(2)));
+    assert!(system.completed.contains_key(&uploaded));
+}
+
+#[test]
 fn completed_cache_prune_retains_touched_sources_when_over_budget() {
     let mut system = ReflectionProbeSh2System::new();
     let retained = cubemap_key(99, 1, 1);

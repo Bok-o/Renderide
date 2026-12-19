@@ -4,12 +4,15 @@ use thiserror::Error;
 
 use super::wgsl_reflect::ReflectError;
 
-/// Failure to load packaged WGSL, reflect bind layouts, or validate the per-draw contract.
+/// Failure to load packaged WGSL, reflect bind layouts, or build a material pipeline.
 #[derive(Debug, Error)]
 pub enum PipelineBuildError {
     /// Naga parse/validate or bind layout rules failed for the shader source.
     #[error(transparent)]
     Reflect(#[from] ReflectError),
+    /// The device rejected a shader, pipeline, layout or material bind group.
+    #[error("material GPU resource creation failed: {0}")]
+    Gpu(#[source] wgpu::Error),
     /// No runtime shader package WGSL payload for `stem`.
     #[error("shader package WGSL missing for composed stem `{0}` (run build with shaders/)")]
     MissingEmbeddedShader(String),
@@ -27,4 +30,31 @@ pub enum PipelineBuildError {
         /// Material stem label used in pipeline creation.
         label: String,
     },
+}
+
+/// wgpu reports Metal shader linkage failures as internal errors. Check both
+/// scopes before caching a handle, leaving OOM to the device health handler.
+pub(super) struct MaterialErrorScopes {
+    validation: wgpu::ErrorScopeGuard,
+    internal: wgpu::ErrorScopeGuard,
+}
+
+impl MaterialErrorScopes {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        Self {
+            validation,
+            internal,
+        }
+    }
+
+    pub(super) fn check(self) -> Result<(), PipelineBuildError> {
+        let validation = pollster::block_on(self.validation.pop());
+        let internal = pollster::block_on(self.internal.pop());
+        match validation.or(internal) {
+            Some(error) => Err(PipelineBuildError::Gpu(error)),
+            None => Ok(()),
+        }
+    }
 }

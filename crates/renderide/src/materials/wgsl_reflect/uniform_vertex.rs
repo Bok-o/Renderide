@@ -139,6 +139,11 @@ fn uniform_member_kind(
                 ReflectedUniformScalarKind::Unsupported
             }
         }
+        TypeInner::Matrix {
+            columns: VectorSize::Quad,
+            rows: VectorSize::Quad,
+            scalar: naga::Scalar::F32,
+        } => ReflectedUniformScalarKind::Mat4x4,
         _ => ReflectedUniformScalarKind::Unsupported,
     }
 }

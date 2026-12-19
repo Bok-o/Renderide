@@ -44,6 +44,21 @@ enum UpdateDialogAction {
     SkipRelease,
 }
 
+/// Keep automated and headless launches non-interactive on failure.
+pub fn show_launch_error(error: &bootstrapper::BootstrapError, log_path: &std::path::Path) {
+    if std::env::var_os("CI").is_some()
+        || std::env::var_os(bootstrapper::vr_prompt::ENV_SKIP_VR_DIALOG).is_some()
+        || !bootstrapper::vr_prompt::linux_graphical_session_available()
+    {
+        return;
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_title("Renderide launch failed")
+        .set_description(format!("{error}\n\nLauncher log\n{}", log_path.display()))
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
+
 /// Shows the photosensitivity warning and returns whether the user asked to suppress it.
 pub fn prompt_photosensitivity_warning() -> PhotosensitivityWarningChoice {
     logger::info!("Showing photosensitivity warning dialog.");

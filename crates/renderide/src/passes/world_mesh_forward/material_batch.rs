@@ -4,8 +4,10 @@
 //! Backend frame planning builds [`PipelineVariantKey`] once per batch so raster recording cannot
 //! drift on MSAA, front-face, blend, render-state, or shader permutations.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use hashbrown::HashSet;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::cpu_parallelism::{
@@ -14,7 +16,6 @@ use crate::cpu_parallelism::{
 };
 use crate::frame_upload_batch::GraphUploadSink;
 use crate::graph_inputs::OffscreenWriteTarget;
-use crate::log_throttle::LogThrottle;
 use crate::materials::ShaderPermutation;
 use crate::materials::embedded::{EmbeddedMaterialBindError, MaterialBindCacheKey};
 use crate::materials::{
@@ -34,8 +35,13 @@ const MATERIAL_BATCH_PARALLEL_CHUNK_RUNS: usize = RELEVANCE_PACKET_MIN_ITEMS;
 /// Material boundary run count required before packet resolution uses Rayon.
 const MATERIAL_BATCH_PARALLEL_MIN_RUNS: usize = MATERIAL_BATCH_PARALLEL_CHUNK_RUNS * 2;
 
-/// Throttles repeated embedded-bind failures so a single bad material cannot flood logs.
-static EMBEDDED_MATERIAL_BIND_FAILURE_LOG: LogThrottle = LogThrottle::new();
+static MISSING_REGISTRY_LOG: LazyLock<Mutex<HashSet<RasterPipelineKind>>> =
+    LazyLock::new(Mutex::default);
+
+/// A material's slot and renderer property blocks can override its texture bindings.
+type BindFailureKey = (RasterPipelineKind, i32, Option<i32>, Option<i32>);
+static EMBEDDED_MATERIAL_BIND_FAILURE_LOG: LazyLock<Mutex<HashSet<BindFailureKey>>> =
+    LazyLock::new(Mutex::default);
 
 /// Inclusive `(first_draw_idx, last_draw_idx)` span over the sorted world-mesh draw list
 /// identifying one contiguous material batch run.
@@ -322,6 +328,10 @@ impl<'a> MaterialDrawResolver<'a> {
         let item = &draws[first];
         let mut pipeline_key =
             PipelineVariantKey::for_draw_item(item, self.pass_desc, self.shader_perm);
+        pipeline_key.shader_specialization = WorldMeshDrawItem::batch_shader_specialization(
+            &draws[first..=last],
+            self.registry.is_some_and(MaterialRegistry::is_headless),
+        );
         if self.front_face_flip {
             pipeline_key.front_face = pipeline_key.front_face.flipped();
         }
@@ -359,15 +369,31 @@ impl<'a> MaterialDrawResolver<'a> {
         item: &WorldMeshDrawItem,
         pipeline_key: PipelineVariantKey,
     ) -> Option<(MaterialPipelineResolution, MaterialGroup1Binding)> {
-        let resolution =
-            self.resolve_pipeline_resolution(&item.batch_key.pipeline, pipeline_key)?;
+        let kind = &item.batch_key.pipeline;
+        let Some(registry) = self.registry else {
+            if MISSING_REGISTRY_LOG.lock().insert(kind.clone()) {
+                logger::warn!(
+                    "WorldMeshForward: missing registry for {kind:?} (shader_asset_id={}), skipping batch",
+                    pipeline_key.shader_asset_id
+                );
+            }
+            return None;
+        };
+        let desc = pipeline_key.pass_desc();
+        let variant = pipeline_key.variant_spec();
+        let resolution = registry.pipeline_for_resolved_kind(
+            pipeline_key.shader_asset_id,
+            kind,
+            &desc,
+            variant,
+        )?;
         match &resolution.kind {
             RasterPipelineKind::Null => Some((resolution, MaterialGroup1Binding::Empty)),
             RasterPipelineKind::EmbeddedStem(stem) => {
                 match self.resolve_embedded_group1_binding(item, stem.as_ref()) {
                     Ok(group1_binding) => Some((resolution, group1_binding)),
                     Err(error) => {
-                        let fallback = self.resolve_null_fallback_pipeline(pipeline_key);
+                        let fallback = registry.null_pipeline_for_variant(&desc, variant);
                         self.log_embedded_bind_failure(
                             item,
                             stem.as_ref(),
@@ -379,72 +405,6 @@ impl<'a> MaterialDrawResolver<'a> {
                         })
                     }
                 }
-            }
-        }
-    }
-
-    /// Resolves the material pipeline set and concrete raster kind for one batch.
-    fn resolve_pipeline_resolution(
-        &self,
-        pipeline_kind: &RasterPipelineKind,
-        pipeline_key: PipelineVariantKey,
-    ) -> Option<MaterialPipelineResolution> {
-        let registry = self.registry?;
-
-        let pass_desc = pipeline_key.pass_desc();
-        let resolution = registry.pipeline_for_resolved_kind(
-            pipeline_key.shader_asset_id,
-            pipeline_kind,
-            &pass_desc,
-            pipeline_key.variant_spec(),
-        );
-
-        match resolution {
-            Some(resolution) if !resolution.pipelines.is_empty() => Some(resolution),
-            Some(resolution) => {
-                logger::trace!(
-                    "WorldMeshForward: empty pipeline for shader {:?} requested_kind {:?} resolved_kind {:?}, skipping batch",
-                    pipeline_key.shader_asset_id,
-                    pipeline_kind,
-                    resolution.kind
-                );
-                None
-            }
-            None => {
-                logger::trace!(
-                    "WorldMeshForward: no pipeline for shader {:?} kind {:?}, skipping batch",
-                    pipeline_key.shader_asset_id,
-                    pipeline_kind
-                );
-                None
-            }
-        }
-    }
-
-    /// Resolves a ready Null fallback pipeline for a batch.
-    fn resolve_null_fallback_pipeline(
-        &self,
-        pipeline_key: PipelineVariantKey,
-    ) -> Option<MaterialPipelineResolution> {
-        let registry = self.registry?;
-        let pass_desc = pipeline_key.pass_desc();
-        let resolution =
-            registry.null_pipeline_for_variant(&pass_desc, pipeline_key.variant_spec());
-        match resolution {
-            Some(resolution) if !resolution.pipelines.is_empty() => Some(resolution),
-            Some(_) => {
-                logger::trace!(
-                    "WorldMeshForward: empty Null fallback pipeline for shader {:?}, skipping batch",
-                    pipeline_key.shader_asset_id
-                );
-                None
-            }
-            None => {
-                logger::trace!(
-                    "WorldMeshForward: Null fallback pipeline unavailable for shader {:?}, skipping batch",
-                    pipeline_key.shader_asset_id
-                );
-                None
             }
         }
     }
@@ -507,7 +467,7 @@ impl<'a> MaterialDrawResolver<'a> {
         }
     }
 
-    /// Emits a throttled diagnostic for embedded bind failures and the selected fallback action.
+    /// Reports the first failed bind for this material and its selected fallback action.
     fn log_embedded_bind_failure(
         &self,
         item: &WorldMeshDrawItem,
@@ -515,24 +475,28 @@ impl<'a> MaterialDrawResolver<'a> {
         error: &EmbeddedMaterialBindError,
         fallback_ready: bool,
     ) {
-        let Some(occurrence) = EMBEDDED_MATERIAL_BIND_FAILURE_LOG.should_log(8, 128) else {
+        if !EMBEDDED_MATERIAL_BIND_FAILURE_LOG.lock().insert((
+            item.batch_key.pipeline.clone(),
+            item.lookup_ids.material_asset_id,
+            item.lookup_ids.mesh_property_block_slot0,
+            item.lookup_ids.mesh_renderer_property_block_id,
+        )) {
             return;
-        };
+        }
         let action = if fallback_ready {
             "using Null fallback"
         } else {
-            "skipping batch until fallback is ready"
+            "skipping batch because Null is unavailable"
         };
         logger::warn!(
             "WorldMeshForward: embedded material bind group failed \
              (shader_asset_id={}, material_asset_id={}, slot_property_block={:?}, \
-             renderer_property_block={:?}, stem={}, occurrence={}); {}: {}",
+             renderer_property_block={:?}, stem={}); {}: {}",
             item.batch_key.shader_asset_id,
             item.lookup_ids.material_asset_id,
             item.lookup_ids.mesh_property_block_slot0,
             item.lookup_ids.mesh_renderer_property_block_id,
             stem,
-            occurrence,
             action,
             error
         );
@@ -591,6 +555,49 @@ mod tests {
         }
     }
 
+    fn draw_item() -> WorldMeshDrawItem {
+        dummy_world_mesh_draw_item(DummyDrawItemSpec {
+            material_asset_id: 42,
+            property_block: None,
+            skinned: false,
+            sorting_order: 0,
+            mesh_asset_id: 7,
+            node_id: 1,
+            slot_index: 0,
+            collect_order: 0,
+            alpha_blended: false,
+        })
+    }
+
+    #[test]
+    fn headless_specialization_checks_all_instances_for_local_and_fallback_probes() {
+        let mut item = draw_item();
+        item.batch_key.pipeline = embedded_pipeline("pbsmetallic_default");
+        let normal = item.batch_key.shader_specialization;
+        let mut batch = [item.clone(), item];
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch, false),
+            normal
+        );
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch, true),
+            normal.without_reflection_probes()
+        );
+        for slot in 0..batch[1].reflection_probes.atlas_indices.len() {
+            batch[1].reflection_probes.atlas_indices[slot] = 1;
+            assert_eq!(
+                WorldMeshDrawItem::batch_shader_specialization(&batch, true),
+                normal
+            );
+            batch[1].reflection_probes.atlas_indices[slot] = 0;
+        }
+        batch[0].batch_key.uses_render_buffer_billboard = true;
+        assert_eq!(
+            WorldMeshDrawItem::batch_shader_specialization(&batch[..1], true),
+            normal
+        );
+    }
+
     fn key_for() -> PipelineVariantKey {
         PipelineVariantKey::new(PipelineVariantKeyInput {
             pass_desc: base_desc(),
@@ -619,17 +626,7 @@ mod tests {
 
     #[test]
     fn pipeline_key_preserves_grab_pass_sample_count() {
-        let mut item = dummy_world_mesh_draw_item(DummyDrawItemSpec {
-            material_asset_id: 42,
-            property_block: None,
-            skinned: false,
-            sorting_order: 0,
-            mesh_asset_id: 7,
-            node_id: 1,
-            slot_index: 0,
-            collect_order: 0,
-            alpha_blended: false,
-        });
+        let mut item = draw_item();
         item.batch_key.shader_asset_id = 42;
         item.batch_key.blend_mode = MaterialBlendMode::Opaque;
         item.batch_key.front_face = RasterFrontFace::CounterClockwise;

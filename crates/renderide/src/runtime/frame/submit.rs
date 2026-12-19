@@ -43,7 +43,10 @@ impl RendererRuntime {
         let mut data = data;
         self.tick_state
             .submit_completion_work
-            .queue_texture_readbacks(std::mem::take(&mut data.readback_tasks));
+            .queue_texture_readbacks(
+                self.backend.render_texture_pool(),
+                std::mem::take(&mut data.readback_tasks),
+            );
         self.process_frame_submit(data, received_at);
     }
 

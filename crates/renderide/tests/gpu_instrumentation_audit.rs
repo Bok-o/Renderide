@@ -29,6 +29,7 @@ const PASS_CONSTRUCTORS: &[&str] = &[".begin_render_pass(", ".begin_compute_pass
 const DRIVER_SUBMIT_HELPERS: &[&str] = &[
     ".submit_frame_batch(",
     ".submit_frame_batch_with_callbacks(",
+    ".submit_frame_batch_with_retained_resources(",
     ".submit_frame_batch_untracked(",
 ];
 
@@ -38,9 +39,6 @@ const DIRECT_QUEUE_SUBMIT_FILES: &[&str] = &[
     // Mesh upload staging flushes are queue-gated asset work outside primary frame submission.
     "src/backend/asset_transfers/integrator/drain.rs",
     "src/gpu/driver_thread/worker.rs",
-    "src/runtime/offscreen_tasks/camera.rs",
-    "src/runtime/offscreen_tasks/camera/alpha_coverage.rs",
-    "src/runtime/offscreen_tasks/camera/camera360.rs",
     "src/runtime/offscreen_tasks/reflection_probe/readback.rs",
 ];
 

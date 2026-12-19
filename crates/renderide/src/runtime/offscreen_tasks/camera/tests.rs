@@ -4,10 +4,96 @@ use glam::{IVec2, Vec3};
 
 use crate::scene::{RenderSpaceId, SceneCoordinator};
 
-use super::super::cube_capture::{CubeCaptureBasisMode, CubeCaptureFace};
+use super::super::cube_capture::{CubeCaptureBasisMode, CubeCaptureExtent, CubeCaptureFace};
 use super::super::readback::LinearTextureReadbackPlan;
+use super::super::{CaptureBudget, MAX_CAPTURE_RESULT_BYTES};
 use super::result_write::{output_byte_count, pack_rgba8_to_host_buffer};
 use super::*;
+
+#[test]
+fn readback_waits_for_the_busy_driver_to_submit_both_graph_and_copy() {
+    use crate::gpu::GpuQueueAccessGate;
+    use crate::gpu::driver_thread::{DriverSubmitKind, DriverThread, SubmitBatch};
+
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let gate = GpuQueueAccessGate::new();
+    let driver = DriverThread::new(
+        Arc::new(queue),
+        gate.clone(),
+        Default::default(),
+        Default::default(),
+    )
+    .expect("spawn driver");
+    let enqueue = |submit_kind| {
+        let encoder = device.create_command_encoder(&Default::default());
+        driver
+            .submit(SubmitBatch {
+                submit_kind,
+                command_buffers: vec![encoder.finish()],
+                retained_resources: GpuRetainedResources::new(),
+                surface_texture: None,
+                on_submitted_work_done: Vec::new(),
+                frame_timing: None,
+                frame_bracket_readback: None,
+                wait: None,
+                xr_finalize: None,
+                frame_seq: 0,
+            })
+            .expect("accepted batch")
+    };
+    // Hold the same gate as an upload so neither submission can race ahead of the test.
+    let busy = gate.lock();
+    let graph = enqueue(DriverSubmitKind::PrimaryRender);
+    let copy = enqueue(DriverSubmitKind::BackgroundGpuWork);
+    assert!(!driver.is_submit_done(graph));
+    assert!(!driver.is_submit_done(copy));
+    await_readback_submit(
+        Some(copy),
+        |token| driver.is_submit_done(token),
+        || {
+            drop(busy);
+            driver.flush()
+        },
+    )
+    .expect("copy submitted during flush");
+    assert!(driver.is_submit_done(graph));
+    assert!(driver.is_submit_done(copy));
+    await_readback_submit(
+        Some(copy),
+        |token| driver.is_submit_done(token),
+        || panic!("completed copy should not wait on later batches"),
+    )
+    .expect("copy already submitted");
+}
+
+#[test]
+fn readback_rejects_missing_and_incomplete_submissions_before_mapping() {
+    let rejected = await_readback_submit(
+        None,
+        |_| panic!("no token was issued"),
+        || panic!("a flush cannot recover a rejected submission"),
+    );
+    assert!(matches!(rejected, Err(CameraReadbackError::SubmitRejected)));
+
+    let copy = SubmitToken::new(2);
+    let pending = await_readback_submit(Some(copy), |_| false, || Ok(()));
+    assert!(matches!(
+        pending,
+        Err(CameraReadbackError::Driver(DriverWaitError::NotReady))
+    ));
+    for error in [DriverWaitError::NotReady, DriverWaitError::Failed] {
+        let failed = await_readback_submit(Some(copy), |_| false, || Err(error));
+        assert!(matches!(failed, Err(CameraReadbackError::Driver(e)) if e == error));
+    }
+}
+
+#[test]
+fn map_timeout_is_a_camera_task_failure() {
+    assert!(matches!(
+        CameraReadbackError::from(AwaitBufferMapError::Timeout),
+        CameraReadbackError::ReadbackTimeout
+    ));
+}
 
 #[test]
 fn camera_render_tasks_use_master_msaa_policy() {
@@ -40,6 +126,92 @@ fn camera360_requests_use_fov_threshold() {
     ));
     assert!(camera360::camera_render_parameters_request_camera360(
         &camera360_full
+    ));
+}
+
+#[test]
+fn camera_rejects_oversized_results_even_with_a_large_enough_descriptor() {
+    let limits = camera_test_limits(16_384, u64::MAX);
+    let mut parameters = CameraRenderParameters {
+        resolution: IVec2::new(16_384, 8192),
+        texture_format: TextureFormat::RGBA32,
+        fov: 360.0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plan_camera_output(&parameters, 512 * 1024 * 1024, &limits),
+        Err(CameraReadbackError::ResultTooLarge { .. })
+    ));
+    parameters.resolution = IVec2::new(16, 16);
+    parameters.fov = 90.0;
+    assert!(matches!(
+        plan_camera_output(&parameters, MAX_CAPTURE_RESULT_BYTES + 1, &limits),
+        Err(CameraReadbackError::ResultTooLarge { .. })
+    ));
+    assert!(plan_camera_output(&parameters, MAX_CAPTURE_RESULT_BYTES, &limits).is_ok());
+    assert!(matches!(
+        plan_camera_output(&parameters, 1023, &limits),
+        Err(CameraReadbackError::ResultDescriptorTooSmall { required: 1024, .. })
+    ));
+}
+
+fn camera_test_limits(max_dimension: u32, max_buffer_size: u64) -> GpuLimits {
+    GpuLimits::synthetic_for_tests(
+        wgpu::Limits {
+            max_texture_dimension_2d: max_dimension,
+            max_buffer_size,
+            ..Default::default()
+        },
+        wgpu::Features::empty(),
+        Default::default(),
+    )
+}
+
+#[test]
+fn camera360_budget_includes_all_faces_and_projection_even_for_rgb24() {
+    let limits = camera_test_limits(16_384, u64::MAX);
+    for (width, height, fits) in [(4096, 2048, true), (8192, 4096, false)] {
+        let parameters = CameraRenderParameters {
+            resolution: IVec2::new(width, height),
+            texture_format: TextureFormat::RGB24,
+            fov: 360.0,
+            ..Default::default()
+        };
+        let output = plan_camera_output(&parameters, width * height * 3, &limits).unwrap();
+        let face = camera360::camera360_face_size_for_extent(output.extent).unwrap();
+        let cube = CubeCaptureExtent::new(face, 1);
+        assert_eq!(
+            CaptureBudget::standard(output.allocation_bytes)
+                .check(cube.target_bytes(CAMERA_TASK_COLOR_FORMAT))
+                .is_ok(),
+            fits
+        );
+    }
+}
+
+#[test]
+fn camera_plan_rejects_device_and_aggregate_limits_before_allocating() {
+    let mut parameters = CameraRenderParameters {
+        resolution: IVec2::new(65, 1),
+        texture_format: TextureFormat::RGBA32,
+        ..Default::default()
+    };
+    assert!(matches!(
+        plan_camera_output(&parameters, 260, &camera_test_limits(64, u64::MAX)),
+        Err(CameraReadbackError::ExtentExceedsLimit { .. })
+    ));
+    assert!(matches!(
+        plan_camera_output(&parameters, 260, &camera_test_limits(65, 511)),
+        Err(CameraReadbackError::ReadbackBufferTooLarge { size: 512, .. })
+    ));
+    parameters.resolution = IVec2::new(8192, 8192);
+    assert!(matches!(
+        plan_camera_output(
+            &parameters,
+            MAX_CAPTURE_RESULT_BYTES,
+            &camera_test_limits(8192, u64::MAX)
+        ),
+        Err(CameraReadbackError::Budget(_))
     ));
 }
 

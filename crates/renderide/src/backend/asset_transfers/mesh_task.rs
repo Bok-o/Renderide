@@ -9,6 +9,7 @@ use crate::assets::mesh::{
 };
 use crate::gpu::{GpuLimits, GpuMappedBufferHealth};
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
+use crate::log_throttle::LogThrottle;
 use crate::shared::{MeshUploadData, MeshUploadResult, RendererCommand};
 
 use super::AssetTransferQueue;
@@ -18,6 +19,7 @@ use super::reliable_ack::send_background_reliable;
 
 const MESH_PREPARE_BACKGROUND_MIN_BYTES: usize = 32 * 1024;
 const MESH_PREPARE_BACKGROUND_MIN_VERTICES: i32 = 512;
+static MESH_UPLOAD_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 /// GPU handles needed by a mesh upload task.
 pub(super) struct MeshTaskGpu<'a> {
@@ -62,7 +64,9 @@ pub(super) fn complete_failed_mesh_upload(
     reason: &'static str,
     ipc: &mut Option<&mut DualQueueIpc>,
 ) -> MeshUploadResult {
-    logger::warn!("mesh {asset_id}: upload failed: {reason}");
+    if let Some(occurrence) = MESH_UPLOAD_FAILURE_LOG.should_log(4, 128) {
+        logger::warn!("mesh {asset_id}: upload failed: {reason} occurrence={occurrence}");
+    }
     let result = MeshUploadResult {
         asset_id,
         instance_changed: false,
@@ -171,9 +175,12 @@ impl MeshUploadTask {
             complete_empty_mesh_upload(queue, &self.data, Some(gpu.device.as_ref()), ipc);
             return StepResult::Done;
         }
-        let Some(layout) = self.resolve_layout(queue) else {
-            complete_failed_mesh_upload(asset_id, "invalid layout or buffer descriptor", ipc);
-            return StepResult::Done;
+        let layout = match self.resolve_layout(queue) {
+            Ok(layout) => layout,
+            Err(reason) => {
+                complete_failed_mesh_upload(asset_id, reason, ipc);
+                return StepResult::Done;
+            }
         };
 
         let data = self.data.clone();
@@ -268,27 +275,34 @@ impl MeshUploadTask {
         }
     }
 
-    /// Resolves and caches the mesh buffer layout for the upload.
-    fn resolve_layout(&self, queue: &mut AssetTransferQueue) -> Option<MeshBufferLayout> {
+    /// Checks the entire packed host payload before either derived-stream preparation path.
+    fn resolve_layout(
+        &self,
+        queue: &mut AssetTransferQueue,
+    ) -> Result<MeshBufferLayout, &'static str> {
         profiling::scope!("asset::mesh_layout");
         let asset_id = self.data.asset_id;
         let input_fp = mesh_upload_input_fingerprint(&self.data);
-        if let Some(l) = queue
+        let cached = queue
             .pools
             .mesh_pool
-            .get_cached_mesh_layout(asset_id, input_fp)
-        {
-            return Some(l);
+            .get_cached_mesh_layout(asset_id, input_fp);
+        let layout = cached
+            .or_else(|| compute_and_validate_mesh_layout(&self.data))
+            .ok_or("invalid layout or buffer descriptor")?;
+
+        // Payload length is independent of the layout fingerprint. The contiguous layout
+        // includes the interleaved attributes, indices, skinning data and blendshape frames.
+        if layout.total_buffer_length > self.data.buffer.length.max(0) as usize {
+            return Err("payload shorter than the declared mesh layout");
         }
-        let Some(l) = compute_and_validate_mesh_layout(&self.data) else {
-            logger::error!("mesh {asset_id}: invalid mesh layout or buffer descriptor");
-            return None;
-        };
-        queue
-            .pools
-            .mesh_pool
-            .set_cached_mesh_layout(asset_id, input_fp, l);
-        Some(l)
+        if cached.is_none() {
+            queue
+                .pools
+                .mesh_pool
+                .set_cached_mesh_layout(asset_id, input_fp, layout);
+        }
+        Ok(layout)
     }
 
     /// Copies the shared-memory mesh payload into an owned slice for background upload.
@@ -298,18 +312,7 @@ impl MeshUploadTask {
         raw_len: usize,
     ) -> Option<Arc<[u8]>> {
         profiling::scope!("asset::mesh_shared_memory_read");
-        let asset_id = data.asset_id;
-        shm.with_read_bytes(&data.buffer, |raw| {
-            if raw.len() < raw_len {
-                logger::error!(
-                    "mesh {asset_id}: raw too short (need {}, got {})",
-                    raw_len,
-                    raw.len()
-                );
-                return None;
-            }
-            Some(Arc::from(&raw[..raw_len]))
-        })
+        shm.with_read_bytes(&data.buffer, |raw| raw.get(..raw_len).map(Arc::from))
     }
 
     /// Uploads captured mesh data on the renderer's cooperative GPU integration path.
@@ -474,6 +477,11 @@ fn spawn_prepare_derived_streams(
 #[cfg(test)]
 mod tests {
     use crate::shared::buffer::SharedMemoryBufferDescriptor;
+    use crate::shared::{
+        BlendshapeBufferDescriptor, BlendshapeDataFlags, IndexBufferFormat,
+        SubmeshBufferDescriptor, VertexAttributeDescriptor, VertexAttributeFormat,
+        VertexAttributeType,
+    };
 
     use super::*;
 
@@ -497,6 +505,108 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    fn position_upload(vertex_count: i32, length: i32) -> MeshUploadData {
+        MeshUploadData {
+            vertex_count,
+            vertex_attributes: vec![VertexAttributeDescriptor {
+                attribute: VertexAttributeType::Position,
+                format: VertexAttributeFormat::Float32,
+                dimensions: 3,
+            }],
+            buffer: SharedMemoryBufferDescriptor {
+                length,
+                ..Default::default()
+            },
+            ..upload(46)
+        }
+    }
+
+    #[test]
+    fn short_position_payload_fails_before_inline_or_worker_preparation() {
+        let mut queue = AssetTransferQueue::new();
+        for count in [3, MESH_PREPARE_BACKGROUND_MIN_VERTICES] {
+            let task = MeshUploadTask::new(position_upload(count, 12), 1);
+            assert!(task.resolve_layout(&mut queue).is_err());
+        }
+    }
+
+    #[test]
+    fn overflowing_mesh_metadata_fails_layout_resolution() {
+        let mut queue = AssetTransferQueue::new();
+        let mut data = position_upload(3, 39);
+        data.vertex_attributes[0].dimensions = i32::MAX;
+        assert!(
+            MeshUploadTask::new(data, 1)
+                .resolve_layout(&mut queue)
+                .is_err()
+        );
+
+        let mut data = position_upload(3, 39);
+        data.submeshes.push(SubmeshBufferDescriptor {
+            index_start: i32::MAX,
+            index_count: 1,
+            ..Default::default()
+        });
+        assert!(
+            MeshUploadTask::new(data, 1)
+                .resolve_layout(&mut queue)
+                .is_err()
+        );
+
+        let mut data = position_upload(0, 12);
+        data.bone_count = 1 << 25; // Exactly 2 GiB of bind poses, beyond an i32 byte count.
+        assert!(
+            MeshUploadTask::new(data, 1)
+                .resolve_layout(&mut queue)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cached_mesh_layout_still_requires_the_full_payload() {
+        let mut queue = AssetTransferQueue::new();
+        let mut task = MeshUploadTask::new(position_upload(3, 39), 1);
+        let layout = task.resolve_layout(&mut queue).expect("complete payload");
+        assert_eq!(layout.vertex_size, 36);
+        assert_eq!(layout.total_buffer_length, 39);
+
+        task.data.buffer.length = 12;
+        assert!(task.resolve_layout(&mut queue).is_err());
+        task.data.buffer.length = 36; // Missing the three per-vertex bone count bytes.
+        assert!(task.resolve_layout(&mut queue).is_err());
+        task.data.buffer.length = 40;
+        assert_eq!(task.resolve_layout(&mut queue), Ok(layout));
+    }
+
+    #[test]
+    fn mesh_layout_requires_all_attributes_indices_skinning_and_blendshapes() {
+        let mut queue = AssetTransferQueue::new();
+        let mut data = position_upload(3, 36);
+        data.vertex_attributes.push(VertexAttributeDescriptor {
+            attribute: VertexAttributeType::Normal,
+            ..data.vertex_attributes[0]
+        });
+        data.index_buffer_format = IndexBufferFormat::UInt32;
+        data.submeshes.push(SubmeshBufferDescriptor {
+            index_count: 3,
+            ..Default::default()
+        });
+        data.bone_weight_count = 3;
+        data.bone_count = 1;
+        data.blendshape_buffers.push(BlendshapeBufferDescriptor {
+            data_flags: BlendshapeDataFlags(BlendshapeDataFlags::POSITIONS),
+            ..Default::default()
+        });
+        let mut task = MeshUploadTask::new(data, 1);
+        let required = 72 + 12 + 3 + 24 + 64 + 36;
+        for length in [36, 72, 84, 87, 111, 175, required - 1] {
+            task.data.buffer.length = length;
+            assert!(task.resolve_layout(&mut queue).is_err(), "length={length}");
+        }
+        task.data.buffer.length = required;
+        assert!(task.resolve_layout(&mut queue).is_ok());
     }
 
     #[test]

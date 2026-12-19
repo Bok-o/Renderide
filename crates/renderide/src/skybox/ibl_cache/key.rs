@@ -54,8 +54,8 @@ pub(crate) enum SkyboxIblKey {
     RuntimeCubemap {
         /// Render space that owns the captured probe.
         render_space_id: i32,
-        /// Dense reflection-probe renderable index.
-        renderable_index: i32,
+        /// Stable probe identity across dense renderable swaps.
+        instance_id: u64,
         /// Monotonic renderer-side capture generation.
         generation: u64,
         /// Source mip count resident on the captured cubemap.
@@ -99,7 +99,7 @@ pub(crate) fn build_key(source: &SkyboxIblSource, face_size: u32) -> SkyboxIblKe
         },
         SkyboxIblSource::RuntimeCubemap(src) => SkyboxIblKey::RuntimeCubemap {
             render_space_id: src.render_space_id,
-            renderable_index: src.renderable_index,
+            instance_id: src.instance_id,
             generation: src.generation,
             mip_levels: src.mip_levels,
             storage_v_inverted: src.storage_v_inverted,
@@ -302,7 +302,7 @@ mod tests {
     fn runtime_cubemap_key(storage_v_inverted: bool) -> SkyboxIblKey {
         SkyboxIblKey::RuntimeCubemap {
             render_space_id: 7,
-            renderable_index: 2,
+            instance_id: 2,
             generation: 5,
             mip_levels: 1,
             storage_v_inverted,

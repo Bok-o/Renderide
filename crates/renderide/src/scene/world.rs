@@ -113,14 +113,26 @@ pub struct WorldTransformCache {
 /// Reused hierarchy traversal state for one [`WorldTransformCache`].
 #[derive(Debug, Default)]
 pub(super) struct WorldHierarchyScratch {
-    /// Epoch per node for O(1) cycle detection during upward walks.
+    /// Epoch per node for O(1) visited checks in either traversal direction.
     pub(super) visit_epoch: Vec<u32>,
-    /// Incremented before each upward walk.
+    /// Incremented before each independent walk.
     pub(super) walk_epoch: u32,
     /// Parent -> children lists; rebuilt when structure changes.
     pub(super) children: Vec<Vec<usize>>,
     /// `children` must be rebuilt before descendant marking.
     pub(super) children_dirty: bool,
+}
+
+impl WorldHierarchyScratch {
+    /// Reserves zero for unvisited nodes, including when the counter wraps.
+    pub(super) fn next_walk_epoch(&mut self) -> u32 {
+        self.walk_epoch = self.walk_epoch.wrapping_add(1);
+        if self.walk_epoch == 0 {
+            self.visit_epoch.fill(0);
+            self.walk_epoch = 1;
+        }
+        self.walk_epoch
+    }
 }
 
 /// Reused level-synchronous world-matrix rebuild scratch.
@@ -195,50 +207,35 @@ pub(super) fn rebuild_children(node_parents: &[i32], n: usize, children: &mut Ve
     }
 }
 
-/// Marks descendants of any node with `computed[i] == false` as uncomputed.
-pub(super) fn mark_descendants_uncomputed(children: &[Vec<usize>], computed: &mut [bool]) {
-    let n = computed.len();
-    if n == 0 {
-        return;
-    }
-    let mut stack: Vec<usize> = Vec::with_capacity(64.min(n));
-    for i in 0..n {
-        if computed[i] {
-            continue;
-        }
-        stack.clear();
-        let child_list: &[usize] = children.get(i).map_or(&[], Vec::as_slice);
-        stack.extend_from_slice(child_list);
-        while let Some(child) = stack.pop() {
-            computed[child] = false;
-            let child_list: &[usize] = children.get(child).map_or(&[], Vec::as_slice);
-            stack.extend_from_slice(child_list);
-        }
-    }
-}
-
-/// Marks descendants of the provided dirty roots as uncomputed.
-pub(super) fn mark_descendants_uncomputed_from_roots(
-    children: &[Vec<usize>],
+/// Invalidates the supplied roots and their descendants, or every uncomputed node's
+/// subtree when no explicit roots are supplied. A dirty node may still have clean children.
+pub(super) fn mark_descendants_uncomputed(
+    hierarchy: &mut WorldHierarchyScratch,
     computed: &mut [bool],
-    roots: &[usize],
+    roots: Option<&[usize]>,
 ) {
-    if computed.is_empty() || roots.is_empty() {
+    if computed.is_empty() || matches!(roots, Some([])) {
         return;
     }
+    hierarchy.visit_epoch.resize(computed.len(), 0);
+    let epoch = hierarchy.next_walk_epoch();
     let mut stack: Vec<usize> = Vec::with_capacity(64.min(computed.len()));
-    for &root in roots {
-        if root < computed.len() {
-            computed[root] = false;
-        }
-        stack.clear();
-        stack.extend_from_slice(children.get(root).map_or(&[], Vec::as_slice));
-        while let Some(child) = stack.pop() {
-            if child >= computed.len() {
+    for i in 0..roots.map_or(computed.len(), <[usize]>::len) {
+        let root = match roots {
+            Some(roots) => roots[i],
+            None if computed[i] => continue,
+            None => i,
+        };
+        stack.push(root);
+        while let Some(node) = stack.pop() {
+            if node >= computed.len() || hierarchy.visit_epoch[node] == epoch {
                 continue;
             }
-            computed[child] = false;
-            stack.extend_from_slice(children.get(child).map_or(&[], Vec::as_slice));
+            hierarchy.visit_epoch[node] = epoch;
+            computed[node] = false;
+            if let Some(children) = hierarchy.children.get(node) {
+                stack.extend_from_slice(children);
+            }
         }
     }
 }
@@ -627,13 +624,11 @@ impl WorldTransformCache {
         let local_matrices = &mut self.local_matrices;
         let local_dirty = &mut self.local_dirty;
         let degenerate_scales = &mut self.degenerate_scales;
-        let visit_epoch = &mut self.hierarchy.visit_epoch;
-        let walk_epoch = &mut self.hierarchy.walk_epoch;
         let n = nodes.len();
         let mut stack: Vec<usize> = Vec::with_capacity(64.min(n));
 
-        if visit_epoch.len() < n {
-            visit_epoch.resize(n, 0);
+        if self.hierarchy.visit_epoch.len() < n {
+            self.hierarchy.visit_epoch.resize(n, 0);
         }
         if degenerate_scales.len() < n {
             degenerate_scales.resize(n, false);
@@ -645,8 +640,8 @@ impl WorldTransformCache {
             }
 
             stack.clear();
-            *walk_epoch = (*walk_epoch).wrapping_add(1);
-            let epoch = *walk_epoch;
+            let epoch = self.hierarchy.next_walk_epoch();
+            let visit_epoch = &mut self.hierarchy.visit_epoch;
 
             let mut maybe_uppermost_matrix: Option<Mat4> = None;
             let mut id = transform_index;

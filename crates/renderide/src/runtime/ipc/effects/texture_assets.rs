@@ -16,17 +16,23 @@ impl RendererRuntime {
                 self.dispatch_texture_2d_properties(p);
             }
             RunningCommandEffect::SetTexture2DData(d) => self.dispatch_texture_2d_data(d),
-            RunningCommandEffect::UnloadTexture2D(u) => self.backend.on_unload_texture_2d(u),
+            RunningCommandEffect::UnloadTexture2D(u) => self
+                .backend
+                .on_unload_texture_2d(u, self.frontend.ipc_mut()),
             RunningCommandEffect::SetTexture3DFormat(f) => self.dispatch_texture_3d_format(f),
             RunningCommandEffect::SetTexture3DProperties(p) => {
                 self.dispatch_texture_3d_properties(p);
             }
             RunningCommandEffect::SetTexture3DData(d) => self.dispatch_texture_3d_data(d),
-            RunningCommandEffect::UnloadTexture3D(u) => self.backend.on_unload_texture_3d(u),
+            RunningCommandEffect::UnloadTexture3D(u) => self
+                .backend
+                .on_unload_texture_3d(u, self.frontend.ipc_mut()),
             RunningCommandEffect::SetCubemapFormat(f) => self.dispatch_cubemap_format(f),
             RunningCommandEffect::SetCubemapProperties(p) => self.dispatch_cubemap_properties(p),
             RunningCommandEffect::SetCubemapData(d) => self.dispatch_cubemap_data(d),
-            RunningCommandEffect::UnloadCubemap(u) => self.backend.on_unload_cubemap(u),
+            RunningCommandEffect::UnloadCubemap(u) => {
+                self.backend.on_unload_cubemap(u, self.frontend.ipc_mut());
+            }
             RunningCommandEffect::SetRenderTextureFormat(f) => self
                 .backend
                 .on_set_render_texture_format(f, self.frontend.ipc_mut()),

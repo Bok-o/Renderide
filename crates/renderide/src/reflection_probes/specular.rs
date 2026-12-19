@@ -8,7 +8,7 @@ mod source;
 mod system;
 
 pub(crate) use captures::{
-    RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
+    RuntimeCaptureStatus, RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
     RuntimeReflectionProbeCaptureStore,
 };
 pub(crate) use resources::ReflectionProbeSpecularResources;

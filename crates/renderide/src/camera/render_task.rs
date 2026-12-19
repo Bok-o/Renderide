@@ -34,7 +34,7 @@ pub(crate) fn camera_render_task_clip(parameters: &CameraRenderParameters) -> Ca
     let near = finite_positive_or(parameters.near_clip, CameraClipPlanes::default().near).max(0.01);
     let far_default = CameraClipPlanes::default().far;
     let far = finite_positive_or(parameters.far_clip, far_default).max(near + 0.01);
-    CameraClipPlanes::new(near, far)
+    CameraClipPlanes::ordered(near, far)
 }
 
 #[inline]
@@ -90,6 +90,17 @@ mod tests {
                 .is_finite()
         );
         assert!(out.suppress_occlusion_temporal);
+    }
+
+    #[test]
+    fn render_task_clip_gap_survives_rounding_at_large_distances() {
+        let clip = camera_render_task_clip(&CameraRenderParameters {
+            near_clip: 1_000_000.0,
+            far_clip: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(clip.near, 1_000_000.0);
+        assert!(clip.far.is_finite() && clip.far > clip.near);
     }
 
     #[test]

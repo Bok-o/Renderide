@@ -31,7 +31,7 @@ use crate::world_mesh::WorldMeshPhase;
 use super::super::frame_gpu_error::FrameGpuInitError;
 use super::super::frame_resource_manager::{ShadowCasterSet, ShadowFramePlan, ShadowRenderView};
 use super::super::per_draw_resources::PerDrawResources;
-use super::super::shadow_atlas_budget::clamp_shadow_atlas_resolution;
+use super::super::shadow_atlas_budget::ShadowAtlasCapacity;
 use super::super::shadow_atlas_format::{
     select_shadow_atlas_binding_format, select_shadow_atlas_format,
 };
@@ -265,8 +265,7 @@ pub(super) struct ShadowAtlasResources {
     layer_uniform_capacity: usize,
     scratch: parking_lot::Mutex<Vec<PaddedShadowCasterDraw>>,
     layer_scratch: parking_lot::Mutex<Vec<PaddedShadowLayerUniforms>>,
-    resolution: u32,
-    layers: u32,
+    capacity: ShadowAtlasCapacity,
     version: u64,
 }
 
@@ -329,13 +328,12 @@ impl ShadowAtlasResources {
             layer_uniform_capacity,
             scratch: parking_lot::Mutex::new(Vec::new()),
             layer_scratch: parking_lot::Mutex::new(Vec::new()),
-            resolution,
-            layers: 1,
+            capacity: ShadowAtlasCapacity::new(resolution),
             version: 1,
         })
     }
 
-    /// Grows the atlas to cover the requested full-layer resolution and layer count.
+    /// Ensures all requested layers fit and reports their actual usable resolution.
     pub(super) fn sync(
         &mut self,
         device: &wgpu::Device,
@@ -354,27 +352,22 @@ impl ShadowAtlasResources {
         if !self.renderable {
             return self.sync_result(false);
         }
-        let requested_resolution =
-            clamp_shadow_texture_resolution(limits, requested_resolution, layers, self.format);
-        let grown_layers = self.layers.max(layers);
-        let grown_resolution = self.resolution.max(requested_resolution);
-        let budgeted_grown_resolution =
-            clamp_shadow_texture_resolution(limits, grown_resolution, grown_layers, self.format);
-        let (next_resolution, next_layers) = if budgeted_grown_resolution == grown_resolution {
-            (grown_resolution, grown_layers)
-        } else {
-            (requested_resolution, layers)
-        };
-        if next_resolution == self.resolution && next_layers == self.layers {
+        if !self
+            .capacity
+            .update(limits, requested_resolution, layers, self.format)
+        {
             return self.sync_result(false);
         }
-        let (texture, atlas_view, layer_views) =
-            create_shadow_texture(device, next_resolution, next_layers, self.format, true);
+        let (texture, atlas_view, layer_views) = create_shadow_texture(
+            device,
+            self.capacity.resolution,
+            self.capacity.layers,
+            self.format,
+            true,
+        );
         self.texture = texture;
         self.atlas_view = atlas_view;
         self.layer_views = layer_views;
-        self.resolution = next_resolution;
-        self.layers = next_layers;
         self.version = self.version.saturating_add(1);
         self.sync_result(true)
     }
@@ -454,7 +447,7 @@ impl ShadowAtlasResources {
     fn sync_result(&self, changed: bool) -> ShadowResourceSyncResult {
         ShadowResourceSyncResult {
             changed,
-            resolution: self.resolution,
+            resolution: self.capacity.resolution,
         }
     }
 
@@ -541,15 +534,6 @@ fn initial_shadow_resolution(limits: &GpuLimits) -> u32 {
 
 fn clamp_shadow_resolution(limits: &GpuLimits, requested: u32) -> u32 {
     requested.clamp(1, limits.wgpu.max_texture_dimension_2d.max(1))
-}
-
-fn clamp_shadow_texture_resolution(
-    limits: &GpuLimits,
-    requested: u32,
-    layers: u32,
-    format: wgpu::TextureFormat,
-) -> u32 {
-    clamp_shadow_atlas_resolution(limits, requested, layers, format)
 }
 
 fn create_shadow_texture(

@@ -16,6 +16,31 @@ pub(super) const DEFAULT_INITIAL_ARENA_BYTES: u64 = 8 * 1024 * 1024;
 /// Default maximum arena size per stream (bytes).
 pub(super) const DEFAULT_MAX_ARENA_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Compute binds each entire arena. Round down so even a non-aligned device cap is respected.
+fn arena_capacity_cap(max_buffer_size: u64, max_storage_binding_size: u64) -> u64 {
+    let limit = DEFAULT_MAX_ARENA_BYTES
+        .min(max_buffer_size)
+        .min(max_storage_binding_size);
+    limit / ARENA_ALIGN * ARENA_ALIGN
+}
+
+fn next_capacity(current: u64, cap: u64) -> Option<u64> {
+    let next = current.saturating_mul(2).min(cap);
+    (next > current).then_some(next)
+}
+
+/// All intermediate channels share the temp arena. Reject impossible layouts before growing
+/// the other streams or evicting unrelated cache entries.
+pub(super) fn layout_fits(need: EntryNeed, bytes: u64, cap: u64) -> bool {
+    let temp_count = u64::from(need.needs_temp_positions())
+        + u64::from(need.needs_temp_normals())
+        + u64::from(need.needs_temp_tangents());
+    bytes
+        .div_ceil(ARENA_ALIGN)
+        .saturating_mul(temp_count.max(1))
+        <= cap / ARENA_ALIGN
+}
+
 #[inline]
 fn arena_usage() -> wgpu::BufferUsages {
     wgpu::BufferUsages::STORAGE
@@ -281,14 +306,13 @@ pub struct SkinArenas {
 }
 
 impl SkinArenas {
-    /// Creates three empty arenas with `initial_bytes` capacity each (clamped to the device limit).
-    pub fn new(device: &wgpu::Device, max_buffer_size: u64) -> Self {
-        let capacity_cap_bytes = DEFAULT_MAX_ARENA_BYTES
-            .min(max_buffer_size)
-            .max(ARENA_ALIGN);
-        let initial = DEFAULT_INITIAL_ARENA_BYTES
-            .min(capacity_cap_bytes)
-            .max(ARENA_ALIGN);
+    /// Creates four empty arenas sized to fit a single storage binding each.
+    pub fn new(device: &wgpu::Device, limits: &wgpu::Limits) -> Self {
+        let capacity_cap_bytes = arena_capacity_cap(
+            limits.max_buffer_size,
+            limits.max_storage_buffer_binding_size,
+        );
+        let initial = DEFAULT_INITIAL_ARENA_BYTES.min(capacity_cap_bytes);
         Self {
             positions: Arena::new(device, initial, "gpu_skin_cache_positions_arena"),
             normals: Arena::new(device, initial, "gpu_skin_cache_normals_arena"),
@@ -371,15 +395,10 @@ impl SkinArenas {
         encoder: &mut wgpu::CommandEncoder,
         profiler: Option<&crate::profiling::GpuProfilerHandle>,
     ) -> bool {
-        let next = self
-            .positions
-            .alloc
-            .capacity()
-            .saturating_mul(2)
-            .min(self.capacity_cap_bytes);
-        if next <= self.positions.alloc.capacity() {
+        let Some(next) = next_capacity(self.positions.alloc.capacity(), self.capacity_cap_bytes)
+        else {
             return false;
-        }
+        };
         self.positions.grow_to(device, encoder, next, profiler);
         self.normals.grow_to(device, encoder, next, profiler);
         self.tangents.grow_to(device, encoder, next, profiler);
@@ -392,6 +411,35 @@ impl SkinArenas {
 mod tests {
     use super::super::entry::bytes_for_vertices;
     use super::*;
+
+    #[test]
+    fn growth_stops_at_the_tighter_of_storage_buffer_and_policy_limits() {
+        let mib = 1024 * 1024;
+        let cap = arena_capacity_cap(512 * mib, 96 * mib + 127);
+        assert_eq!(cap, 96 * mib);
+        assert_eq!(next_capacity(64 * mib, cap), Some(cap));
+        assert_eq!(next_capacity(cap, cap), None);
+        assert_eq!(arena_capacity_cap(mib, 2 * mib), mib);
+        assert_eq!(
+            arena_capacity_cap(512 * mib, 512 * mib),
+            DEFAULT_MAX_ARENA_BYTES
+        );
+        assert_eq!(arena_capacity_cap(1024, ARENA_ALIGN - 1), 0);
+    }
+
+    #[test]
+    fn impossible_layouts_account_for_all_aligned_temp_channels() {
+        let need = EntryNeed {
+            needs_blend: true,
+            needs_skin: true,
+            needs_blend_normals: true,
+            needs_tangents: true,
+            needs_blend_tangents: true,
+        };
+        assert!(layout_fits(need, 256, 768));
+        assert!(!layout_fits(need, 257, 768));
+        assert!(!layout_fits(need, u64::MAX, DEFAULT_MAX_ARENA_BYTES));
+    }
 
     #[test]
     fn try_alloc_stream_arenas_rolls_back_when_temp_is_full() {

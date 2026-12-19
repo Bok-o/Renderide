@@ -1,15 +1,15 @@
 //! Host IPC handlers for asset transfers, material batches, and shader routing (delegates to the asset queue and [`crate::materials::MaterialSystem`]).
 
+use crate::assets::ResolvedShaderUpload;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
-use crate::materials::RasterPipelineKind;
 use crate::shared::{
     DesktopTexturePropertiesUpdate, GaussianSplatConfig, GaussianSplatUploadEncoded,
     GaussianSplatUploadRaw, MaterialsUpdateBatch, MeshUnload, MeshUploadData,
     PointRenderBufferUnload, PointRenderBufferUpload, SetCubemapData, SetCubemapFormat,
     SetCubemapProperties, SetDesktopTextureProperties, SetRenderTextureFormat, SetTexture2DData,
     SetTexture2DFormat, SetTexture2DProperties, SetTexture3DData, SetTexture3DFormat,
-    SetTexture3DProperties, TrailRenderBufferUnload, TrailRenderBufferUpload, UnloadCubemap,
-    UnloadDesktopTexture, UnloadGaussianSplat, UnloadRenderTexture, UnloadTexture2D,
+    SetTexture3DProperties, ShaderUploadResult, TrailRenderBufferUnload, TrailRenderBufferUpload,
+    UnloadCubemap, UnloadDesktopTexture, UnloadGaussianSplat, UnloadRenderTexture, UnloadTexture2D,
     UnloadTexture3D, UnloadVideoTexture, VideoTextureLoad, VideoTextureProperties,
     VideoTextureStartAudioTrack, VideoTextureUpdate,
 };
@@ -20,6 +20,12 @@ use crate::backend::asset_transfers as asset_uploads;
 use super::RenderBackend;
 
 impl RenderBackend {
+    /// Include generated meshes, whose owners can retire them outside the task drain.
+    fn sync_deform_meshes(&mut self) {
+        self.frame_services
+            .sync_deform_meshes(self.asset_transfers.mesh_pool());
+    }
+
     /// Cooperative asset integration for queued main, render, upload, and particle work.
     pub fn drain_asset_tasks(
         &mut self,
@@ -29,7 +35,7 @@ impl RenderBackend {
         particle_deadline: std::time::Instant,
         queue_access_mode: crate::gpu::GpuQueueAccessMode,
     ) -> AssetIntegrationDrainSummary {
-        asset_uploads::drain_asset_tasks(
+        let summary = asset_uploads::drain_asset_tasks(
             &mut self.asset_transfers,
             &mut self.materials,
             shm,
@@ -37,7 +43,9 @@ impl RenderBackend {
             normal_deadline,
             particle_deadline,
             queue_access_mode,
-        )
+        );
+        self.sync_deform_meshes();
+        summary
     }
 
     /// Whether upload or material work is queued or deferred on missing prerequisites.
@@ -99,9 +107,9 @@ impl RenderBackend {
     }
 
     /// Remove a texture asset from CPU tables and the pool.
-    pub fn on_unload_texture_2d(&mut self, u: UnloadTexture2D) {
+    pub fn on_unload_texture_2d(&mut self, u: UnloadTexture2D, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_texture_2d(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_texture_2d(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetTexture3DFormat`](crate::shared::SetTexture3DFormat).
@@ -138,9 +146,9 @@ impl RenderBackend {
     }
 
     /// Handle [`UnloadTexture3D`](crate::shared::UnloadTexture3D).
-    pub fn on_unload_texture_3d(&mut self, u: UnloadTexture3D) {
+    pub fn on_unload_texture_3d(&mut self, u: UnloadTexture3D, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_texture_3d(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_texture_3d(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetCubemapFormat`](crate::shared::SetCubemapFormat).
@@ -173,9 +181,9 @@ impl RenderBackend {
     }
 
     /// Handle [`UnloadCubemap`](crate::shared::UnloadCubemap).
-    pub fn on_unload_cubemap(&mut self, u: UnloadCubemap) {
+    pub fn on_unload_cubemap(&mut self, u: UnloadCubemap, ipc: Option<&mut DualQueueIpc>) {
         self.materials.purge_texture_reference_caches();
-        asset_uploads::on_unload_cubemap(&mut self.asset_transfers, u);
+        asset_uploads::on_unload_cubemap(&mut self.asset_transfers, u, ipc);
     }
 
     /// Handle [`SetRenderTextureFormat`](crate::shared::SetRenderTextureFormat).
@@ -234,6 +242,7 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::on_point_render_buffer_unload(&mut self.asset_transfers, u, ipc);
+        self.sync_deform_meshes();
     }
 
     /// Handle [`TrailRenderBufferUpload`](crate::shared::TrailRenderBufferUpload).
@@ -252,6 +261,7 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::on_trail_render_buffer_unload(&mut self.asset_transfers, u, ipc);
+        self.sync_deform_meshes();
     }
 
     /// Handle [`GaussianSplatConfig`](crate::shared::GaussianSplatConfig).
@@ -316,11 +326,14 @@ impl RenderBackend {
         ipc: Option<&mut DualQueueIpc>,
     ) {
         asset_uploads::try_process_mesh_upload(&mut self.asset_transfers, data, shm, ipc);
+        // Empty uploads can replace a mesh immediately, before the next task drain.
+        self.sync_deform_meshes();
     }
 
     /// Remove a mesh from the pool.
     pub fn on_mesh_unload(&mut self, u: MeshUnload) {
         asset_uploads::on_mesh_unload(&mut self.asset_transfers, u);
+        self.sync_deform_meshes();
     }
 
     /// Drain pending material batches using the given shared memory and IPC.
@@ -383,41 +396,45 @@ impl RenderBackend {
         self.materials.on_unload_material_property_block(asset_id);
     }
 
-    /// Maps shader asset to raster pipeline kind and optional AssetBundle shader asset name, or defers until [`super::RenderBackend::attach`].
-    pub fn register_shader_route(
+    /// Reserves the host id before starting asynchronous shader resolution.
+    pub(crate) fn begin_shader_upload(&mut self, asset_id: i32) -> u64 {
+        self.asset_transfers.advance_shader_generation(asset_id)
+    }
+
+    /// Whether a pending resolution still belongs to the latest shader upload.
+    pub(crate) fn shader_generation_is_current(&self, asset_id: i32, generation: u64) -> bool {
+        self.asset_transfers
+            .shader_generation_is_current(asset_id, generation)
+    }
+
+    /// The queue owns the acknowledgement unless it is full and we integrate immediately.
+    #[must_use = "send the upload result when the shader was integrated immediately"]
+    pub(crate) fn register_shader_route(
         &mut self,
         asset_id: i32,
-        pipeline: RasterPipelineKind,
-        shader_asset_name: Option<String>,
-        shader_variant_bits: Option<u32>,
-    ) -> bool {
-        match self.asset_transfers.integrator_mut().enqueue_shader_route(
-            asset_uploads::ShaderRouteTask {
-                asset_id,
-                pipeline,
-                shader_asset_name,
-                shader_variant_bits,
-            },
-        ) {
-            None => true,
-            Some(route) => {
-                logger::warn!(
-                    "shader route asset_id={}: applying immediately because asset integrator is full",
-                    route.asset_id
-                );
-                self.materials.register_shader_route(
-                    route.asset_id,
-                    route.pipeline,
-                    route.shader_asset_name,
-                    route.shader_variant_bits,
-                );
-                false
-            }
-        }
+        generation: u64,
+        resolved: ResolvedShaderUpload,
+    ) -> Option<ShaderUploadResult> {
+        let route = asset_uploads::ShaderRouteTask {
+            asset_id,
+            generation,
+            pipeline: resolved.pipeline,
+            shader_asset_name: resolved.shader_asset_name,
+            shader_variant_bits: resolved.shader_variant_bits,
+        };
+        let mut route = self
+            .asset_transfers
+            .integrator_mut()
+            .enqueue_shader_route(route)?;
+        logger::warn!(
+            "shader route asset_id={asset_id}: applying immediately because asset integrator is full"
+        );
+        Some(route.integrate(&self.asset_transfers, &mut self.materials))
     }
 
     /// Removes shader routing for `asset_id`.
     pub fn unregister_shader_route(&mut self, asset_id: i32) {
+        self.asset_transfers.advance_shader_generation(asset_id);
         self.materials.unregister_shader_route(asset_id);
     }
 }

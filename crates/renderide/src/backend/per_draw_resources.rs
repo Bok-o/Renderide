@@ -7,7 +7,22 @@
 use std::sync::Arc;
 
 use crate::gpu::GpuLimits;
-use crate::mesh_deform::{INITIAL_PER_DRAW_UNIFORM_SLOTS, PER_DRAW_UNIFORM_STRIDE};
+use crate::log_throttle::LogThrottle;
+use crate::mesh_deform::{
+    INITIAL_PER_DRAW_UNIFORM_SLOTS, PER_DRAW_UNIFORM_STRIDE, PaddedPerDrawUniforms,
+};
+
+/// Share the overflow warning across views and the frame-wide shadow slab.
+pub(super) fn warn_per_draw_slab_overflow(pass: &str, capacity: usize) {
+    static OVERFLOW: LogThrottle = LogThrottle::new();
+    if OVERFLOW.should_log(1, 300).is_some() {
+        logger::warn!("{pass} per-draw slab reached {capacity} rows, dropping excess draws");
+    }
+}
+
+fn slab_growth(need_slots: usize, cap: usize) -> usize {
+    (4 * need_slots).div_ceil(3).max(16).min(cap)
+}
 
 /// GPU storage slab: one [`crate::mesh_deform::PaddedPerDrawUniforms`] slot per
 /// mesh draw. Shaders use `instance_index` to select the per-draw row; the downlevel path uses a
@@ -49,6 +64,7 @@ impl PerDrawResources {
             device,
             layout.as_ref(),
             &per_draw_storage,
+            limits.supports_base_instance,
         ));
         Self {
             per_draw_storage,
@@ -63,7 +79,14 @@ impl PerDrawResources {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         slab: &wgpu::Buffer,
+        supports_base_instance: bool,
     ) -> wgpu::BindGroup {
+        // Dynamic offsets shift the entire bound range. Downlevel draws address one row at a time.
+        let size = if supports_base_instance {
+            None
+        } else {
+            wgpu::BufferSize::new(size_of::<PaddedPerDrawUniforms>() as u64)
+        };
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mesh_forward_per_draw_bind_group"),
             layout,
@@ -72,7 +95,7 @@ impl PerDrawResources {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: slab,
                     offset: 0,
-                    size: None,
+                    size,
                 }),
             }],
         });
@@ -84,25 +107,20 @@ impl PerDrawResources {
     /// group when needed. Returns the replaced buffer and bind group when a grow occurred.
     ///
     /// Growth uses `max(16, (4*n + 2) / 3)`, which provides ~33% headroom
-    /// per grow event. The result is capped by [`GpuLimits::max_per_draw_slab_slots`]; draws
-    /// beyond the cap log a warning but are silently clamped.
+    /// per grow event. Draw planners must limit rows to [`GpuLimits::max_per_draw_slab_slots`]
+    /// before grouping instances so uploads and instance ranges fit the same allocation.
     pub fn ensure_draw_slot_capacity(
         &mut self,
         device: &wgpu::Device,
         need_slots: usize,
     ) -> Option<(wgpu::Buffer, Arc<wgpu::BindGroup>)> {
         let cap = self.limits.max_per_draw_slab_slots;
-        if need_slots > cap {
-            logger::warn!(
-                "per-draw slab: requested {need_slots} slots exceeds max {cap} (storage binding size / stride)"
-            );
-        }
+        debug_assert!(need_slots <= cap, "draw plan exceeds the per-draw slab");
         let need_slots = need_slots.min(cap);
         if need_slots == 0 || need_slots <= self.slot_count {
             return None;
         }
-        // ~33% slack, minimum 16.
-        let next = (4 * need_slots).div_ceil(3).max(16).min(cap);
+        let next = slab_growth(need_slots, cap);
         let size_u64 = (next * PER_DRAW_UNIFORM_STRIDE) as u64;
         let per_draw_storage = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh_forward_per_draw_storage"),
@@ -115,6 +133,7 @@ impl PerDrawResources {
             device,
             self.bind_group_layout.as_ref(),
             &per_draw_storage,
+            self.limits.supports_base_instance,
         ));
         let old_storage = std::mem::replace(&mut self.per_draw_storage, per_draw_storage);
         let old_bind_group = std::mem::replace(&mut self.bind_group, bind_group);
@@ -131,11 +150,50 @@ impl PerDrawResources {
 
 #[cfg(test)]
 mod tests {
-    use crate::mesh_deform::PER_DRAW_UNIFORM_STRIDE;
+    use std::sync::Arc;
 
-    /// Pure slab growth formula for unit testing (no GPU device needed).
-    fn slab_growth(need_slots: usize, cap: usize) -> usize {
-        (4 * need_slots).div_ceil(3).max(16).min(cap)
+    use super::{PerDrawResources, slab_growth};
+    use crate::gpu::GpuLimits;
+    use crate::mesh_deform::{INITIAL_PER_DRAW_UNIFORM_SLOTS, PER_DRAW_UNIFORM_STRIDE};
+
+    #[test]
+    fn downlevel_offsets_reach_the_last_record_before_and_after_growth() {
+        let capacity = INITIAL_PER_DRAW_UNIFORM_SLOTS + 1;
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffer_binding_size: (capacity * PER_DRAW_UNIFORM_STRIDE) as u64,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut limits =
+            GpuLimits::synthetic_for_tests(device.limits(), device.features(), Default::default());
+        limits.supports_base_instance = false;
+        let layout = crate::materials::NullFamily::per_draw_bind_group_layout(&device)
+            .expect("per-draw layout");
+        let mut slab =
+            PerDrawResources::new_with_layout(&device, Arc::new(layout), Arc::new(limits));
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for count in [INITIAL_PER_DRAW_UNIFORM_SLOTS, capacity] {
+            let _ = slab.ensure_draw_slot_capacity(&device, count);
+            assert_eq!(
+                slab.per_draw_storage.size(),
+                (count * PER_DRAW_UNIFORM_STRIDE) as u64
+            );
+            // A compute pass validates the same dynamic ranges without needing a render target.
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("validate_per_draw_offsets"),
+                timestamp_writes: crate::profiling::compute_pass_timestamp_writes(None),
+            });
+            for row in [0, 1, slab.slot_count - 1] {
+                let offset = (row * PER_DRAW_UNIFORM_STRIDE) as u32;
+                pass.set_bind_group(0, slab.bind_group.as_ref(), &[offset]);
+            }
+        }
+        queue.submit([encoder.finish()]);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "unexpected binding error: {error:?}");
     }
 
     #[test]

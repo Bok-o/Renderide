@@ -8,14 +8,12 @@ use super::steam;
 
 /// Steam app folder name for Resonite.
 pub const RESONITE_APP_NAME: &str = "Resonite";
-/// Windows host launcher (native / Wine).
-pub const RENDERITE_HOST_EXE: &str = "Renderite.Host.exe";
 /// Host assembly for `dotnet` launch.
 pub const RENDERITE_HOST_DLL: &str = "Renderite.Host.dll";
 
-/// Returns true if `dir` looks like a Resonite root (host exe or host DLL present).
+/// Native launch always passes the Host assembly to `dotnet`, including on Windows.
 pub fn is_resonite_install_dir(dir: &Path) -> bool {
-    dir.join(RENDERITE_HOST_EXE).exists() || dir.join(RENDERITE_HOST_DLL).exists()
+    dir.join(RENDERITE_HOST_DLL).is_file()
 }
 
 /// Candidate Resonite roots in discovery order after explicit path checks.
@@ -66,7 +64,7 @@ fn validate_explicit_resonite_dir(path: &Path, source: &str) -> io::Result<PathB
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "{source} points to {}, but that directory does not contain {RENDERITE_HOST_DLL} or {RENDERITE_HOST_EXE}",
+            "{source} points to {}, which lacks a regular {RENDERITE_HOST_DLL} file. Check the path or verify the game files in Steam.",
             path.display()
         ),
     ))
@@ -84,12 +82,16 @@ pub fn resolve_resonite_dir(explicit_dir: Option<&Path>) -> io::Result<PathBuf> 
     if let Some(path) = env_resonite_dir() {
         return validate_explicit_resonite_dir(&path, "RESONITE_DIR");
     }
-    discovered_resonite_candidate_dirs()
+    find_resonite_install(discovered_resonite_candidate_dirs())
+}
+
+fn find_resonite_install(mut candidates: impl Iterator<Item = PathBuf>) -> io::Result<PathBuf> {
+    candidates
         .find(|p| is_resonite_install_dir(p))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "Could not find Resonite installation. Set --resonite-dir or RESONITE_DIR, or ensure Steam has Resonite installed.",
+                format!("Could not find a Resonite installation containing {RENDERITE_HOST_DLL}. Set --resonite-dir or RESONITE_DIR, or verify the game files in Steam."),
             )
         })
 }
@@ -100,14 +102,24 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn is_resonite_install_dir_requires_host_artifact() {
-        let tmp = env::temp_dir().join(format!("bootstrapper_paths_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        assert!(!is_resonite_install_dir(&tmp));
-        fs::write(tmp.join(RENDERITE_HOST_DLL), b"").unwrap();
-        assert!(is_resonite_install_dir(&tmp));
-        let _ = fs::remove_dir_all(&tmp);
+    fn discovery_skips_incomplete_libraries_and_directories_named_like_the_dll() {
+        let tmp = tempfile::tempdir().expect("temporary Steam libraries");
+        let stale = tmp.path().join("stale");
+        let directory = tmp.path().join("directory");
+        let complete = tmp.path().join("complete");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("Resonite.exe"), b"").unwrap();
+        assert!(!is_resonite_install_dir(&stale));
+        fs::write(stale.join("Renderite.Host.exe"), b"").unwrap();
+        fs::create_dir_all(directory.join(RENDERITE_HOST_DLL)).unwrap();
+        fs::create_dir_all(&complete).unwrap();
+        fs::write(complete.join(RENDERITE_HOST_DLL), b"").unwrap();
+
+        let candidates = [stale, directory, complete.clone()];
+        assert_eq!(
+            find_resonite_install(candidates.into_iter()).unwrap(),
+            complete
+        );
     }
 
     #[test]
@@ -159,12 +171,16 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Renderite.Host.exe"), b"").unwrap();
 
         let err = resolve_resonite_dir(Some(&tmp)).expect_err("invalid explicit path");
 
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("--resonite-dir"));
         assert!(err.to_string().contains(RENDERITE_HOST_DLL));
+        assert!(err.to_string().contains(&tmp.display().to_string()));
+        fs::create_dir_all(tmp.join(RENDERITE_HOST_DLL)).unwrap();
+        assert!(resolve_resonite_dir(Some(&tmp)).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -178,6 +194,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Renderite.Host.exe"), b"").unwrap();
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
             env::set_var("RESONITE_DIR", &tmp);
@@ -187,6 +204,7 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert!(err.to_string().contains("RESONITE_DIR"));
+        assert!(err.to_string().contains(RENDERITE_HOST_DLL));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

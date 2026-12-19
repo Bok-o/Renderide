@@ -20,7 +20,7 @@ struct GradientSkyboxMaterial {
 @group(1) @binding(0) var<uniform> mat: GradientSkyboxMaterial;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) ray: vec3<f32>,
 }
 

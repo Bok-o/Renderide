@@ -21,7 +21,7 @@ pub(super) struct RenderWorldSpace {
     pub(super) skinned_renderers: Vec<RenderWorldRendererTemplate>,
     /// Reverse map from mesh asset id to renderer records.
     pub(super) mesh_asset_index: HashMap<i32, Vec<RenderWorldRendererRef>>,
-    /// Reverse map from scene node id to renderer records.
+    /// Reverse map from renderer and root bone node ids to dependent renderer records.
     pub(super) node_index: HashMap<i32, Vec<RenderWorldRendererRef>>,
 }
 
@@ -41,6 +41,8 @@ pub(super) struct RenderWorldRendererTemplate {
     pub(super) instance_id: MeshRendererInstanceId,
     /// Scene node id used by transform dirty expansion.
     pub(super) node_id: i32,
+    /// Additional transform used to place skinned bounds in world space.
+    pub(super) root_bone_transform_id: Option<i32>,
     /// Mesh asset id used by mesh-pool dirty expansion.
     pub(super) mesh_asset_id: i32,
     /// Dynamic world/cull geometry shared by this renderer's material-slot templates.
@@ -51,11 +53,11 @@ pub(super) struct RenderWorldRendererTemplate {
 
 /// Index keys cached from one retained renderer template.
 #[derive(Clone, Copy)]
-struct ReverseIndexKeys {
+pub(super) struct ReverseIndexKeys {
     /// Mesh asset id addressed by mesh-pool invalidations.
     mesh_asset_id: i32,
-    /// Scene node id addressed by transform-root invalidations.
-    node_id: i32,
+    /// Renderer node and distinct root bone, with negative ids for missing dependencies.
+    node_ids: [i32; 2],
 }
 
 impl RenderWorldRendererTemplate {
@@ -63,6 +65,7 @@ impl RenderWorldRendererTemplate {
     pub(super) fn clear_missing(&mut self) {
         self.instance_id = MeshRendererInstanceId::default();
         self.node_id = -1;
+        self.root_bone_transform_id = None;
         self.mesh_asset_id = -1;
         self.cull_geometry = None;
         self.draws.clear();
@@ -72,12 +75,14 @@ impl RenderWorldRendererTemplate {
     pub(super) fn copy_static_identity(&mut self, renderer: &StaticMeshRenderer) {
         self.instance_id = renderer.instance_id;
         self.node_id = renderer.node_id;
+        self.root_bone_transform_id = None;
         self.mesh_asset_id = renderer.mesh_asset_id;
     }
 
     /// Copies identity fields from a skinned renderer row.
     pub(super) fn copy_skinned_identity(&mut self, renderer: &SkinnedMeshRenderer) {
         self.copy_static_identity(&renderer.base);
+        self.root_bone_transform_id = renderer.root_bone_transform_id;
     }
 
     /// Moves dynamic cull geometry out of retained draw rows after renderer expansion.
@@ -234,10 +239,11 @@ fn append_renderer_draw_range(
 
 impl RenderWorldRendererTemplate {
     /// Returns the reverse-index keys represented by this retained template.
-    fn index_keys(&self) -> ReverseIndexKeys {
+    pub(super) fn index_keys(&self) -> ReverseIndexKeys {
+        let root_bone = self.root_bone_transform_id.filter(|&id| id != self.node_id);
         ReverseIndexKeys {
             mesh_asset_id: self.mesh_asset_id,
-            node_id: self.node_id,
+            node_ids: [self.node_id, root_bone.unwrap_or(-1)],
         }
     }
 }
@@ -250,7 +256,9 @@ fn remove_reverse_indexes(
     keys: ReverseIndexKeys,
 ) {
     remove_reverse_index(mesh_asset_index, keys.mesh_asset_id, renderer_ref);
-    remove_reverse_index(node_index, keys.node_id, renderer_ref);
+    for node_id in keys.node_ids {
+        remove_reverse_index(node_index, node_id, renderer_ref);
+    }
 }
 
 /// Removes one renderer reference from a keyed reverse-index bucket.
@@ -272,7 +280,7 @@ fn remove_reverse_index(
 }
 
 /// Adds one renderer record to reverse indexes when it has valid ids.
-fn push_reverse_indexes(
+pub(super) fn push_reverse_indexes(
     mesh_asset_index: &mut HashMap<i32, Vec<RenderWorldRendererRef>>,
     node_index: &mut HashMap<i32, Vec<RenderWorldRendererRef>>,
     renderer_ref: RenderWorldRendererRef,
@@ -284,10 +292,9 @@ fn push_reverse_indexes(
             .or_default()
             .push(renderer_ref);
     }
-    if keys.node_id >= 0 {
-        node_index
-            .entry(keys.node_id)
-            .or_default()
-            .push(renderer_ref);
+    for node_id in keys.node_ids {
+        if node_id >= 0 {
+            node_index.entry(node_id).or_default().push(renderer_ref);
+        }
     }
 }

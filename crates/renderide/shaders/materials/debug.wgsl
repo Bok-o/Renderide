@@ -46,7 +46,7 @@ const DEBUG_SELECTOR_MASK: u32 =
 @group(1) @binding(0) var<uniform> mat: DebugMaterial;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) data: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,

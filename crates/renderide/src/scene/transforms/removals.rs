@@ -4,11 +4,14 @@
 //! [`TransformRemovalEvent`]s the per-space orchestrator forwards to every dependent
 //! renderable subsystem. Parent updates run after the post-removal regrowth.
 
+use crate::log_throttle::LogThrottle;
 use crate::scene::render_space::RenderSpaceState;
 use crate::scene::world::WorldTransformCache;
 use crate::shared::TransformParentUpdate;
 
 use super::NodeDirtyMask;
+
+static PARENT_CYCLE_LOG: LogThrottle = LogThrottle::new();
 
 /// One successful transform removal: dense index removed and last valid index before `swap_remove`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,7 @@ pub fn apply_transform_removals_ordered(
 pub(super) fn apply_transform_parent_updates_extracted(
     space: &mut RenderSpaceState,
     cache: &mut WorldTransformCache,
+    scene_id: i32,
     parents: &[TransformParentUpdate],
     changed: &mut NodeDirtyMask,
     invalidate_world: &mut bool,
@@ -94,8 +98,49 @@ pub(super) fn apply_transform_parent_updates_extracted(
         }
     }
     if had_parent {
+        // A valid reparenting can temporarily form a cycle until a later row moves the
+        // old parent. Check the final links before rebuilding the child lists.
+        detach_parent_cycles(&mut space.node_parents, cache, changed, scene_id);
         cache.hierarchy.children_dirty = true;
         *invalidate_world = true;
         space.hierarchy_dirty = true;
+    }
+}
+
+/// Walks each parent link once. Only nodes on a loop become roots, matching the world
+/// solver's local-only fallback while preserving the subtrees hanging off the loop.
+fn detach_parent_cycles(
+    parents: &mut [i32],
+    cache: &mut WorldTransformCache,
+    changed: &mut NodeDirtyMask,
+    scene_id: i32,
+) {
+    let hierarchy = &mut cache.hierarchy;
+    hierarchy.visit_epoch.resize(parents.len(), 0);
+    hierarchy.visit_epoch.fill(0);
+    hierarchy.walk_epoch = 0;
+    for start in 0..parents.len() {
+        if hierarchy.visit_epoch[start] != 0 {
+            continue;
+        }
+        let epoch = hierarchy.next_walk_epoch();
+        let mut node = start;
+        while node < parents.len() && hierarchy.visit_epoch[node] == 0 {
+            hierarchy.visit_epoch[node] = epoch;
+            node = parents[node] as usize;
+        }
+        if hierarchy.visit_epoch.get(node) != Some(&epoch) {
+            continue;
+        }
+
+        if let Some(occurrence) = PARENT_CYCLE_LOG.should_log(4, 128) {
+            logger::warn!(
+                "Detached cyclic transform parents scene_id={scene_id} transform_id={node} occurrence={occurrence}"
+            );
+        }
+        while parents[node] >= 0 {
+            changed.mark(node);
+            node = std::mem::replace(&mut parents[node], -1) as usize;
+        }
     }
 }

@@ -30,6 +30,9 @@ const OPTIONAL_WGPU_FEATURES: &[OptionalWgpuFeature] = &[
         wgt: wgt::Features::TEXTURE_COMPRESSION_BC,
     },
     OptionalWgpuFeature {
+        wgt: wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D,
+    },
+    OptionalWgpuFeature {
         wgt: wgt::Features::TEXTURE_COMPRESSION_ETC2,
     },
     OptionalWgpuFeature {
@@ -146,6 +149,9 @@ mod tests {
             | wgt::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | wgt::Features::SHADER_BARYCENTRICS;
         let result = negotiate_wgpu_features(wgt::Features::all());
-        assert_eq!(result, wgt::Features::MULTIVIEW | legacy);
+        assert_eq!(
+            result,
+            wgt::Features::MULTIVIEW | legacy | wgt::Features::TEXTURE_COMPRESSION_BC_SLICED_3D
+        );
     }
 }

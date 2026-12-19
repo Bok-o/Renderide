@@ -6,6 +6,7 @@ use crate::backend::RenderBackend;
 use crate::camera::{HostCameraFrame, ViewId};
 use crate::gpu::GpuContext;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
+use crate::log_throttle::LogThrottle;
 use crate::render_graph::{GraphExecuteError, RenderPathProfile};
 use crate::scene::{
     ReflectionProbeOnChangesRenderRequest, RenderSpaceId, RenderSpaceRead, SceneCoordinator,
@@ -24,16 +25,13 @@ mod readback;
 #[cfg(test)]
 mod tests;
 
-use onchanges::same_onchanges_probe;
-pub(in crate::runtime) use onchanges::{
-    ActiveOnChangesReflectionProbeCapture, ActiveRealtimeReflectionProbeCapture,
-    PendingOnChangesReflectionProbeCompletion,
-};
+pub(in crate::runtime) use onchanges::RuntimeProbeCaptures;
 use readback::{
     compute_probe_readback_layout, readback_reflection_probe_cube, write_probe_task_result,
     zero_probe_task_result,
 };
 
+use super::CaptureBudget;
 use super::cube_capture::{
     CubeCaptureExtent, CubeCaptureTargetError, CubeCaptureTargets,
     render_cube_capture_faces_offscreen,
@@ -51,6 +49,7 @@ use super::submit_completion::QueuedReflectionProbeRenderTask;
 const RGBA16F_BYTES_PER_PIXEL: usize = 8;
 const RGBA8_BYTES_PER_PIXEL: usize = 4;
 const PROBE_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+static PROBE_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProbeOutputFormat {
@@ -96,6 +95,10 @@ impl ProbeTaskExtent {
 
     const fn tuple(self) -> (u32, u32) {
         (self.size, self.size)
+    }
+
+    const fn cube(self) -> CubeCaptureExtent {
+        CubeCaptureExtent::new(self.size, self.mip_levels)
     }
 }
 
@@ -158,6 +161,10 @@ enum ReflectionProbeBakeError {
         "ReflectionProbeRenderTask result shared-memory descriptor is too small: need {required} bytes, got {actual}"
     )]
     ResultDescriptorTooSmall { required: usize, actual: usize },
+    #[error("ReflectionProbeRenderTask result descriptor {actual} bytes exceeds {max}")]
+    ResultDescriptorTooLarge { actual: i32, max: i32 },
+    #[error(transparent)]
+    Budget(#[from] super::CaptureBudgetError),
     #[error("ReflectionProbeRenderTask byte count overflow")]
     OutputByteCountOverflow,
     #[error(
@@ -174,8 +181,10 @@ enum ReflectionProbeBakeError {
     Graph(#[from] GraphExecuteError),
     #[error("ReflectionProbeRenderTask IBL convolve failed: {0}")]
     Convolve(String),
-    #[error("device lost during ReflectionProbeRenderTask readback poll: {0}")]
-    DeviceLost(String),
+    #[error("ReflectionProbeRenderTask readback skipped: {0}")]
+    Driver(#[from] crate::gpu::driver_thread::DriverWaitError),
+    #[error("ReflectionProbeRenderTask readback poll failed: {0}")]
+    Poll(wgpu::PollError),
     #[error("ReflectionProbeRenderTask map_async timed out")]
     ReadbackTimeout,
     #[error("ReflectionProbeRenderTask map_async failed: {0}")]
@@ -187,6 +196,7 @@ type ProbeTaskTargets = CubeCaptureTargets;
 impl From<CubeCaptureTargetError> for ReflectionProbeBakeError {
     fn from(error: CubeCaptureTargetError) -> Self {
         match error {
+            CubeCaptureTargetError::Budget(error) => Self::Budget(error),
             CubeCaptureTargetError::SizeExceedsLimit { size, max } => {
                 Self::SizeExceedsLimit { size, max }
             }
@@ -200,15 +210,17 @@ impl From<CubeCaptureTargetError> for ReflectionProbeBakeError {
 fn create_probe_task_targets(
     gpu: &GpuContext,
     extent: ProbeTaskExtent,
+    budget: CaptureBudget,
 ) -> Result<ProbeTaskTargets, ReflectionProbeBakeError> {
     CubeCaptureTargets::create(
         gpu,
-        CubeCaptureExtent::new(extent.size, extent.mip_levels),
+        extent.cube(),
         PROBE_TASK_COLOR_FORMAT,
         wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::STORAGE_BINDING
             | wgpu::TextureUsages::COPY_SRC,
+        budget,
         "renderide-reflection-probe-task-cube",
     )
     .map_err(Into::into)
@@ -249,44 +261,9 @@ impl RendererRuntime {
         requests: Vec<ReflectionProbeOnChangesRenderRequest>,
     ) {
         profiling::scope!("reflection_probe_onchanges::queue");
-        for request in requests {
-            if let Some(active) = self
-                .tick_state
-                .active_onchanges_reflection_probe_captures
-                .iter_mut()
-                .find(|active| same_onchanges_probe(active.request, request))
-            {
-                active.queued_unique_id = Some(request.unique_id);
-                continue;
-            }
-            if let Some(pending_completion) = self
-                .tick_state
-                .pending_onchanges_reflection_probe_completions
-                .iter_mut()
-                .find(|completion| {
-                    completion.request.render_space_id == request.render_space_id
-                        && completion.request.renderable_index == request.renderable_index
-                })
-            {
-                pending_completion.queued_unique_id = Some(request.unique_id);
-                continue;
-            }
-            if let Some(pending) = self
-                .tick_state
-                .pending_onchanges_reflection_probe_requests
-                .iter_mut()
-                .find(|pending| {
-                    pending.render_space_id == request.render_space_id
-                        && pending.renderable_index == request.renderable_index
-                })
-            {
-                pending.unique_id = request.unique_id;
-                continue;
-            }
-            self.tick_state
-                .pending_onchanges_reflection_probe_requests
-                .push(request);
-        }
+        self.tick_state
+            .runtime_probe_captures
+            .queue_onchanges(requests);
     }
 
     /// Appends host reflection-probe cubemap bake tasks to the pre-begin-frame GPU readback queue.
@@ -387,11 +364,13 @@ impl RendererRuntime {
                         }
                         Err(error) => {
                             failed = failed.saturating_add(1);
-                            logger::warn!(
-                                "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error}",
-                                queued.render_space_id.0,
-                                queued.task.render_task_id
-                            );
+                            if let Some(occurrence) = PROBE_FAILURE_LOG.should_log(4, 128) {
+                                logger::warn!(
+                                    "ReflectionProbeRenderTask bake failed for render_space_id={} render_task_id={}: {error} occurrence={occurrence}",
+                                    queued.render_space_id.0,
+                                    queued.task.render_task_id
+                                );
+                            }
                             zero_probe_task_result(shm, &queued.task);
                             tick_state.pending_reflection_probe_render_results.push(
                                 ReflectionProbeRenderResult {
@@ -420,8 +399,7 @@ impl RendererRuntime {
                 flush_reflection_probe_render_results_to_ipc(tick_state, &mut ipc);
             }
         }
-        self.drain_onchanges_reflection_probe_captures(gpu);
-        self.drain_realtime_reflection_probe_captures(gpu);
+        self.drain_runtime_reflection_probe_captures(gpu);
     }
 }
 
@@ -447,13 +425,14 @@ fn render_reflection_probe_task(
         ctx.queued,
         ctx.frame_time_seconds,
     )?;
-    let render_result =
-        render_reflection_probe_faces_offscreen(ctx.gpu, ctx.backend, ctx.scene, planned.plans);
-    render_result?;
+    render_reflection_probe_faces_offscreen(ctx.gpu, ctx.backend, ctx.scene, planned.plans)?;
+    // The submitted render retains its attachments. Only color is needed for readback.
+    let cube_texture = planned.targets.cube_texture.clone();
+    drop(planned.targets);
     let mapped = readback_reflection_probe_cube(
         ctx.gpu,
         ctx.convolver,
-        planned.targets.cube_texture.as_ref(),
+        cube_texture.as_ref(),
         planned.extent,
         &planned.readback_layout,
     )?;
@@ -497,7 +476,7 @@ where
         .ok_or(ReflectionProbeBakeError::MissingProbeTransform(
             probe.transform_id,
         ))?;
-    let targets = create_probe_task_targets(gpu, extent)?;
+    let targets = create_probe_task_targets(gpu, extent, readback_layout.capture_budget(extent))?;
     let filter = draw_filter_from_reflection_probe_task(task, &probe.state);
     let probe_position = probe_world.col(3).truncate();
     let plans = ProbeCubeFace::ALL

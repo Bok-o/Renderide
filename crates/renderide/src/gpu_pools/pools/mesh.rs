@@ -29,6 +29,8 @@ pub struct MeshPoolMutationDelta<'a> {
 pub struct MeshPool {
     /// Shared resident GPU resource table.
     inner: GpuResourcePool<GpuMesh, StreamingAccess>,
+    /// Both draw collection paths must select rigid streams when compute is unavailable.
+    deformation_enabled: bool,
     /// Last successful [`MeshBufferLayout`] for [`mesh_upload_input_fingerprint`](crate::assets::mesh::mesh_upload_input_fingerprint) (skips `compute_mesh_buffer_layout` on hot uploads).
     layout_cache: HashMap<i32, (u64, MeshBufferLayout)>,
     /// Latest material/runtime derived-stream demand seen for each mesh asset id.
@@ -46,12 +48,27 @@ impl MeshPool {
     pub fn default_pool() -> Self {
         Self {
             inner: GpuResourcePool::new(StreamingAccess::mesh_noop()),
+            deformation_enabled: false,
             layout_cache: HashMap::new(),
             derived_stream_demands: HashMap::new(),
             mutation_generation: 0,
             mutation_log_start_generation: 1,
             mutation_log: Vec::new(),
         }
+    }
+
+    /// Updates draw eligibility on device attach and invalidates any retained draw templates.
+    pub(crate) fn set_deformation_enabled(&mut self, enabled: bool) {
+        if self.deformation_enabled != enabled {
+            self.deformation_enabled = enabled;
+            self.mutation_generation = self.mutation_generation.wrapping_add(1);
+            self.mutation_log.clear();
+        }
+    }
+
+    /// Whether collection may request streams produced by mesh deformation.
+    pub(crate) fn deformation_enabled(&self) -> bool {
+        self.deformation_enabled
     }
 
     /// Inserts or replaces a mesh; returns `true` if a previous entry was replaced.
@@ -87,6 +104,15 @@ impl MeshPool {
     #[inline]
     pub fn mutation_generation(&self) -> u64 {
         self.mutation_generation
+    }
+
+    /// Release cached compute bindings for meshes retired since the previous sync.
+    pub(crate) fn sync_deform_bindings(&self, scratch: &mut crate::mesh_deform::MeshDeformScratch) {
+        let delta = self.mutation_delta_since(scratch.mesh_generation());
+        scratch.sync_meshes(
+            delta.current_generation,
+            (!delta.requires_full_rebuild).then_some(delta.changed_asset_ids),
+        );
     }
 
     /// Records a synthetic mutation for tests that exercise mutation consumers without GPU meshes.
@@ -218,7 +244,7 @@ impl MeshPool {
         asset_id: i32,
         tangent_fallback_mode: EmbeddedTangentFallbackMode,
     ) -> bool {
-        self.ensure_stream(asset_id, |mesh| {
+        self.ensure_deform_stream(asset_id, |mesh| {
             mesh.ensure_extended_vertex_streams(device, tangent_fallback_mode)
         })
     }
@@ -229,7 +255,7 @@ impl MeshPool {
         device: &wgpu::Device,
         asset_id: i32,
     ) -> bool {
-        self.ensure_stream(asset_id, |mesh| {
+        self.ensure_deform_stream(asset_id, |mesh| {
             mesh.ensure_position_normal_vertex_streams(device)
         })
     }
@@ -256,7 +282,7 @@ impl MeshPool {
         asset_id: i32,
         tangent_fallback_mode: EmbeddedTangentFallbackMode,
     ) -> bool {
-        self.ensure_stream(asset_id, |mesh| {
+        self.ensure_deform_stream(asset_id, |mesh| {
             mesh.ensure_tangent_vertex_stream(device, tangent_fallback_mode)
         })
     }
@@ -302,6 +328,33 @@ impl MeshPool {
         self.ensure_stream(asset_id, |mesh| {
             mesh.ensure_wide_high_uv_vertex_stream(device)
         })
+    }
+
+    /// Lazy rebuilds can replace deform inputs outside the normal mesh upload path.
+    /// Only report an actual change of handles, so pre-warming a ready mesh stays a no-op.
+    fn ensure_deform_stream(
+        &mut self,
+        asset_id: i32,
+        op: impl FnOnce(&mut GpuMesh) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        let ok = self.ensure_stream(asset_id, |mesh| {
+            if !mesh.has_skeleton && mesh.num_blendshapes == 0 {
+                return op(mesh);
+            }
+            let positions = mesh.positions_buffer.clone();
+            let normals = mesh.normals_buffer.clone();
+            let tangents = mesh.tangent_buffer.clone();
+            let ok = op(mesh);
+            changed = positions != mesh.positions_buffer
+                || normals != mesh.normals_buffer
+                || tangents != mesh.tangent_buffer;
+            ok
+        });
+        if changed {
+            self.record_mutation(asset_id);
+        }
+        ok
     }
 
     /// Runs `op` against the resident mesh for `asset_id` (if any), then
@@ -388,6 +441,19 @@ mod layout_cache_tests {
     fn get_cached_mesh_layout_misses_for_unknown_asset_id() {
         let pool = MeshPool::default_pool();
         assert_eq!(pool.get_cached_mesh_layout(999, 0), None);
+    }
+
+    #[test]
+    fn changing_deformation_support_invalidates_cached_draw_templates() {
+        let mut pool = MeshPool::default_pool();
+        pool.set_deformation_enabled(true);
+        assert!(pool.deformation_enabled());
+        let generation = pool.mutation_generation();
+        pool.set_deformation_enabled(true);
+        assert_eq!(pool.mutation_generation(), generation);
+        pool.set_deformation_enabled(false);
+        assert!(!pool.deformation_enabled());
+        assert!(pool.mutation_delta_since(generation).requires_full_rebuild);
     }
 
     #[test]

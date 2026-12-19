@@ -219,6 +219,59 @@ fn point_shadow_faces_share_caster_set_slab_range() {
 }
 
 #[test]
+fn shadow_views_share_one_caster_slab_budget_after_filtering() {
+    let unlit = ViewId::secondary_camera(crate::scene::RenderSpaceId(7), 1);
+    let last = ViewId::secondary_camera(crate::scene::RenderSpaceId(7), 0);
+    let draw_plan = prefetched_plan(vec![
+        pbs_draw(1, ShadowCastMode::Off),
+        pbs_draw(2, ShadowCastMode::On),
+        pbs_draw(3, ShadowCastMode::On),
+    ]);
+    for base_instance in [true, false] {
+        let mut manager = super::FrameResourceManager::new();
+        let mut limits = limits_with_shadow_format_usages([]);
+        limits.max_per_draw_slab_slots = 3;
+        limits.supports_base_instance = base_instance;
+        manager.limits = Some(Arc::new(limits));
+        let views = [unlit, ViewId::Main, ViewId::MainOverlay, last];
+        for id in views {
+            let mut light = shadowed_light(LightType::Spot);
+            if id == unlit {
+                light.shadow_strength = 0.0;
+            }
+            manager
+                .per_view_lights
+                .get_or_insert_with(id, PreparedViewLights::default)
+                .lights
+                .push(light);
+        }
+        manager.prepare_shadow_frame_for_views(
+            HostShadowQuality::default(),
+            views.map(|id| (id, Vec3::ZERO, &draw_plan)),
+        );
+
+        let plan = manager.shadow_frame_plan();
+        assert_eq!(plan.requested_draw_slots, 3);
+        assert_eq!(plan.caster_sets.len(), 2);
+        assert_eq!(plan.render_views.len(), 2);
+        assert_eq!(plan.caster_sets[0].draws.len(), 2);
+        let partial = &plan.caster_sets[1];
+        assert_eq!(partial.slab_slot_offset, 2);
+        assert_eq!(partial.draws.len(), 1);
+        assert_eq!(partial.draws[0].node_id, 2);
+        assert_eq!(partial.instance_plan.slab_layout, [0]);
+        assert_eq!(
+            plan.render_views[1].groups(WorldMeshPhase::ForwardOpaque)[0].instance_range,
+            0..1
+        );
+        assert_eq!(
+            manager.per_view_lights.get(last).unwrap().lights[0].shadow_view_count,
+            0
+        );
+    }
+}
+
+#[test]
 fn shadow_planning_excludes_shadow_cast_mode_off_draws() {
     let mut manager = super::FrameResourceManager::new();
     manager

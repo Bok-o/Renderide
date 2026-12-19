@@ -20,6 +20,30 @@ impl CameraClipPlanes {
     pub const fn new(near: f32, far: f32) -> Self {
         Self { near, far }
     }
+
+    /// Validate resolved distances after applying camera-specific floors and scale.
+    pub(super) fn ordered(near: f32, far: f32) -> Self {
+        Self::ordered_capped(near, far, f32::MAX)
+    }
+
+    /// Reserve a representable interval even when both planes hit the far cap.
+    pub(super) fn ordered_capped(near: f32, far: f32, cap: f32) -> Self {
+        const MIN_RATIO: f32 = 1.0 + 1e-4;
+        // Leave headroom for the reciprocal range and the perspective depth offset.
+        let min_near = f32::MIN_POSITIVE / f32::EPSILON;
+        let max_near = (cap / MIN_RATIO).min(f32::MAX * f32::EPSILON);
+        let near = if near.is_finite() && near > 0.0 {
+            near.clamp(min_near, max_near)
+        } else {
+            Self::default().near
+        };
+        let far = if far.is_finite() {
+            far
+        } else {
+            Self::default().far
+        };
+        Self::new(near, far.max(near * MIN_RATIO).min(cap))
+    }
 }
 
 impl Default for CameraClipPlanes {

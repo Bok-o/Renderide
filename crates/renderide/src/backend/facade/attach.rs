@@ -103,6 +103,9 @@ impl RenderBackend {
             });
         self.frame_services
             .attach(device.as_ref(), queue.as_ref(), Arc::clone(&gpu_limits))?;
+        self.asset_transfers
+            .mesh_pool_mut()
+            .set_deformation_enabled(self.frame_services.mesh_preprocess_enabled());
         if headless {
             logger::info!("backend diagnostics HUD disabled for headless attach");
         } else {
@@ -116,7 +119,7 @@ impl RenderBackend {
             );
         }
         self.materials
-            .try_attach_gpu(device.clone(), &queue, Arc::clone(&gpu_limits))?;
+            .try_attach_gpu(device.clone(), &queue, Arc::clone(&gpu_limits), headless)?;
         self.reflection_probes
             .pre_warm_sh2_projection_pipelines(&device);
         asset_uploads::attach_flush_pending_asset_uploads(

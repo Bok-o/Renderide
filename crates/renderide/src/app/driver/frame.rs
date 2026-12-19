@@ -121,11 +121,12 @@ pub(super) enum FrameRenderMode {
     Desktop,
 }
 
-fn desktop_frame_owned_by_explicit_blit(
+fn desktop_secondaries_only(
     mode: FrameRenderMode,
     explicit_desktop_blit_active: bool,
+    can_present: bool,
 ) -> bool {
-    matches!(mode, FrameRenderMode::Desktop) && explicit_desktop_blit_active
+    matches!(mode, FrameRenderMode::Desktop) && (explicit_desktop_blit_active || !can_present)
 }
 
 /// Result of rendering this tick's planned views.
@@ -237,11 +238,7 @@ impl AppDriver {
         self.sync_log_level_from_settings();
         self.runtime.tick_frame_wall_clock_begin(frame_start);
         if let Some(target) = self.target.as_mut() {
-            let gpu = target.gpu_mut();
-            gpu.begin_frame_timing(frame_start);
-            if let Ok(settings) = self.runtime.settings().read() {
-                gpu.set_present_mode(settings.rendering.presentation_mode);
-            }
+            target.gpu_mut().begin_frame_timing(frame_start);
         }
     }
 
@@ -255,6 +252,18 @@ impl AppDriver {
         {
             target.apply_resolution(cfg);
             self.input.set_fullscreen(target.is_fullscreen());
+        }
+        // Synchronous host resolution changes share the pending winit resize.
+        if let Some(target) = self.target.as_mut()
+            && target.gpu().driver_ready().is_ok()
+        {
+            let mode = self
+                .runtime
+                .settings()
+                .read()
+                .ok()
+                .map(|settings| settings.rendering.presentation_mode);
+            target.gpu_mut().prepare_window_surface(mode);
         }
 
         if let Some(output_state) = self.runtime.take_pending_output_state() {
@@ -449,28 +458,52 @@ impl AppDriver {
         true
     }
 
-    /// Requests renderer shutdown when wgpu reports that the active device is lost.
-    fn handle_gpu_device_loss_request(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
-        let Some(generation) = self
+    /// Skip GPU phases during a stall, but keep the event loop and IPC poll running.
+    fn driver_not_ready(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            target.gpu().driver_ready() == Err(crate::gpu::driver_thread::DriverWaitError::NotReady)
+        })
+    }
+
+    /// A sleeping display may stop delivering redraw events. Check driver progress
+    /// and host shutdown here too, without starting any new GPU asset work.
+    pub(super) fn poll_stalled_driver(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
+        if self
             .target
-            .as_mut()
-            .and_then(|target| target.gpu_mut().take_device_lost())
-        else {
+            .as_ref()
+            .is_none_or(|target| target.gpu().driver_ready().is_ok())
+        {
+            return false;
+        }
+        if let Some(heartbeat) = self.main_heartbeat.as_ref() {
+            heartbeat.pet();
+        }
+        self.runtime.poll_ipc();
+        if !self.handle_runtime_exit_requests(event_loop) {
+            self.handle_gpu_failure_request(event_loop);
+        }
+        true
+    }
+
+    /// Stop rendering on an unusable device or a failed submit/present worker.
+    fn handle_gpu_failure_request(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
+        let Some(target) = self.target.as_mut() else {
             return false;
         };
-
-        logger::error!("GPU device lost; shutting down renderer: generation={generation}");
-        if let Some(target) = self.target.as_ref() {
+        let (reason, label) = if let Some(generation) = target.gpu_mut().take_device_lost() {
+            logger::error!("GPU device lost; shutting down renderer: generation={generation}");
             target.gpu().record_device_loss_observed(generation);
-            target
-                .gpu()
-                .dump_gpu_flight_recorder_once("gpu-device-lost");
-        }
-        if let Some(target) = self.target.as_mut() {
-            target.gpu_mut().abandon_surface_after_device_loss();
-        }
-        self.runtime.log_compact_renderer_summary("gpu-device-lost");
-        self.request_exit(ExitReason::GpuDeviceLost, event_loop);
+            (ExitReason::GpuDeviceLost, "gpu-device-lost")
+        } else if target.gpu().driver_failed() {
+            logger::error!("GPU driver failed, shutting down renderer");
+            (ExitReason::GpuDriverFailed, "driver-thread-error")
+        } else {
+            return false;
+        };
+        target.gpu().dump_gpu_flight_recorder_once(label);
+        target.gpu_mut().abandon_surface_after_gpu_failure();
+        self.runtime.log_compact_renderer_summary(label);
+        self.request_exit(reason, event_loop);
         true
     }
 
@@ -543,9 +576,10 @@ impl AppDriver {
     fn render_non_hmd_views(&mut self, mode: FrameRenderMode) -> Option<()> {
         let target = self.target.as_mut()?;
         use crate::xr::XrFrameRenderer;
-        let desktop_owned_by_blit = desktop_frame_owned_by_explicit_blit(
+        let secondaries_only = desktop_secondaries_only(
             mode,
             self.runtime.active_desktop_blit().is_some(),
+            target.gpu().can_present(),
         );
         let result = match mode {
             FrameRenderMode::HmdMultiview => Ok(()),
@@ -553,9 +587,9 @@ impl AppDriver {
             FrameRenderMode::VrSecondaryOnly => {
                 self.runtime.submit_vr_secondaries_only(target.gpu_mut())
             }
-            FrameRenderMode::Desktop if desktop_owned_by_blit => {
-                // An explicit display blit owns the desktop window this tick; skip the
-                // world-camera swapchain output and only run secondary RTs.
+            FrameRenderMode::Desktop if secondaries_only => {
+                // Keep host render textures running when the desktop is hidden or
+                // an explicit display blit supplies the main view.
                 self.runtime
                     .render_desktop_secondaries_frame(target.gpu_mut())
             }
@@ -570,19 +604,24 @@ impl AppDriver {
     }
 
     /// Reacts to a per-frame [`GraphExecuteError`]: when the graph itself is missing, drive a
-    /// clear-only present so the swapchain still progresses; otherwise log and reconfigure.
+    /// clear-only present so the swapchain still progresses. Resize checks are deferred.
     fn handle_frame_graph_error(&mut self, error: GraphExecuteError) {
         let Some(target) = self.target.as_mut() else {
             return;
         };
         if matches!(error, GraphExecuteError::NoFrameGraph) {
+            if !target.gpu().can_present() {
+                return;
+            }
             if let Err(present_error) = present_clear_frame(target.gpu_mut()) {
                 logger::warn!("present fallback failed: {present_error:?}");
-                target.reconfigure_for_window();
+                target.gpu_mut().request_surface_resize(None);
             }
         } else {
             logger::warn!("frame graph failed: {error:?}");
-            target.reconfigure_for_window();
+            if target.gpu().can_present() {
+                target.gpu_mut().request_surface_resize(None);
+            }
         }
     }
 
@@ -696,9 +735,9 @@ fn frame_render_mode_code_label(code: u8) -> &'static str {
 mod tests {
     use super::{
         DesktopOneCreditInput, FrameRenderMode, FrameTickOutcome, PreXrLockstepAction,
-        PreXrLockstepInput, RenderViewsOutcome, desktop_frame_owned_by_explicit_blit,
-        frame_render_mode_code, frame_render_mode_code_label, frame_render_mode_label,
-        pre_xr_lockstep_action, runtime_exit_reason, should_attempt_desktop_one_credit,
+        PreXrLockstepInput, RenderViewsOutcome, desktop_secondaries_only, frame_render_mode_code,
+        frame_render_mode_code_label, frame_render_mode_label, pre_xr_lockstep_action,
+        runtime_exit_reason, should_attempt_desktop_one_credit,
     };
     use crate::app::exit::ExitReason;
     use crate::frontend::LockstepPipelineAction;
@@ -748,17 +787,34 @@ mod tests {
 
     #[test]
     fn desktop_explicit_blit_uses_secondaries_only_schedule() {
-        assert!(desktop_frame_owned_by_explicit_blit(
+        assert!(desktop_secondaries_only(
             FrameRenderMode::Desktop,
+            true,
             true
         ));
-        assert!(!desktop_frame_owned_by_explicit_blit(
+        assert!(!desktop_secondaries_only(
             FrameRenderMode::Desktop,
+            false,
+            true
+        ));
+        assert!(!desktop_secondaries_only(
+            FrameRenderMode::VrSecondaryOnly,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn unavailable_window_skips_only_the_desktop_primary_view() {
+        assert!(desktop_secondaries_only(
+            FrameRenderMode::Desktop,
+            false,
             false
         ));
-        assert!(!desktop_frame_owned_by_explicit_blit(
-            FrameRenderMode::VrSecondaryOnly,
-            true
+        assert!(!desktop_secondaries_only(
+            FrameRenderMode::HmdMultiview,
+            false,
+            false
         ));
     }
 

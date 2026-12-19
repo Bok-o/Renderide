@@ -216,7 +216,7 @@ fn enqueue_submit_and_schedule_transient_release(
     submit_callbacks: Vec<Box<dyn FnOnce() + Send + 'static>>,
     retained_resources: GpuRetainedResources,
     transient_by_key: HashMap<GraphResolveKey, GraphResolvedResources>,
-) -> f64 {
+) -> Result<f64, GraphExecuteError> {
     let (submit_enqueue_ms, submit_token) = enqueue_primary_submit_batch(
         mv_ctx,
         all_cmds,
@@ -224,15 +224,15 @@ fn enqueue_submit_and_schedule_transient_release(
         submit_callbacks,
         retained_resources,
     );
-    if let Some(token) = submit_token {
-        mv_ctx.backend.schedule_transient_release_after_submit(
-            token,
-            transient_by_key.into_values().collect(),
-        );
-    } else {
+    let Some(token) = submit_token else {
+        // A later flush can succeed after a stall, but cannot recover a dropped render.
         release_transients_and_gc(mv_ctx, transient_by_key);
-    }
-    submit_enqueue_ms
+        return Err(GraphExecuteError::SubmitRejected);
+    };
+    mv_ctx
+        .backend
+        .schedule_transient_release_after_submit(token, transient_by_key.into_values().collect());
+    Ok(submit_enqueue_ms)
 }
 
 fn apply_per_view_hud_outputs(
@@ -291,7 +291,8 @@ impl CompiledRenderGraph {
                 target_is_swapchain,
                 backbuffer_view_holder.as_ref(),
             )
-        }?;
+        }
+        .inspect_err(|_| mv_ctx.backend.transient_pool_mut().abort_generation())?;
 
         let upload = drain_upload_for_submit(mv_ctx, upload_batch, queue_ref);
         mv_ctx.backend.record_frame_upload_stats(upload.stats);
@@ -346,7 +347,7 @@ impl CompiledRenderGraph {
             submit_callbacks,
             retained_resources,
             transient_by_key,
-        );
+        )?;
         logger::trace!(
             "graph submit enqueue timing: upload_drain_ms={:.3} upload_finish_ms={:.3} command_batch_assembly_ms={:.3} submit_enqueue_ms={:.3}",
             upload.drain_ms,

@@ -85,6 +85,7 @@ const IMGUI_INI_SAVE_RATE_SECS: f32 = 0.25;
 pub struct DebugHud {
     imgui: Context,
     renderer: ImguiWgpuRenderer,
+    renderer_format: wgpu::TextureFormat,
     last_frame_at: Instant,
     /// Lightweight FPS / wall / CPU-submit / GPU-idle metrics ([`FrameTimingHudSnapshot`]).
     frame_timing: Option<FrameTimingHudSnapshot>,
@@ -148,13 +149,12 @@ impl DebugHud {
         let imgui_ini_path = imgui_ini_path_from_config_save_path(&config_save_path);
         Self::load_imgui_ini_if_enabled(&mut imgui, &imgui_ini_path, &hud_settings);
 
-        let mut renderer_config = RendererConfig::new();
-        renderer_config.texture_format = surface_format;
-        let renderer = ImguiWgpuRenderer::new(&mut imgui, device, queue, renderer_config);
+        let renderer = Self::create_renderer(&mut imgui, device, queue, surface_format);
 
         Self {
             imgui,
             renderer,
+            renderer_format: surface_format,
             last_frame_at: Instant::now(),
             frame_timing: None,
             latest: None,
@@ -168,6 +168,17 @@ impl DebugHud {
             suppress_renderer_config_disk_writes,
             gpu_profiler_snapshot: crate::profiling::GpuProfilerSnapshot::default(),
         }
+    }
+
+    fn create_renderer(
+        imgui: &mut Context,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> ImguiWgpuRenderer {
+        let mut config = RendererConfig::new();
+        config.texture_format = format;
+        ImguiWgpuRenderer::new(imgui, device, queue, config)
     }
 
     /// Replaces the GPU profiler snapshot shown in the **GPU passes** tab.
@@ -409,6 +420,13 @@ impl DebugHud {
             extent: (width, height),
             profiler,
         } = target;
+        // The overlay uses the default surface view. Keep the UI context and
+        // rebuild its format-specific renderer after a surface replacement.
+        let format = backbuffer.texture().format();
+        if self.renderer_format != format {
+            self.renderer = Self::create_renderer(&mut self.imgui, device, queue, format);
+            self.renderer_format = format;
+        }
         self.apply_overlay_frame_io((width, height), input);
 
         let flags = OverlayFeatureFlags::from_settings(&self.renderer_settings);

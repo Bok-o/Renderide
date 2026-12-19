@@ -12,17 +12,17 @@ use crate::scene::RenderSpaceId;
 pub struct SecondaryCameraId {
     /// Render space containing the camera.
     pub render_space_id: RenderSpaceId,
-    /// Dense host camera renderable index within the render space.
-    pub renderable_index: i32,
+    /// Camera lifetime within the render space, stable across host row changes.
+    pub instance_id: u64,
 }
 
 impl SecondaryCameraId {
-    /// Builds a secondary-camera id from the host render-space and dense camera row.
+    /// Builds a secondary-camera id from the host render space and renderer-assigned instance.
     #[inline]
-    pub const fn new(render_space_id: RenderSpaceId, renderable_index: i32) -> Self {
+    pub const fn new(render_space_id: RenderSpaceId, instance_id: u64) -> Self {
         Self {
             render_space_id,
-            renderable_index,
+            instance_id,
         }
     }
 }
@@ -148,8 +148,8 @@ pub enum ViewId {
 impl ViewId {
     /// Builds the stable logical identity for one secondary camera view.
     #[inline]
-    pub const fn secondary_camera(render_space_id: RenderSpaceId, renderable_index: i32) -> Self {
-        Self::SecondaryCamera(SecondaryCameraId::new(render_space_id, renderable_index))
+    pub const fn secondary_camera(render_space_id: RenderSpaceId, instance_id: u64) -> Self {
+        Self::SecondaryCamera(SecondaryCameraId::new(render_space_id, instance_id))
     }
 
     /// Builds the stable logical identity for one camera portal view.

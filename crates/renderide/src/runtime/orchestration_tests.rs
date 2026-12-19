@@ -105,6 +105,69 @@ fn dispatch_shutdown_sets_shutdown_requested() {
 }
 
 #[test]
+fn texture_rejections_complete_each_upload_without_acknowledging_deferrals() {
+    use crate::shared::{
+        SetCubemapData, SetTexture2DData, SetTexture3DData, TextureUpdateResultType,
+        UnloadTexture2D,
+    };
+
+    let (mut host, mut rt) = test_runtime_connected_ipc();
+    let mut replies = Vec::new();
+    host.poll_into(&mut replies);
+    let oversized = || SharedMemoryBufferDescriptor {
+        length: 256 * 1024 * 1024 + 1,
+        ..Default::default()
+    };
+    rt.handle_ipc_command(RendererCommand::SetTexture2DData(SetTexture2DData {
+        asset_id: 1,
+        data: oversized(),
+        ..Default::default()
+    }));
+    rt.handle_ipc_command(RendererCommand::SetTexture3DData(SetTexture3DData {
+        asset_id: 2,
+        data: oversized(),
+        ..Default::default()
+    }));
+    rt.handle_ipc_command(RendererCommand::SetCubemapData(SetCubemapData {
+        asset_id: 3,
+        data: oversized(),
+        ..Default::default()
+    }));
+    rt.handle_ipc_command(RendererCommand::SetTexture2DData(SetTexture2DData {
+        asset_id: 4,
+        data: SharedMemoryBufferDescriptor {
+            length: 16,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    host.poll_into(&mut replies);
+    let [
+        RendererCommand::SetTexture2DResult(a),
+        RendererCommand::SetTexture3DResult(b),
+        RendererCommand::SetCubemapResult(c),
+    ] = replies.as_slice()
+    else {
+        panic!("unexpected upload replies: {replies:?}");
+    };
+    assert_eq!([a.asset_id, b.asset_id, c.asset_id], [1, 2, 3]);
+    assert_eq!(
+        [a.r#type.0, b.r#type.0, c.r#type.0],
+        [TextureUpdateResultType::DATA_UPLOAD; 3]
+    );
+    assert!(!a.instance_changed && !b.instance_changed && !c.instance_changed);
+
+    rt.handle_ipc_command(RendererCommand::UnloadTexture2D(UnloadTexture2D {
+        asset_id: 4,
+    }));
+    host.poll_into(&mut replies);
+    assert!(
+        matches!(replies.as_slice(), [RendererCommand::SetTexture2DResult(result)]
+        if result.asset_id == 4 && result.r#type.0 == TextureUpdateResultType::DATA_UPLOAD)
+    );
+}
+
+#[test]
 fn dispatch_frame_submit_updates_lockstep_fields() {
     let mut rt = test_runtime_standalone();
     rt.test_set_shared_memory("test_shm");
@@ -297,6 +360,63 @@ fn one_credit_begin_frame_preserves_current_submit_for_render() {
     assert!(rt.awaiting_frame_submit());
     assert!(!rt.pending_frame_submit_render());
     assert!(!rt.should_render_frame());
+}
+
+#[test]
+fn headless_capture_wait_allows_mesh_acks_before_frame_finalization() {
+    let (mut host, mut rt) = test_runtime_connected_ipc();
+    rt.test_set_shared_memory("test_headless_capture_wait");
+    apply_running_command(
+        &mut rt,
+        RendererCommand::RendererEngineReady(RendererEngineReady::default()),
+    );
+    rt.apply_frame_submit_data(FrameSubmitData {
+        frame_index: 101,
+        ..Default::default()
+    });
+    let mut replies = Vec::new();
+    host.poll_into(&mut replies);
+    assert!(rt.should_send_one_credit_begin_frame());
+
+    // While a headless draw waits for its pipeline, the current submit stays
+    // renderable. An empty upload needs no GPU, but still requires a host ack.
+    assert!(host.send_background(RendererCommand::MeshUploadData(
+        crate::shared::MeshUploadData {
+            asset_id: 42,
+            ..Default::default()
+        }
+    )));
+    // The inbound pump runs on a separate thread. Give it time to deliver the
+    // upload while checking that every intervening tick keeps the frame open.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        rt.tick_frame_wall_clock_begin(Instant::now());
+        let outcome = rt.tick_one_frame_lockstep_only(None, InputState::default());
+        assert!(!outcome.shutdown_requested && !outcome.fatal_error);
+        assert!(rt.did_integrate_assets_this_tick());
+        assert!(rt.pending_frame_submit_render());
+        assert!(!rt.awaiting_frame_submit());
+        host.poll_into(&mut replies);
+        if !replies.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mesh ack timed out");
+        std::thread::yield_now();
+    }
+    assert!(
+        matches!(replies.as_slice(), [RendererCommand::MeshUploadResult(result)]
+            if result.asset_id == 42 && result.instance_changed),
+        "expected the mesh ack alone, got {replies:?}"
+    );
+
+    rt.note_frame_render_attempted();
+    rt.tick_frame_wall_clock_begin(Instant::now());
+    rt.tick_one_frame_lockstep_only(None, InputState::default());
+    host.poll_into(&mut replies);
+    assert!(
+        matches!(replies.as_slice(), [RendererCommand::FrameStartData(start)]
+        if start.last_frame_index == 101)
+    );
 }
 
 #[test]
@@ -589,6 +709,50 @@ fn ipc_init_renderer_init_data_moves_to_init_received() {
 }
 
 #[test]
+fn ipc_init_shutdown_bypasses_finalization_and_discards_deferred_commands() {
+    for shutdown in [
+        RendererCommand::RendererShutdownRequest(Default::default()),
+        RendererCommand::RendererShutdown(Default::default()),
+    ] {
+        let mut rt = test_runtime_ipc_shape();
+        rt.handle_ipc_command(RendererCommand::RendererInitData(test_renderer_init_data()));
+        rt.handle_ipc_command(RendererCommand::RendererEngineReady(Default::default()));
+        rt.handle_ipc_command(shutdown);
+        assert!(rt.shutdown_requested());
+        assert!(!rt.fatal_error());
+        assert!(!rt.host_lockstep_activated());
+        assert_eq!(rt.ipc_state.deferred_pre_finalize_command_count(), 0);
+        assert!(rt.ipc_state.init_received_at.is_none());
+    }
+}
+
+#[test]
+fn ipc_init_slow_finalization_preserves_deferred_commands_until_replay() {
+    let mut rt = test_runtime_ipc_shape();
+    let start = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+    rt.handle_timed_ipc_command(crate::ipc::TimedRendererCommand::new(
+        RendererCommand::RendererInitData(test_renderer_init_data()),
+        start,
+    ));
+    rt.handle_ipc_command(RendererCommand::RendererEngineReady(Default::default()));
+    rt.handle_ipc_command(RendererCommand::KeepAlive(KeepAlive::default()));
+    rt.poll_ipc();
+    assert!(!rt.fatal_error());
+    assert!(!rt.shutdown_requested());
+    assert_eq!(rt.init_state(), crate::frontend::InitState::InitReceived);
+    assert_eq!(rt.ipc_state.deferred_pre_finalize_command_count(), 1);
+    assert_eq!(rt.ipc_state.finalize_wait_warning(Instant::now()), None);
+    assert!(!rt.host_lockstep_activated());
+
+    rt.handle_ipc_command(RendererCommand::RendererInitFinalizeData(
+        RendererInitFinalizeData::default(),
+    ));
+    assert!(rt.host_lockstep_activated());
+    assert_eq!(rt.ipc_state.deferred_pre_finalize_command_count(), 0);
+    assert!(!rt.fatal_error());
+}
+
+#[test]
 fn ipc_init_empty_shared_memory_prefix_installs_available_accessor() {
     let mut rt = test_runtime_ipc_shape();
     let mut init = test_renderer_init_data();
@@ -700,6 +864,7 @@ fn ipc_init_engine_ready_defers_until_finalize() {
     assert_eq!(rt.init_state(), crate::frontend::InitState::Finalized);
     assert!(rt.host_lockstep_activated());
     assert_eq!(rt.ipc_state.deferred_pre_finalize_command_count(), 0);
+    assert!(rt.ipc_state.init_received_at.is_none());
 }
 
 #[test]

@@ -14,10 +14,8 @@
 //!
 //! # Shutdown
 //!
-//! [`DriverThread`]'s `Drop` impl pushes a [`submit_batch::DriverMessage::Shutdown`]
-//! sentinel and joins the thread. Any batches queued after shutdown will never run, but
-//! in practice no caller pushes during shutdown because the renderer's frame loop has
-//! already exited by the time [`crate::gpu::GpuContext`] drops.
+//! Closing the ring rejects new batches immediately. The worker drains accepted work and
+//! exits. If a driver call never returns, shutdown stops waiting after a fixed deadline.
 
 mod error;
 mod ring;
@@ -27,11 +25,12 @@ mod surface_counters;
 mod watchdog;
 mod worker;
 mod xr_finalize;
+mod xr_swapchain;
 
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +38,7 @@ use crate::crash_context;
 use crate::gpu::flight_recorder::{
     GpuFlightCallResult, GpuFlightDriverStage, GpuFlightEventKind, GpuFlightRecorder,
 };
-use crate::gpu::sync::device_health::GpuDeviceHealth;
+use crate::gpu::sync::device_health::{DriverWait, GpuDeviceHealth};
 use crate::log_throttle::LogThrottle;
 pub use error::DriverError;
 pub use submit_batch::{DriverSubmitKind, SubmitBatch, SubmitWait};
@@ -50,12 +49,13 @@ pub use xr_finalize::{
     XrFinalizeSignal, XrFinalizeWork, XrProjectionDepthFinalize, XrProjectionFinalize,
     wait_for_finalize,
 };
+pub(crate) use xr_finalize::{is_xr_loss_error, wait_for_previous_finalize};
+pub(crate) use xr_swapchain::XrSwapchain;
 
 use error::DriverErrorState;
-use ring::BoundedRing;
-use submit_batch::DriverMessage;
+use ring::{BoundedRing, PushError};
 use submit_counters::SubmitCounters;
-use surface_counters::SurfaceCounters;
+use surface_counters::{PresentWaitError, SurfaceCounters};
 
 /// Number of driver-thread submit batches in the normal desktop offscreen presentation path.
 ///
@@ -66,54 +66,109 @@ pub const DESKTOP_SUBMIT_BATCHES_PER_VISIBLE_FRAME: usize = 2;
 /// Number of visible frames the driver ring may cover before applying producer backpressure.
 pub const DRIVER_VISIBLE_FRAMES_IN_FLIGHT: usize = 2;
 
-/// Maximum number of submit batches queued in the ring at once.
+/// Normal submit budget. A surface and an XR frame can each require one final
+/// batch even when the normal queue is full.
 pub const RING_CAPACITY: usize =
     DESKTOP_SUBMIT_BATCHES_PER_VISIBLE_FRAME * DRIVER_VISIBLE_FRAMES_IN_FLIGHT;
+const FRAME_COMPLETION_SLOTS: usize = 2;
 
 const SLOW_DRIVER_ENQUEUE_THRESHOLD: Duration = Duration::from_millis(2);
 static SLOW_DRIVER_ENQUEUE_LOG: LogThrottle = LogThrottle::new();
+static REJECTED_SUBMIT_LOG: LogThrottle = LogThrottle::new();
+/// Maximum time spent in one blocking call before returning to the app loop.
+pub(crate) const DRIVER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const DRIVER_STALL_FAIL_TIMEOUT: Duration = Duration::from_secs(30);
+const DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A temporary stall skips GPU work for this tick. Only a failed driver needs shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DriverWaitError {
+    /// The worker is still alive and can finish its outstanding work.
+    #[error("GPU driver not ready, retry next frame")]
+    NotReady,
+    /// The worker exited, disconnected, or exceeded the continuous stall limit.
+    #[error("GPU driver failed")]
+    Failed,
+}
 
 /// Cloneable producer handle for non-primary driver-thread submits.
 ///
 /// Use this from subsystems that need ordered `Queue::submit` ownership but do not own the full
 /// [`DriverThread`] lifecycle. It shares the same bounded ring and counters as the main submit path.
-#[derive(Clone)]
-pub(crate) struct DriverSubmitter {
-    ring: Arc<BoundedRing<DriverMessage>>,
-    surface_counters: Arc<SurfaceCounters>,
-    submit_counters: Arc<SubmitCounters>,
+pub(crate) type DriverSubmitter = Arc<DriverQueue>;
+
+/// Shared queue state. Cloning a producer for fallback presentation only copies one Arc.
+pub(crate) struct DriverQueue {
+    ring: BoundedRing<Box<SubmitBatch>>,
+    surface_counters: SurfaceCounters,
+    submit_counters: SubmitCounters,
     device_health: Arc<GpuDeviceHealth>,
     flight_recorder: Arc<GpuFlightRecorder>,
 }
 
-impl DriverSubmitter {
-    /// Enqueues a batch for the driver thread, returning its submit token.
-    pub(crate) fn submit(&self, batch: SubmitBatch) -> Option<SubmitToken> {
-        submit_to_driver_ring(self.submit_queue_refs(), batch)
+impl DriverQueue {
+    fn new(device_health: Arc<GpuDeviceHealth>, flight_recorder: Arc<GpuFlightRecorder>) -> Self {
+        Self {
+            ring: BoundedRing::new(RING_CAPACITY),
+            surface_counters: SurfaceCounters::default(),
+            submit_counters: SubmitCounters::default(),
+            device_health,
+            flight_recorder,
+        }
     }
 
-    fn submit_queue_refs(&self) -> SubmitQueueRefs<'_> {
-        SubmitQueueRefs {
-            ring: &self.ring,
-            surface_counters: &self.surface_counters,
-            submit_counters: &self.submit_counters,
-            device_health: &self.device_health,
-            flight_recorder: &self.flight_recorder,
+    /// Enqueues a batch for the driver thread, returning its submit token.
+    pub(crate) fn submit(&self, batch: SubmitBatch) -> Option<SubmitToken> {
+        submit_to_driver_ring(self, batch, DRIVER_WAIT_TIMEOUT)
+    }
+
+    /// Poll instead of sleeping through another full wait on each stalled frame.
+    fn ready_at(&self, now: Instant) -> Result<(), DriverWaitError> {
+        if self.device_health.driver_failed() || self.ring.is_closed() {
+            return Err(DriverWaitError::Failed);
         }
+        if let Some((since, wait)) = self.device_health.driver_stall() {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed < DRIVER_STALL_FAIL_TIMEOUT {
+                return Err(DriverWaitError::NotReady);
+            }
+            self.fail(&format!(
+                "no GPU driver progress for {elapsed:?} after {wait:?} timeout"
+            ));
+            return Err(DriverWaitError::Failed);
+        }
+        Ok(())
+    }
+
+    fn timeout(&self, wait: DriverWait, generation: u64) -> DriverWaitError {
+        self.device_health.note_driver_timeout(wait, generation);
+        self.ready_at(Instant::now())
+            .err()
+            .unwrap_or(DriverWaitError::NotReady)
+    }
+
+    fn note_submit_done(&self) {
+        self.submit_counters.note_submit_done();
+        self.device_health.note_driver_progress();
+    }
+
+    fn note_presented(&self) {
+        self.surface_counters.note_presented();
+        self.device_health.note_driver_progress();
+    }
+
+    /// Stop all producers and present waiters, including clones held by background jobs.
+    fn fail(&self, reason: &str) {
+        self.device_health.mark_driver_failed(reason);
+        self.ring.close();
+        self.surface_counters.close();
     }
 }
 
 /// Handle to the driver thread owned by [`crate::gpu::GpuContext`].
-///
-/// `Drop` pushes a shutdown sentinel and joins the thread, so consumers do not need to
-/// call any explicit shutdown API.
 pub struct DriverThread {
-    ring: Arc<BoundedRing<DriverMessage>>,
+    submitter: DriverSubmitter,
     errors: Arc<DriverErrorState>,
-    surface_counters: Arc<SurfaceCounters>,
-    submit_counters: Arc<SubmitCounters>,
-    device_health: Arc<GpuDeviceHealth>,
-    flight_recorder: Arc<GpuFlightRecorder>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -132,50 +187,26 @@ impl DriverThread {
         device_health: Arc<GpuDeviceHealth>,
         flight_recorder: Arc<GpuFlightRecorder>,
     ) -> std::io::Result<Self> {
-        let ring = Arc::new(BoundedRing::<DriverMessage>::new(RING_CAPACITY));
+        let submitter = Arc::new(DriverQueue::new(device_health, flight_recorder));
         let errors = Arc::new(DriverErrorState::default());
-        let surface_counters = Arc::new(SurfaceCounters::default());
-        let submit_counters = Arc::new(SubmitCounters::default());
-
-        let ring_clone = Arc::clone(&ring);
+        let worker_state = Arc::clone(&submitter);
         let errors_clone = Arc::clone(&errors);
-        let surface_counters_clone = Arc::clone(&surface_counters);
-        let submit_counters_clone = Arc::clone(&submit_counters);
-        let flight_recorder_clone = Arc::clone(&flight_recorder);
         let handle = thread::Builder::new()
             .name("renderer-driver".to_string())
             .spawn(move || {
-                worker::driver_loop(
-                    ring_clone,
-                    queue,
-                    gpu_queue_access_gate,
-                    errors_clone,
-                    surface_counters_clone,
-                    submit_counters_clone,
-                    flight_recorder_clone,
-                );
+                worker::driver_loop(worker_state, queue, gpu_queue_access_gate, errors_clone);
             })?;
 
         Ok(Self {
-            ring,
+            submitter,
             errors,
-            surface_counters,
-            submit_counters,
-            device_health,
-            flight_recorder,
             handle: Some(handle),
         })
     }
 
     /// Returns a cloneable producer handle for background driver-thread submits.
     pub(crate) fn submitter(&self) -> DriverSubmitter {
-        DriverSubmitter {
-            ring: Arc::clone(&self.ring),
-            surface_counters: Arc::clone(&self.surface_counters),
-            submit_counters: Arc::clone(&self.submit_counters),
-            device_health: Arc::clone(&self.device_health),
-            flight_recorder: Arc::clone(&self.flight_recorder),
-        }
+        Arc::clone(&self.submitter)
     }
 
     /// Enqueues a batch for the driver thread to submit and present, returning its submit token.
@@ -185,22 +216,27 @@ impl DriverThread {
     /// so [`Self::wait_for_previous_present`] can gate the next acquire precisely on the
     /// previous present completing (rather than flushing the whole ring).
     ///
-    /// Returns [`None`] if the driver thread has exited (clean shutdown or panic), in which case
-    /// the batch is dropped rather than blocking the caller forever; the existing
-    /// [`Self::take_pending_error`] path surfaces the underlying failure to the main
-    /// render loop on the next tick.
+    /// Returns [`None`] if the driver has shut down, panicked or stopped making progress.
     pub fn submit(&self, batch: SubmitBatch) -> Option<SubmitToken> {
-        submit_to_driver_ring(self.submit_queue_refs(), batch)
+        self.submitter.submit(batch)
     }
 
-    fn submit_queue_refs(&self) -> SubmitQueueRefs<'_> {
-        SubmitQueueRefs {
-            ring: &self.ring,
-            surface_counters: &self.surface_counters,
-            submit_counters: &self.submit_counters,
-            device_health: &self.device_health,
-            flight_recorder: &self.flight_recorder,
+    /// Nonblocking shutdown probe. The app owns the cooperative shutdown deadline.
+    pub(in crate::gpu) fn present_pending(&self) -> bool {
+        self.submitter.surface_counters.in_flight_count() != 0
+    }
+
+    /// Nonblocking frame-boundary check, including frames that skip all GPU work.
+    pub(in crate::gpu) fn ready(&self) -> Result<(), DriverWaitError> {
+        if self
+            .handle
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            self.submitter
+                .fail("submit/present worker exited unexpectedly");
         }
+        self.submitter.ready_at(Instant::now())
     }
 
     /// Blocks until every previously-submitted surface-carrying batch has reached
@@ -210,8 +246,28 @@ impl DriverThread {
     /// single-outstanding-surface-texture invariant without draining the full driver ring.
     /// Unlike [`Self::flush`] this does not block on non-surface batches or on the driver's
     /// current non-present work -- only on the specific "previous present completed" event.
-    pub fn wait_for_previous_present(&self) {
-        self.surface_counters.wait_for_present_catchup(0);
+    /// Both a temporary stall and a permanent failure forbid another acquire.
+    pub fn wait_for_previous_present(&self) -> Result<(), DriverWaitError> {
+        self.wait_for_present(DRIVER_WAIT_TIMEOUT)
+    }
+
+    fn wait_for_present(&self, timeout: Duration) -> Result<(), DriverWaitError> {
+        self.ready()?;
+        let generation = self.submitter.device_health.progress_generation();
+        match self
+            .submitter
+            .surface_counters
+            .wait_for_present_catchup(0, timeout)
+        {
+            Ok(()) => Ok(()),
+            Err(PresentWaitError::Closed) => {
+                self.submitter.fail("present worker disconnected");
+                Err(DriverWaitError::Failed)
+            }
+            Err(PresentWaitError::TimedOut) => {
+                Err(self.submitter.timeout(DriverWait::Present, generation))
+            }
+        }
     }
 
     /// Drains and returns any pending driver-thread error, leaving the slot empty.
@@ -225,12 +281,12 @@ impl DriverThread {
     /// Snapshot of the (pushed, done) submit counters, suitable for a Tracy backlog plot.
     /// The gap `pushed - done` is the number of batches the driver still owes the producer.
     pub fn submit_counter_snapshot(&self) -> (u64, u64) {
-        self.submit_counters.snapshot()
+        self.submitter.submit_counters.snapshot()
     }
 
     /// Returns `true` once the driver has returned from `Queue::submit` for `token`.
     pub fn is_submit_done(&self, token: SubmitToken) -> bool {
-        self.submit_counters.is_submit_done(token)
+        self.submitter.submit_counters.is_submit_done(token)
     }
 
     /// Blocks the caller until the driver thread has processed every batch currently in
@@ -242,88 +298,81 @@ impl DriverThread {
     /// earlier batch's `Queue::submit` (and present, if any) has already run. Used by
     /// the headless readback path to establish a happens-before edge with the render
     /// work before issuing the texture-to-buffer copy on the main thread.
-    pub fn flush(&self) {
+    /// A timeout abandons only this readback. Its accepted barrier stays in FIFO order.
+    pub fn flush(&self) -> Result<(), DriverWaitError> {
+        self.flush_with_timeout(DRIVER_WAIT_TIMEOUT)
+    }
+
+    fn flush_with_timeout(&self, timeout: Duration) -> Result<(), DriverWaitError> {
+        self.ready()?;
+        let generation = self.submitter.device_health.progress_generation();
+        let deadline = Instant::now() + timeout;
         let (wait, rx) = SubmitWait::new();
-        let batch = SubmitBatch {
-            submit_kind: DriverSubmitKind::Flush,
-            command_buffers: Vec::new(),
-            retained_resources: crate::gpu::GpuRetainedResources::new(),
-            surface_texture: None,
-            on_submitted_work_done: Vec::new(),
-            frame_timing: None,
-            frame_bracket_readback: None,
-            wait: Some(wait),
-            xr_finalize: None,
-            frame_seq: 0,
-        };
-        if self.submit(batch).is_none() {
-            // Driver thread is gone; no signal will ever arrive, so skip the wait.
-            return;
+        if submit_to_driver_ring(&self.submitter, SubmitBatch::flush(wait), timeout).is_none() {
+            self.ready()?;
+            return Err(DriverWaitError::NotReady);
         }
-        // Any recv error (channel disconnected due to panic inside the driver) is treated
-        // as "driver no longer running" -- callers handle that via the separate error slot.
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(self.submitter.timeout(DriverWait::Flush, generation))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.submitter.fail("driver flush disconnected");
+                Err(DriverWaitError::Failed)
+            }
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-struct SubmitQueueRefs<'a> {
-    ring: &'a Arc<BoundedRing<DriverMessage>>,
-    surface_counters: &'a Arc<SurfaceCounters>,
-    submit_counters: &'a Arc<SubmitCounters>,
-    device_health: &'a Arc<GpuDeviceHealth>,
-    flight_recorder: &'a Arc<GpuFlightRecorder>,
-}
-
 fn submit_to_driver_ring(
-    submit_queue: SubmitQueueRefs<'_>,
+    submit_queue: &DriverQueue,
     batch: SubmitBatch,
+    timeout: Duration,
 ) -> Option<SubmitToken> {
     let has_surface = batch.surface_texture.is_some();
     let has_xr_finalize = batch.xr_finalize.is_some();
     let submit_kind = batch.submit_kind;
     let command_buffers = batch.command_buffers.len();
     let frame_seq = batch.frame_seq;
+    // Do not strand an acquired surface or an open XR frame behind backpressure.
+    // There is at most one of each, and they still execute in the same FIFO.
+    let completing_frame = has_surface || has_xr_finalize;
+    match submit_queue.ready_at(Instant::now()) {
+        Err(DriverWaitError::Failed) => submit_queue.ring.close(),
+        Err(DriverWaitError::NotReady) if !completing_frame => return None,
+        _ => {}
+    }
+    let reserved = if completing_frame {
+        FRAME_COMPLETION_SLOTS
+    } else {
+        0
+    };
+    let generation = submit_queue.device_health.progress_generation();
+    let enqueue_start = Instant::now();
+    let pushed = submit_queue
+        .ring
+        .push_with(Box::new(batch), timeout, reserved, || {
+            if has_surface {
+                submit_queue.surface_counters.note_submitted();
+            }
+            submit_queue.submit_counters.note_pushed()
+        });
+    let token = match pushed {
+        Ok(token) => token,
+        Err(PushError::Closed(batch)) => {
+            reject_batch(submit_queue, *batch);
+            return None;
+        }
+        Err(PushError::TimedOut(_batch)) => {
+            submit_queue.timeout(DriverWait::RingSpace, generation);
+            return None;
+        }
+    };
     if has_surface {
-        submit_queue.surface_counters.note_submitted();
         crate::profiling::plot_surface_in_flight_count(
             submit_queue.surface_counters.in_flight_count(),
         );
-    }
-    let token = submit_queue.submit_counters.note_pushed();
-    let enqueue_start = Instant::now();
-    if let Err(dropped) = submit_queue
-        .ring
-        .push(DriverMessage::Submit(Box::new(batch)))
-    {
-        if has_surface && submit_queue.device_health.is_lost() {
-            logger::warn!(
-                "driver thread exited after device loss; presenting abandoned surface texture before dropping submit batch"
-            );
-            dropped.present_surface_texture_after_device_loss();
-        }
-        if has_surface {
-            // Roll back the submitted counter so `wait_for_previous_present` does not
-            // wait on a present that will never happen.
-            submit_queue.surface_counters.note_presented();
-            crate::profiling::plot_surface_in_flight_count(
-                submit_queue.surface_counters.in_flight_count(),
-            );
-        }
-        // Mirror the rollback for the submit counter so the backlog plot does not
-        // show a phantom in-flight batch.
-        submit_queue.submit_counters.note_submit_done();
-        logger::warn!("driver thread exited; dropping submit batch");
-        record_driver_event(
-            submit_queue,
-            GpuFlightDriverStage::DroppedAfterExit,
-            frame_seq,
-            command_buffers,
-            has_surface,
-            has_xr_finalize,
-            GpuFlightCallResult::failed_static("driver_thread_exited"),
-        );
-        return None;
     }
     record_driver_event(
         submit_queue,
@@ -363,8 +412,34 @@ fn submit_to_driver_ring(
     Some(token)
 }
 
+fn reject_batch(driver: &DriverQueue, mut batch: SubmitBatch) {
+    if let Some(occurrence) = REJECTED_SUBMIT_LOG.should_log(4, 64) {
+        logger::warn!(
+            "GPU driver closed or unresponsive, dropping {} batch (frame={} occurrence={occurrence})",
+            batch.submit_kind.label(),
+            batch.frame_seq
+        );
+    }
+    record_driver_event(
+        driver,
+        GpuFlightDriverStage::DroppedAfterExit,
+        batch.frame_seq,
+        batch.command_buffers.len(),
+        batch.surface_texture.is_some(),
+        batch.xr_finalize.is_some(),
+        GpuFlightCallResult::failed_static("driver_thread_exited"),
+    );
+    if (driver.device_health.driver_failed() || driver.device_health.is_lost())
+        && let Some(surface) = batch.surface_texture.take()
+    {
+        // Neither present nor discard can safely re-enter a wedged GPU from
+        // the producer. GpuContext abandons the parent surface at shutdown.
+        let _abandoned = std::mem::ManuallyDrop::new(surface);
+    }
+}
+
 fn record_driver_event(
-    submit_queue: SubmitQueueRefs<'_>,
+    submit_queue: &DriverQueue,
     stage: GpuFlightDriverStage,
     frame_seq: u64,
     command_buffers: usize,
@@ -388,22 +463,52 @@ fn record_driver_event(
         });
 }
 
-impl Drop for DriverThread {
-    fn drop(&mut self) {
-        let (pushed, done) = self.submit_counters.snapshot();
+impl DriverThread {
+    /// Called before surface teardown so a timed-out join can still trigger abandonment.
+    pub(in crate::gpu) fn shutdown(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        self.submitter.ring.close();
+        let (pushed, done) = self.submit_counter_snapshot();
         logger::info!(
             "driver thread shutdown requested: backlog={} pushed={} done={} ring_depth={}",
             pushed.saturating_sub(done),
             pushed,
             done,
-            self.ring.depth(),
+            self.submitter.ring.depth(),
         );
-        // If the driver thread is already gone, the push is a no-op; either way the
-        // subsequent join completes once the worker function returns.
-        let _ = self.ring.push(DriverMessage::Shutdown);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        match join_with_timeout(handle, DRIVER_SHUTDOWN_TIMEOUT) {
+            Ok(()) => logger::info!("driver thread joined"),
+            Err(error) => {
+                logger::error!("driver thread shutdown failed: {error}");
+                self.submitter
+                    .fail("driver thread did not shut down cleanly");
+            }
         }
-        logger::info!("driver thread joined");
+    }
+}
+
+impl Drop for DriverThread {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Native thread cleanup can still block after `JoinHandle::is_finished` becomes true.
+/// Keep the join itself off the app thread. On timeout the helper owns the worker until exit.
+fn join_with_timeout(handle: thread::JoinHandle<()>, timeout: Duration) -> Result<(), String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("renderer-driver-join".to_owned())
+        .spawn(move || {
+            let _ = tx.send(handle.join().is_ok());
+        })
+        .map_err(|error| format!("could not start join thread: {error}"))?;
+    match rx.recv_timeout(timeout) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("worker panicked".to_owned()),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!("join timed out after {timeout:?}")),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("join thread disconnected".to_owned()),
     }
 }

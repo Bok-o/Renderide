@@ -8,9 +8,9 @@ use crate::shared::RenderTransform;
 
 use super::host_camera_frame::HostCameraFrame;
 
-/// Clamps scale for view matrix construction: if any axis is nearly zero, use unit scale.
+/// Use unit scale when any axis is non-finite or nearly zero.
 pub fn filter_scale_legacy(scale: Vec3) -> Vec3 {
-    if scale.x.min(scale.y).min(scale.z) <= 1e-8 {
+    if !scale.is_finite() || scale.x.min(scale.y).min(scale.z) <= 1e-8 {
         Vec3::splat(1.0)
     } else {
         scale

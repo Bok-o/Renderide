@@ -112,27 +112,25 @@ pub fn host_camera_frame_for_camera_portal(
         has_far_clip_override,
     );
     let source_proj = camera_portal_projection(source, clip, has_far_clip_override);
-    let (view, world_position, clip_plane_position, clip_plane_normal) = match mode {
+    let (view, clip_plane_position, clip_plane_normal) = match mode {
         CameraPortalMode::Mirror => {
             let plane = mirror_plane_from_surface(surface.world_matrix, state)?;
             let reflection = reflection_matrix(plane.normal, plane.position, state.plane_offset);
-            let view = source.view * reflection;
-            let world_position = reflection.transform_point3(source.world_position);
-            (view, world_position, plane.position, plane.normal)
+            (source.view * reflection, plane.position, plane.normal)
         }
-        CameraPortalMode::Portal => {
-            let normal = normalize_vec3(-state.portal_plane_normal)?;
-            (
-                source.view * state.portal_transform,
-                state
-                    .portal_transform
-                    .transform_point3(source.world_position),
-                state.portal_plane_position,
-                normal,
-            )
-        }
+        CameraPortalMode::Portal => (
+            source.view * state.portal_transform,
+            state.portal_plane_position,
+            normalize_vec3(-state.portal_plane_normal)?,
+        ),
     };
-    if !matrix_is_valid_camera_basis(view) || !world_position.is_finite() {
+    if !matrix_is_valid_camera_basis(view) {
+        return None;
+    }
+    // The portal transform maps world points into the source view's space. The eye
+    // used for sorting and shading is the origin mapped back through the final view.
+    let world_position = view.inverse().transform_point3(Vec3::ZERO);
+    if !world_position.is_finite() {
         return None;
     }
     let camera_plane = camera_space_plane(
@@ -173,15 +171,12 @@ fn camera_portal_clip(
     override_far_clip_value: f32,
     has_far_clip_override: bool,
 ) -> CameraClipPlanes {
-    if !has_far_clip_override {
-        return source;
-    }
-    let far = if override_far_clip_value.is_finite() {
-        override_far_clip_value.max(source.near + 1e-4)
+    let far = if has_far_clip_override && override_far_clip_value.is_finite() {
+        override_far_clip_value
     } else {
         source.far
     };
-    CameraClipPlanes::new(source.near, far)
+    CameraClipPlanes::ordered(source.near, far)
 }
 
 fn camera_portal_projection(
@@ -392,6 +387,56 @@ mod tests {
         let oblique = oblique_reverse_z_projection(proj, near_plane).expect("oblique projection");
 
         assert!(oblique.abs_diff_eq(proj, 1e-5));
+    }
+
+    #[test]
+    fn portal_far_override_stays_beyond_large_near_plane() {
+        let source = CameraClipPlanes::new(2048.0, 4096.0);
+        let clip = super::camera_portal_clip(source, 10.0, true);
+        assert_eq!(clip.near, source.near);
+        assert!(clip.far.is_finite() && clip.far > clip.near);
+        assert_eq!(super::camera_portal_clip(source, f32::NAN, true), source);
+    }
+
+    #[test]
+    fn translated_portal_eye_maps_to_the_final_view_origin() {
+        let clip = CameraClipPlanes::new(0.05, 500.0);
+        let position = Vec3::new(2.0, 1.0, 5.0);
+        let translation = Vec3::new(3.0, -2.0, 1.0);
+        let source = CameraPortalSourceView::symmetric_perspective(
+            source_eye(position, clip),
+            clip,
+            Viewport::new(1280, 720),
+            60.0,
+        );
+        let state = CameraPortalState {
+            portal_transform: Mat4::from_translation(translation),
+            portal_plane_normal: Vec3::Z,
+            ..Default::default()
+        };
+        let frame = host_camera_frame_for_camera_portal(
+            &HostCameraFrame::default(),
+            &state,
+            source,
+            CameraPortalSurface::new(Mat4::IDENTITY),
+            CameraPortalMode::Portal,
+            false,
+        )
+        .expect("translated portal frame");
+
+        let eye = frame.explicit_view.expect("portal eye");
+        assert!(
+            eye.view
+                .transform_point3(eye.world_position)
+                .abs_diff_eq(Vec3::ZERO, 1e-5)
+        );
+        assert!(eye.world_position.abs_diff_eq(position - translation, 1e-5));
+        assert_eq!(frame.view_origin_world(), eye.world_position);
+        assert_eq!(
+            frame.camera_world_pair(),
+            (eye.world_position, eye.world_position)
+        );
+        assert_eq!(frame.eye_world_position, Some(eye.world_position));
     }
 
     #[test]

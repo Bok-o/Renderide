@@ -1,62 +1,145 @@
-//! Maps host [`SetTexture2DFormat`](crate::shared::SetTexture2DFormat) to [`wgpu::TextureFormat`] for new textures.
-//!
-//! **BC1 / BC3:** When [`wgpu::Features::TEXTURE_COMPRESSION_BC`] is present, these resolve to native
-//! BC formats; otherwise CPU [`decode_mip_to_rgba8`](crate::assets::texture::decode::decode_mip_to_rgba8)
-//! is used. **BC3nm** tangent-X-in-alpha is handled in WGSL (`normal_decode`).
+//! Resolve storage before allocation using the device's enabled sampling and compression features.
 
-use crate::shared::{ColorProfile, SetCubemapFormat, SetTexture2DFormat, SetTexture3DFormat};
+use crate::shared::{
+    ColorProfile, SetCubemapFormat, SetTexture2DFormat, SetTexture3DFormat, TextureFormat,
+};
 
-use super::super::decode::needs_rgba8_decode_before_upload;
+use super::super::decode::needs_rgba8_unpack;
 use super::super::format::pick_wgpu_storage_format;
 
 /// Decides GPU storage format for a new 2D texture from host [`SetTexture2DFormat`].
-///
-/// Uses native compressed/uncompressed `wgpu` formats when supported; falls back to RGBA8 when
-/// compression features are missing or the host layout needs swizzle ([`needs_rgba8_decode_before_upload`]).
 pub fn resolve_texture2d_wgpu_format(
-    device: &wgpu::Device,
+    features: wgpu::Features,
     fmt: &SetTexture2DFormat,
 ) -> wgpu::TextureFormat {
-    if needs_rgba8_decode_before_upload(device, fmt.format) {
-        return rgba8_fallback_format(fmt.profile);
-    }
-    if let Some(f) = pick_wgpu_storage_format(device, fmt.format, fmt.profile) {
-        return f;
-    }
-    rgba8_fallback_format(fmt.profile)
+    resolve_wgpu_format(
+        features,
+        fmt.format,
+        fmt.profile,
+        wgpu::TextureDimension::D2,
+        fmt.width,
+        fmt.height,
+    )
 }
 
-fn rgba8_fallback_format(profile: ColorProfile) -> wgpu::TextureFormat {
+/// Decides GPU storage format for a new 3D texture from host [`SetTexture3DFormat`].
+pub fn resolve_texture3d_wgpu_format(
+    features: wgpu::Features,
+    fmt: &SetTexture3DFormat,
+) -> wgpu::TextureFormat {
+    resolve_wgpu_format(
+        features,
+        fmt.format,
+        fmt.profile,
+        wgpu::TextureDimension::D3,
+        fmt.width,
+        fmt.height,
+    )
+}
+
+/// Cubemaps are 2D arrays and can use the same native block formats as 2D textures.
+pub fn resolve_cubemap_wgpu_format(
+    features: wgpu::Features,
+    fmt: &SetCubemapFormat,
+) -> wgpu::TextureFormat {
+    resolve_wgpu_format(
+        features,
+        fmt.format,
+        fmt.profile,
+        wgpu::TextureDimension::D2,
+        fmt.size,
+        fmt.size,
+    )
+}
+
+fn resolve_wgpu_format(
+    features: wgpu::Features,
+    host: TextureFormat,
+    profile: ColorProfile,
+    dimension: wgpu::TextureDimension,
+    width: i32,
+    height: i32,
+) -> wgpu::TextureFormat {
+    if !needs_rgba8_unpack(host)
+        && let Some(format) = pick_wgpu_storage_format(features, host, profile, dimension)
+    {
+        // The base extent of a compressed texture must contain whole blocks.
+        let (block_width, block_height) = format.block_dimensions();
+        if (width.max(0) as u32).is_multiple_of(block_width)
+            && (height.max(0) as u32).is_multiple_of(block_height)
+        {
+            return format;
+        }
+    }
     match profile {
         ColorProfile::SRGB | ColorProfile::SRGBAlpha => wgpu::TextureFormat::Rgba8UnormSrgb,
         ColorProfile::Linear => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
 
-/// Decides GPU storage format for a new 3D texture from host [`SetTexture3DFormat`].
-pub fn resolve_texture3d_wgpu_format(
-    device: &wgpu::Device,
-    fmt: &SetTexture3DFormat,
-) -> wgpu::TextureFormat {
-    if needs_rgba8_decode_before_upload(device, fmt.format) {
-        return rgba8_fallback_format(fmt.profile);
-    }
-    if let Some(f) = pick_wgpu_storage_format(device, fmt.format, fmt.profile) {
-        return f;
-    }
-    rgba8_fallback_format(fmt.profile)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wgpu::{
+        Features,
+        TextureDimension::{D2, D3},
+        TextureFormat as Gpu,
+    };
 
-/// Decides GPU storage format for a new cubemap from host [`SetCubemapFormat`].
-pub fn resolve_cubemap_wgpu_format(
-    device: &wgpu::Device,
-    fmt: &SetCubemapFormat,
-) -> wgpu::TextureFormat {
-    if needs_rgba8_decode_before_upload(device, fmt.format) {
-        return rgba8_fallback_format(fmt.profile);
+    #[test]
+    fn bc_volumes_require_both_bc_and_sliced_3d() {
+        let bc = Features::TEXTURE_COMPRESSION_BC;
+        let sliced = Features::TEXTURE_COMPRESSION_BC_SLICED_3D;
+        let resolve = |features, dimension, width| {
+            resolve_wgpu_format(
+                features,
+                TextureFormat::BC1,
+                ColorProfile::SRGB,
+                dimension,
+                width,
+                4,
+            )
+        };
+        for features in [Features::empty(), bc, sliced] {
+            assert_eq!(resolve(features, D3, 4), Gpu::Rgba8UnormSrgb);
+        }
+        assert_eq!(resolve(bc | sliced, D3, 4), Gpu::Bc1RgbaUnormSrgb);
+        assert_eq!(resolve(bc, D2, 4), Gpu::Bc1RgbaUnormSrgb);
+        assert_eq!(resolve(bc, D2, 3), Gpu::Rgba8UnormSrgb);
     }
-    if let Some(f) = pick_wgpu_storage_format(device, fmt.format, fmt.profile) {
-        return f;
+
+    #[test]
+    fn etc2_volumes_and_packed_textures_take_the_rgba8_path() {
+        let resolve = |host, dimension| {
+            resolve_wgpu_format(
+                Features::TEXTURE_COMPRESSION_ETC2,
+                host,
+                ColorProfile::Linear,
+                dimension,
+                4,
+                4,
+            )
+        };
+        assert_eq!(resolve(TextureFormat::ETC2RGB, D2), Gpu::Etc2Rgb8Unorm);
+        assert_eq!(resolve(TextureFormat::ETC2RGB, D3), Gpu::Rgba8Unorm);
+        assert_eq!(resolve(TextureFormat::R8, D2), Gpu::Rgba8Unorm);
     }
-    rgba8_fallback_format(fmt.profile)
+
+    #[test]
+    fn float_storage_preserves_channel_count_and_requires_filtering() {
+        for (host, native, fallback) in [
+            (TextureFormat::RFloat, Gpu::R32Float, Gpu::R16Float),
+            (TextureFormat::RGFloat, Gpu::Rg32Float, Gpu::Rg16Float),
+            (TextureFormat::RGBAFloat, Gpu::Rgba32Float, Gpu::Rgba16Float),
+            (TextureFormat::ARGBFloat, Gpu::Rgba32Float, Gpu::Rgba16Float),
+        ] {
+            for dimension in [D2, D3] {
+                let resolve = |features| {
+                    resolve_wgpu_format(features, host, ColorProfile::Linear, dimension, 1, 1)
+                };
+                assert_eq!(resolve(Features::empty()), fallback);
+                assert_eq!(resolve(Features::FLOAT32_FILTERABLE), native);
+            }
+        }
+    }
 }

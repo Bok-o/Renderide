@@ -251,7 +251,7 @@ fn add_view_depth_prefilter(
     )))
 }
 
-/// Process-wide pipeline + UBO singleton shared across every GTAO chain rebuild.
+/// Process-wide pipelines and stage uniforms shared across GTAO chain rebuilds.
 fn gtao_pipelines() -> &'static GtaoPipelines {
     static CACHE: LazyLock<GtaoPipelines> = LazyLock::new(GtaoPipelines::default);
     &CACHE
@@ -380,8 +380,7 @@ mod tests {
         );
     }
 
-    /// Verifies the bundle of caches constructs (which exercises the manual `Default`
-    /// implementations in `pipeline.rs` that pick bounded bind-group caches).
+    /// The pipeline caches must be constructible before a device is available.
     #[test]
     fn pipeline_caches_default_construct() {
         let _ = GtaoPipelines::default();

@@ -18,12 +18,12 @@ use super::profile::{
 };
 use super::state::{
     OpenxrControllerRawInputs, OpenxrControllerThresholdState,
-    build_controller_state_with_thresholds,
+    build_controller_state_with_thresholds, inactive_controller_state,
 };
 use super::tracker::{TrackerCache, TrackerPoseSpace};
 use crate::shared::{Chirality, HandState, TrackerState, VRControllerState};
 use crate::xr::input::hand_tracking::{hand_from_openxr, inactive_openxr_hand};
-use crate::xr::synthesize_hand_states;
+use crate::xr::{XrSessionState, synthesize_hand_states};
 use glam::{Quat, Vec2, Vec3};
 use openxr as xr;
 
@@ -141,14 +141,97 @@ fn hand_states_from_samples(
     hands
 }
 
-/// Fallback [`ControllerFrame`] when [`resolve_controller_frame`] returns [`None`].
-fn placeholder_controller_frame() -> ControllerFrame {
-    ControllerFrame {
-        position: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-        has_bound_hand: false,
-        hand_position: Vec3::ZERO,
-        hand_rotation: Quat::IDENTITY,
+/// A failed lookup only invalidates its own device or pose, unless the session itself failed.
+fn device_sample<T>(side: Chirality, source: &str, result: xr::Result<T>) -> xr::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if XrSessionState::is_loss_error(error)
+                || error == xr::sys::Result::ERROR_SESSION_NOT_RUNNING =>
+        {
+            Err(error)
+        }
+        Err(error) => {
+            logger::trace!("OpenXR {side:?} {source} failed: {error:?}");
+            Ok(None)
+        }
+    }
+}
+
+/// Preserve the positive XR_SESSION_NOT_FOCUSED status that the unit-returning
+/// `Session::sync_actions` wrapper would otherwise discard.
+fn sync_input_actions(
+    session: &xr::Session<xr::Vulkan>,
+    action_set: &xr::ActionSet,
+) -> xr::Result<()> {
+    let active = xr::sys::ActiveActionSet {
+        action_set: action_set.as_raw(),
+        subaction_path: xr::Path::NULL,
+    };
+    let info = xr::sys::ActionsSyncInfo {
+        ty: xr::sys::ActionsSyncInfo::TYPE,
+        next: std::ptr::null(),
+        count_active_action_sets: 1,
+        active_action_sets: &raw const active,
+    };
+    // SAFETY: The action set is attached to this live session. Both the sync info and its
+    // single active action set stay valid for the duration of the call.
+    let result =
+        unsafe { (session.instance().fp().sync_actions)(session.as_raw(), &raw const info) };
+    input_sync_result(result)
+}
+
+fn input_sync_result(result: xr::sys::Result) -> xr::Result<()> {
+    if result == xr::sys::Result::SUCCESS {
+        Ok(())
+    } else {
+        Err(result)
+    }
+}
+
+/// Per-side state that outlives individual samples, including gaps in input focus.
+#[derive(Default)]
+struct ControllerState {
+    pose_profile_cache: AtomicU8,
+    host_profile: HostProfileLatch,
+    thresholds: Mutex<OpenxrControllerThresholdState>,
+}
+
+impl ControllerState {
+    /// Only use the last known concrete profile for pose offsets. Registration needs live samples.
+    fn pose_profile(&self, live: ActiveControllerProfile) -> ActiveControllerProfile {
+        if is_concrete_profile(live) {
+            self.pose_profile_cache
+                .store(profile_code(live), Ordering::Relaxed);
+            return live;
+        }
+        decode_profile_code(self.pose_profile_cache.load(Ordering::Relaxed))
+            .filter(|cached| is_concrete_profile(*cached))
+            .unwrap_or(live)
+    }
+
+    fn inactive(&self, side: Chirality) -> Option<VRControllerState> {
+        self.pose_profile_cache.store(0, Ordering::Relaxed);
+        *self.thresholds.lock() = OpenxrControllerThresholdState::default();
+        let profile = self.host_profile.profile_for_sample(side, None)?;
+        Some(inactive_controller_state(profile, side))
+    }
+
+    fn sample(
+        &self,
+        side: Chirality,
+        live: ActiveControllerProfile,
+        frame: Option<ControllerFrame>,
+        polled: &PolledHandStates,
+    ) -> Option<VRControllerState> {
+        let profile = self.host_profile.profile_for_sample(side, Some(live))?;
+        Some(ipc_vr_controller_from_polled(
+            profile,
+            side,
+            frame,
+            polled,
+            &mut self.thresholds.lock(),
+        ))
     }
 }
 
@@ -161,7 +244,7 @@ fn ipc_vr_controller_from_polled(
     threshold_state: &mut OpenxrControllerThresholdState,
 ) -> VRControllerState {
     let tracking_valid = resolved_frame.is_some();
-    let frame = resolved_frame.unwrap_or_else(placeholder_controller_frame);
+    let frame = resolved_frame.unwrap_or_default();
     build_controller_state_with_thresholds(
         OpenxrControllerRawInputs {
             profile,
@@ -196,7 +279,7 @@ fn ipc_vr_controller_from_polled(
 
 /// Host-facing OpenXR input sample for one predicted display tick.
 pub struct OpenxrInputSample {
-    /// Active controller states to forward over IPC.
+    /// Registered controller states, including releases for disconnected devices.
     pub controllers: Vec<VRControllerState>,
     /// Active and previously seen body tracker states to forward over IPC.
     pub trackers: Vec<TrackerState>,
@@ -211,10 +294,8 @@ pub struct OpenxrInput {
     left_user_path: xr::Path,
     right_user_path: xr::Path,
     profile_paths: ResolvedProfilePaths,
-    left_profile_cache: AtomicU8,
-    right_profile_cache: AtomicU8,
-    left_host_profile_latch: HostProfileLatch,
-    right_host_profile_latch: HostProfileLatch,
+    left_controller: ControllerState,
+    right_controller: ControllerState,
     actions: OpenxrInputActions,
     left_space: xr::Space,
     right_space: xr::Space,
@@ -224,8 +305,6 @@ pub struct OpenxrInput {
     left_hand_tracker: Option<xr::HandTracker>,
     right_hand_tracker: Option<xr::HandTracker>,
     tracker_cache: Mutex<TrackerCache>,
-    left_threshold_state: Mutex<OpenxrControllerThresholdState>,
-    right_threshold_state: Mutex<OpenxrControllerThresholdState>,
 }
 
 impl OpenxrInput {
@@ -251,10 +330,14 @@ impl OpenxrInput {
             left_user_path: parts.left_user_path,
             right_user_path: parts.right_user_path,
             profile_paths: parts.profile_paths,
-            left_profile_cache: parts.left_profile_cache,
-            right_profile_cache: parts.right_profile_cache,
-            left_host_profile_latch: HostProfileLatch::default(),
-            right_host_profile_latch: HostProfileLatch::default(),
+            left_controller: ControllerState {
+                pose_profile_cache: parts.left_profile_cache,
+                ..Default::default()
+            },
+            right_controller: ControllerState {
+                pose_profile_cache: parts.right_profile_cache,
+                ..Default::default()
+            },
             actions: parts.actions,
             left_space: parts.left_space,
             right_space: parts.right_space,
@@ -264,21 +347,22 @@ impl OpenxrInput {
             left_hand_tracker: parts.left_hand_tracker,
             right_hand_tracker: parts.right_hand_tracker,
             tracker_cache: Mutex::new(TrackerCache::default()),
-            left_threshold_state: Mutex::new(OpenxrControllerThresholdState::default()),
-            right_threshold_state: Mutex::new(OpenxrControllerThresholdState::default()),
         }
     }
 
     fn detect_profile(
-        &self,
-        session: &xr::Session<xr::Vulkan>,
-        hand_user_path: xr::Path,
-    ) -> ActiveControllerProfile {
-        let Ok(profile) = session.current_interaction_profile(hand_user_path) else {
-            return ActiveControllerProfile::Generic;
+        paths: &ResolvedProfilePaths,
+        side: Chirality,
+        query: xr::Result<xr::Path>,
+    ) -> xr::Result<Option<ActiveControllerProfile>> {
+        let Some(profile) = device_sample(side, "interaction profile", query)? else {
+            return Ok(None);
         };
-        let paths = &self.profile_paths;
-        if profile == paths.oculus_touch
+        // Missing manifest paths are also NULL, so check before comparing against any of them.
+        if profile == xr::Path::NULL {
+            return Ok(None);
+        }
+        let live = if profile == paths.oculus_touch
             || profile == paths.meta_touch_pro
             || profile == paths.meta_touch_plus
         {
@@ -301,43 +385,12 @@ impl OpenxrInput {
             ActiveControllerProfile::WindowsMr
         } else if profile == paths.generic_controller {
             ActiveControllerProfile::Generic
-        } else if profile == paths.simple_controller || profile == xr::Path::NULL {
+        } else if profile == paths.simple_controller {
             ActiveControllerProfile::Simple
         } else {
             ActiveControllerProfile::Generic
-        }
-    }
-
-    fn active_profile(
-        &self,
-        session: &xr::Session<xr::Vulkan>,
-        hand_user_path: xr::Path,
-        side: Chirality,
-    ) -> ActiveControllerProfile {
-        let live = self.detect_profile(session, hand_user_path);
-        let cache = match side {
-            Chirality::Left => &self.left_profile_cache,
-            Chirality::Right => &self.right_profile_cache,
         };
-        if is_concrete_profile(live) {
-            cache.store(profile_code(live), Ordering::Relaxed);
-            return live;
-        }
-        decode_profile_code(cache.load(Ordering::Relaxed))
-            .filter(|cached| is_concrete_profile(*cached))
-            .unwrap_or(live)
-    }
-
-    fn host_profile_for_sample(
-        &self,
-        side: Chirality,
-        profile: ActiveControllerProfile,
-    ) -> Option<ActiveControllerProfile> {
-        let latch = match side {
-            Chirality::Left => &self.left_host_profile_latch,
-            Chirality::Right => &self.right_host_profile_latch,
-        };
-        latch.profile_for_sample(side, profile)
+        Ok(Some(live))
     }
 
     /// Samples every bound action for the given hand after [`xr::Session::sync_actions`].
@@ -413,6 +466,77 @@ impl OpenxrInput {
         action.apply_feedback(session, xr::Path::NULL, &event)
     }
 
+    /// Release registered devices and reset transient button and startup latches on a missed tick.
+    pub(crate) fn inactive_controllers(&self) -> Vec<VRControllerState> {
+        [
+            self.left_controller.inactive(Chirality::Left),
+            self.right_controller.inactive(Chirality::Right),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn sample_controller(
+        &self,
+        session: &xr::Session<xr::Vulkan>,
+        stage: &xr::Space,
+        predicted_time: xr::Time,
+        side: Chirality,
+    ) -> xr::Result<Option<VRControllerState>> {
+        let (controller, path, grip, palm) = match side {
+            Chirality::Left => (
+                &self.left_controller,
+                self.left_user_path,
+                &self.left_space,
+                &self.left_palm_ext_space,
+            ),
+            Chirality::Right => (
+                &self.right_controller,
+                self.right_user_path,
+                &self.right_space,
+                &self.right_palm_ext_space,
+            ),
+        };
+        let Some(live) = Self::detect_profile(
+            &self.profile_paths,
+            side,
+            session.current_interaction_profile(path),
+        )?
+        else {
+            return Ok(controller.inactive(side));
+        };
+        let Some(polled) =
+            device_sample(side, "actions", self.poll_hand_action_states(session, side))?
+        else {
+            return Ok(controller.inactive(side));
+        };
+        log_profile_transition(side, live);
+        let frame = Self::controller_frame(
+            controller.pose_profile(live),
+            side,
+            grip.locate(stage, predicted_time),
+            palm.locate(stage, predicted_time),
+        )?;
+        Ok(controller.sample(side, live, frame, &polled))
+    }
+
+    fn controller_frame(
+        profile: ActiveControllerProfile,
+        side: Chirality,
+        grip: xr::Result<xr::SpaceLocation>,
+        palm: xr::Result<xr::SpaceLocation>,
+    ) -> xr::Result<Option<ControllerFrame>> {
+        let grip = device_sample(side, "grip pose", grip)?
+            .as_ref()
+            .and_then(pose_from_location);
+        let palm = device_sample(side, "palm pose", palm)?
+            .as_ref()
+            .and_then(pose_from_location);
+        Self::log_palm_ext_pose_missing_with_fallback_throttled(side, palm, grip);
+        Ok(resolve_controller_frame(profile, side, grip, palm))
+    }
+
     /// Syncs actions, samples poses and digital/analog state, and returns host-facing input.
     pub fn sync_and_sample(
         &self,
@@ -421,15 +545,15 @@ impl OpenxrInput {
         predicted_time: xr::Time,
     ) -> Result<OpenxrInputSample, xr::sys::Result> {
         profiling::scope!("xr::input_sync_and_sample");
-        session.sync_actions(&[xr::ActiveActionSet::new(&self.action_set)])?;
-        let left_loc = self.left_space.locate(stage, predicted_time)?;
-        let right_loc = self.right_space.locate(stage, predicted_time)?;
-        let left_palm_ext_loc = self.left_palm_ext_space.locate(stage, predicted_time)?;
-        let right_palm_ext_loc = self.right_palm_ext_space.locate(stage, predicted_time)?;
-        let left_grip_pose = pose_from_location(&left_loc);
-        let right_grip_pose = pose_from_location(&right_loc);
-        let left_palm_ext_pose = pose_from_location(&left_palm_ext_loc);
-        let right_palm_ext_pose = pose_from_location(&right_palm_ext_loc);
+        sync_input_actions(session, &self.action_set)?;
+        let mut controllers = Vec::with_capacity(2);
+        for side in [Chirality::Left, Chirality::Right] {
+            if let Some(controller) =
+                self.sample_controller(session, stage, predicted_time, side)?
+            {
+                controllers.push(controller);
+            }
+        }
 
         let left_openxr_hand = sample_openxr_hand(
             self.left_hand_tracker.as_ref(),
@@ -444,59 +568,6 @@ impl OpenxrInput {
             Chirality::Right,
         );
 
-        let left_polled = self.poll_hand_action_states(session, Chirality::Left)?;
-        let right_polled = self.poll_hand_action_states(session, Chirality::Right)?;
-
-        let left_profile = self.active_profile(session, self.left_user_path, Chirality::Left);
-        let right_profile = self.active_profile(session, self.right_user_path, Chirality::Right);
-        log_profile_transition(Chirality::Left, left_profile);
-        log_profile_transition(Chirality::Right, right_profile);
-        Self::log_palm_ext_pose_missing_with_fallback_throttled(
-            Chirality::Left,
-            left_palm_ext_pose,
-            left_grip_pose,
-        );
-        Self::log_palm_ext_pose_missing_with_fallback_throttled(
-            Chirality::Right,
-            right_palm_ext_pose,
-            right_grip_pose,
-        );
-        let left_frame = resolve_controller_frame(
-            left_profile,
-            Chirality::Left,
-            left_grip_pose,
-            left_palm_ext_pose,
-        );
-        let right_frame = resolve_controller_frame(
-            right_profile,
-            Chirality::Right,
-            right_grip_pose,
-            right_palm_ext_pose,
-        );
-        let mut controllers = Vec::with_capacity(2);
-        if let Some(left_host_profile) = self.host_profile_for_sample(Chirality::Left, left_profile)
-        {
-            let mut threshold_state = self.left_threshold_state.lock();
-            controllers.push(ipc_vr_controller_from_polled(
-                left_host_profile,
-                Chirality::Left,
-                left_frame,
-                &left_polled,
-                &mut threshold_state,
-            ));
-        }
-        if let Some(right_host_profile) =
-            self.host_profile_for_sample(Chirality::Right, right_profile)
-        {
-            let mut threshold_state = self.right_threshold_state.lock();
-            controllers.push(ipc_vr_controller_from_polled(
-                right_host_profile,
-                Chirality::Right,
-                right_frame,
-                &right_polled,
-                &mut threshold_state,
-            ));
-        }
         let hand_states =
             hand_states_from_samples(&controllers, left_openxr_hand, right_openxr_hand);
         let trackers = self.tracker_cache.lock().sample(
@@ -555,43 +626,267 @@ impl OpenxrInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::{BodyNode, TouchControllerModel, TouchControllerState};
+    use openxr::sys::Result as XrResult;
+
+    fn action<T: xr::ActionInput>(current_state: T) -> xr::ActionState<T> {
+        xr::ActionState {
+            current_state,
+            changed_since_last_sync: false,
+            last_change_time: xr::Time::from_nanos(0),
+            is_active: true,
+        }
+    }
+
+    fn polled_hand() -> PolledHandStates {
+        PolledHandStates {
+            trigger: action(0.9),
+            trigger_touch: action(true),
+            trigger_click: action(true),
+            squeeze: action(0.9),
+            squeeze_click: action(true),
+            thumbstick: action(xr::Vector2f { x: 0.2, y: -0.3 }),
+            thumbstick_touch: action(true),
+            thumbstick_click: action(true),
+            trackpad: action(xr::Vector2f { x: 0.4, y: -0.6 }),
+            trackpad_touch: action(true),
+            trackpad_click: action(true),
+            trackpad_force: action(0.6),
+            primary: action(true),
+            secondary: action(true),
+            primary_touch: action(true),
+            secondary_touch: action(true),
+            menu: action(true),
+            thumbrest_touch: action(true),
+            select: action(false),
+        }
+    }
 
     /// Builds a tracked Touch controller state that can synthesize one fallback hand.
     fn touch_controller(side: Chirality) -> VRControllerState {
-        VRControllerState::TouchControllerState(TouchControllerState {
-            model: TouchControllerModel::QuestAndRiftS,
-            start: false,
-            button_yb: false,
-            button_xa: false,
-            button_yb_touch: false,
-            button_xa_touch: false,
-            thumbrest_touch: false,
-            grip: 0.5,
-            grip_click: false,
-            joystick_raw: Vec2::ZERO,
-            joystick_touch: false,
-            joystick_click: false,
-            trigger: 0.25,
-            trigger_touch: false,
-            trigger_click: false,
-            device_id: None,
-            device_model: None,
+        ipc_vr_controller_from_polled(
+            ActiveControllerProfile::Touch,
             side,
-            body_node: match side {
-                Chirality::Left => BodyNode::LeftController,
-                Chirality::Right => BodyNode::RightController,
-            },
-            is_device_active: true,
-            is_tracking: true,
-            position: Vec3::ZERO,
-            rotation: Quat::IDENTITY,
-            has_bound_hand: false,
-            hand_position: Vec3::ZERO,
-            hand_rotation: Quat::IDENTITY,
-            battery_level: 1.0,
-            battery_charging: false,
-        })
+            Some(ControllerFrame::default()),
+            &polled_hand(),
+            &mut OpenxrControllerThresholdState::default(),
+        )
+    }
+
+    #[test]
+    fn null_and_failed_queries_leave_room_for_a_vive_wand() {
+        let side = Chirality::Left;
+        let paths = ResolvedProfilePaths {
+            htc_vive: xr::Path::from_raw(1),
+            simple_controller: xr::Path::from_raw(2),
+            ..Default::default()
+        };
+        let controller = ControllerState::default();
+        let sample = |query| match OpenxrInput::detect_profile(&paths, side, query).unwrap() {
+            Some(profile) => controller.sample(
+                side,
+                profile,
+                Some(ControllerFrame::default()),
+                &polled_hand(),
+            ),
+            None => controller.inactive(side),
+        };
+        for query in [Ok(xr::Path::NULL), Err(XrResult::ERROR_RUNTIME_FAILURE)] {
+            for _ in 0..4 {
+                assert!(sample(query).is_none());
+            }
+        }
+        assert!(sample(Ok(paths.htc_vive)).is_none());
+        assert!(sample(Ok(paths.htc_vive)).is_none());
+        let Some(VRControllerState::ViveControllerState(wand)) = sample(Ok(paths.htc_vive)) else {
+            panic!("the first registered controller should be a Vive wand");
+        };
+        assert!(wand.is_device_active && wand.is_tracking && wand.grip);
+        assert_eq!(wand.touchpad, Vec2::new(0.4, -0.6));
+        assert!(wand.touchpad_click);
+
+        for query in [Ok(xr::Path::NULL), Err(XrResult::ERROR_RUNTIME_FAILURE)] {
+            let Some(VRControllerState::ViveControllerState(released)) = sample(query) else {
+                panic!("a missing wand must release the registered device");
+            };
+            assert_eq!(released.device_id, wand.device_id);
+            assert_eq!(released.device_model, wand.device_model);
+            assert!(
+                !released.is_device_active && !released.is_tracking && !released.has_bound_hand
+            );
+            assert!(
+                !released.grip
+                    && !released.app
+                    && !released.trigger_click
+                    && !released.touchpad_click
+            );
+            assert_eq!(released.trigger, 0.0);
+            assert_eq!(released.touchpad, Vec2::ZERO);
+        }
+        assert!(
+            matches!(sample(Ok(paths.simple_controller)), Some(VRControllerState::ViveControllerState(v)) if v.is_device_active)
+        );
+    }
+
+    #[test]
+    fn non_null_simple_and_unknown_profiles_are_real_devices() {
+        let paths = ResolvedProfilePaths {
+            simple_controller: xr::Path::from_raw(1),
+            ..Default::default()
+        };
+        let detect =
+            |path| OpenxrInput::detect_profile(&paths, Chirality::Right, Ok(path)).unwrap();
+        assert_eq!(
+            detect(paths.simple_controller),
+            Some(ActiveControllerProfile::Simple)
+        );
+        assert_eq!(
+            detect(xr::Path::from_raw(2)),
+            Some(ActiveControllerProfile::Generic)
+        );
+    }
+
+    #[test]
+    fn input_gap_releases_thresholds_without_requiring_a_new_registration() {
+        let controller = ControllerState::default();
+        let side = Chirality::Right;
+        let sample = |actions: &PolledHandStates| {
+            controller.sample(side, ActiveControllerProfile::Touch, None, actions)
+        };
+        let mut actions = polled_hand();
+        assert!(sample(&actions).is_none());
+        assert!(sample(&actions).is_none());
+        let Some(VRControllerState::TouchControllerState(pressed)) = sample(&actions) else {
+            panic!("expected registered controller");
+        };
+        assert!(
+            pressed.is_device_active
+                && !pressed.is_tracking
+                && pressed.grip_click
+                && pressed.trigger_click
+        );
+        let Some(VRControllerState::TouchControllerState(released)) = controller.inactive(side)
+        else {
+            panic!("expected controller release");
+        };
+        assert_eq!(released.device_id, pressed.device_id);
+        assert!(!released.is_device_active && !released.grip_click && !released.trigger_click);
+        assert_eq!(released.grip, 0.0);
+        assert_eq!(released.joystick_raw, Vec2::ZERO);
+        actions.trigger = action(0.75);
+        actions.squeeze = action(0.75);
+        let Some(VRControllerState::TouchControllerState(resumed)) = sample(&actions) else {
+            panic!("expected immediate recovery");
+        };
+        assert!(resumed.is_device_active && !resumed.grip_click && !resumed.trigger_click);
+    }
+
+    #[test]
+    fn releasing_index_and_windows_mr_is_independent_per_hand() {
+        let left = ControllerState::default();
+        let right = ControllerState::default();
+        let frame = Some(ControllerFrame::default());
+        let actions = polled_hand();
+        let index = || {
+            left.sample(
+                Chirality::Left,
+                ActiveControllerProfile::Index,
+                frame,
+                &actions,
+            )
+        };
+        let wmr = || {
+            right.sample(
+                Chirality::Right,
+                ActiveControllerProfile::WindowsMr,
+                frame,
+                &actions,
+            )
+        };
+        for _ in 0..2 {
+            assert!(index().is_none() && wmr().is_none());
+        }
+        assert!(
+            matches!(index(), Some(VRControllerState::IndexControllerState(v)) if v.grip_click && v.touchpad_press)
+        );
+        assert!(
+            matches!(wmr(), Some(VRControllerState::WindowsMRControllerState(v)) if v.grip && v.joystick_click)
+        );
+
+        let Some(VRControllerState::IndexControllerState(released)) =
+            left.inactive(Chirality::Left)
+        else {
+            panic!("missing Index release");
+        };
+        assert!(!released.is_device_active && !released.is_tracking);
+        assert!(!released.grip_click && !released.touchpad_press && !released.button_a);
+        assert_eq!((released.grip, released.touchpad_force), (0.0, 0.0));
+        assert!(
+            matches!(wmr(), Some(VRControllerState::WindowsMRControllerState(v)) if v.is_tracking && v.grip)
+        );
+        let Some(VRControllerState::WindowsMRControllerState(released)) =
+            right.inactive(Chirality::Right)
+        else {
+            panic!("missing Windows MR release");
+        };
+        assert!(!released.is_device_active && !released.is_tracking);
+        assert!(!released.grip && !released.joystick_click && !released.touchpad_click);
+        assert_eq!(
+            (released.joystick_raw, released.touchpad),
+            (Vec2::ZERO, Vec2::ZERO)
+        );
+    }
+
+    #[test]
+    fn pose_lookup_errors_are_local_and_preserve_the_other_pose() {
+        let profile = ActiveControllerProfile::Touch;
+        let location = xr::SpaceLocation {
+            location_flags: xr::SpaceLocationFlags::POSITION_VALID
+                | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            pose: xr::Posef::IDENTITY,
+        };
+        let failed = Err(XrResult::ERROR_RUNTIME_FAILURE);
+        let left = OpenxrInput::controller_frame(profile, Chirality::Left, Ok(location), failed)
+            .unwrap()
+            .expect("grip fallback");
+        let expected = resolve_controller_frame(
+            profile,
+            Chirality::Left,
+            Some((Vec3::ZERO, Quat::IDENTITY)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(left.position, expected.position);
+        assert_eq!(left.rotation, expected.rotation);
+        let right = OpenxrInput::controller_frame(profile, Chirality::Right, failed, Ok(location))
+            .unwrap()
+            .expect("valid palm");
+        assert_eq!(right.position, Vec3::ZERO);
+        assert!(
+            OpenxrInput::controller_frame(profile, Chirality::Left, failed, failed)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            OpenxrInput::controller_frame(
+                profile,
+                Chirality::Left,
+                Ok(location),
+                Err(XrResult::ERROR_SESSION_LOST)
+            ),
+            Err(XrResult::ERROR_SESSION_LOST)
+        ));
+    }
+
+    #[test]
+    fn only_a_focused_successful_sync_allows_sampling() {
+        assert_eq!(input_sync_result(XrResult::SUCCESS), Ok(()));
+        for status in [
+            XrResult::SESSION_NOT_FOCUSED,
+            XrResult::ERROR_RUNTIME_FAILURE,
+            XrResult::ERROR_INSTANCE_LOST,
+        ] {
+            assert_eq!(input_sync_result(status), Err(status));
+        }
     }
 
     /// Builds a minimal active OpenXR hand state for selection tests.

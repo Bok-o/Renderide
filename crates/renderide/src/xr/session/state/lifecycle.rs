@@ -2,7 +2,8 @@
 
 use openxr as xr;
 
-use super::XrSessionState;
+use super::{FrameCompletion, XrSessionState, frame_completion};
+use crate::gpu::driver_thread::is_xr_loss_error;
 
 /// Renderer-local projection of [`xr::SessionState`] used for exhaustive matching on
 /// compositor visibility without depending on the raw OpenXR newtype.
@@ -52,6 +53,29 @@ pub(super) fn is_visible_tracked(state: TrackedSessionState) -> bool {
     )
 }
 
+/// STOPPING stays latched until the session is stopped. While the old frame is
+/// outstanding, leave any subsequent READY event in the runtime's event queue.
+fn finish_session_stop(
+    state: TrackedSessionState,
+    running: &mut bool,
+    frame: FrameCompletion,
+    end_session: impl FnOnce() -> xr::Result<()>,
+) -> xr::Result<bool> {
+    if state != TrackedSessionState::Stopping || !*running {
+        return Ok(true);
+    }
+    if frame != FrameCompletion::Idle {
+        return Ok(false);
+    }
+    // A retry may find that the runtime already stopped the session.
+    match end_session() {
+        Ok(()) | Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING) => {}
+        Err(error) => return Err(error),
+    }
+    *running = false;
+    Ok(true)
+}
+
 /// Outcome of inspecting one `xrPollEvent` result, decoded into an owned enum so the caller can
 /// release the event borrow before invoking `&mut self` side-effects.
 enum PollEventAction {
@@ -67,6 +91,26 @@ enum PollEventAction {
 }
 
 impl XrSessionState {
+    /// Input sampling and frame finalization must agree on terminal runtime errors.
+    pub(in crate::xr) fn is_loss_error(error: xr::sys::Result) -> bool {
+        is_xr_loss_error(error)
+    }
+
+    /// Route an unusable session through the same exit latch as a loss event.
+    pub(crate) fn observe_runtime_error(&mut self, error: xr::sys::Result) {
+        if !Self::is_loss_error(error) || self.exit_requested {
+            return;
+        }
+        logger::warn!("OpenXR reported {error:?}, shutting down the session");
+        self.exit_requested = true;
+        self.session_running = false;
+        // After loss, another xrEndFrame on this handle is invalid. A finalizer
+        // already in flight is still tracked separately by pending_finalize.
+        self.frame_open
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.begin_shutdown();
+    }
+
     /// Poll events and return `false` if the session should exit.
     ///
     /// Callers may also read [`Self::exit_requested`] directly; both signals are kept in sync so a
@@ -74,7 +118,18 @@ impl XrSessionState {
     /// longer silently strands the app in a terminating session.
     pub fn poll_events(&mut self) -> Result<bool, xr::sys::Result> {
         profiling::scope!("xr::session_poll_events");
-        loop {
+        if self.exit_requested {
+            return Ok(false);
+        }
+        let result = self.poll_session_events();
+        if let Err(error) = result {
+            self.observe_runtime_error(error);
+        }
+        result
+    }
+
+    fn poll_session_events(&mut self) -> Result<bool, xr::sys::Result> {
+        while self.finish_stop_if_ready()? {
             // Bind the next event in an inner scope so its borrow on `self.event_storage` ends
             // before we invoke any `&mut self` state-change side-effects below.
             let action = {
@@ -110,9 +165,23 @@ impl XrSessionState {
         Ok(!self.exit_requested)
     }
 
-    /// Applies a `SessionStateChanged` event, running any required runtime side-effects
-    /// (`xrBeginSession` / `xrEndSession`). Returns `Ok(false)` on terminal transitions so the
-    /// caller can break out of its event loop.
+    /// Returns false while a STOPPING session still owes the runtime an xrEndFrame.
+    pub(super) fn finish_stop_if_ready(&mut self) -> xr::Result<bool> {
+        let frame = frame_completion(self.frame_open(), self.pending_finalize.as_ref());
+        finish_session_stop(
+            self.last_session_state,
+            &mut self.session_running,
+            frame,
+            || {
+                self.session.end()?;
+                logger::info!("OpenXR session end succeeded");
+                Ok(())
+            },
+        )
+    }
+
+    /// Applies a `SessionStateChanged` event. The poll loop handles STOPPING before
+    /// reading another event. Terminal transitions return `Ok(false)`.
     fn handle_session_state_change(
         &mut self,
         new_state: xr::SessionState,
@@ -135,9 +204,9 @@ impl XrSessionState {
                 Ok(true)
             }
             xr::SessionState::STOPPING => {
-                self.session.end()?;
-                self.session_running = false;
-                logger::info!("OpenXR session end succeeded");
+                // Cancel a queued begin immediately. The poll loop or the next
+                // finalize wait will end the session once the driver is done.
+                self.pending_begin = None;
                 Ok(true)
             }
             xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
@@ -155,6 +224,85 @@ mod state_machine_tests {
     //! (`wait_frame` / `end_frame_*`) requires a real `xr::FrameWaiter` + `xr::FrameStream` and is
     //! exercised by the VR integration path instead of unit tests.
     use super::*;
+    use crate::gpu::GpuQueueAccessGate;
+    use crate::gpu::driver_thread::wait_for_previous_finalize;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    #[test]
+    fn stopping_blocks_ready_and_frame_start_until_the_finalize_signal() {
+        let gate = GpuQueueAccessGate::new();
+        let (signal, rx) = mpsc::sync_channel(1);
+        let mut pending = Some(rx);
+        let mut running = true;
+        let stopping = tracked_from_xr(xr::SessionState::STOPPING);
+        assert_eq!(
+            wait_for_previous_finalize(&mut pending, &gate, Duration::ZERO),
+            Err(RecvTimeoutError::Timeout)
+        );
+        // Even a cleared frame_open flag can precede the actual signal.
+        for open in [true, false] {
+            let frame = frame_completion(open, pending.as_ref());
+            assert!(
+                !finish_session_stop(stopping, &mut running, frame, || {
+                    panic!("ended the session before the driver signaled")
+                })
+                .unwrap()
+            );
+            assert!(running);
+        }
+
+        signal.send(()).unwrap();
+        wait_for_previous_finalize(&mut pending, &gate, Duration::ZERO).unwrap();
+        let frame = frame_completion(false, pending.as_ref());
+        let mut ends = 0;
+        for _ in 0..2 {
+            assert!(
+                finish_session_stop(stopping, &mut running, frame, || {
+                    ends += 1;
+                    Ok(())
+                })
+                .unwrap()
+            );
+            assert!(!running);
+        }
+        assert_eq!(ends, 1);
+    }
+
+    #[test]
+    fn failed_end_session_keeps_the_stop_latched_for_retry() {
+        let mut running = true;
+        let stopping = TrackedSessionState::Stopping;
+        let error = xr::sys::Result::ERROR_RUNTIME_FAILURE;
+        assert_eq!(
+            finish_session_stop(stopping, &mut running, FrameCompletion::Idle, || Err(error)),
+            Err(error)
+        );
+        assert!(running);
+        let stopped = xr::sys::Result::ERROR_SESSION_NOT_RUNNING;
+        let ready = finish_session_stop(stopping, &mut running, FrameCompletion::Idle, || {
+            Err(stopped)
+        });
+        assert_eq!(ready, Ok(true));
+        assert!(!running);
+    }
+
+    #[test]
+    fn api_loss_requires_exit_but_transient_frame_errors_do_not() {
+        for error in [
+            xr::sys::Result::ERROR_SESSION_LOST,
+            xr::sys::Result::ERROR_INSTANCE_LOST,
+        ] {
+            assert!(XrSessionState::is_loss_error(error));
+        }
+        for error in [
+            xr::sys::Result::TIMEOUT_EXPIRED,
+            xr::sys::Result::ERROR_RUNTIME_FAILURE,
+            xr::sys::Result::ERROR_SESSION_NOT_RUNNING,
+        ] {
+            assert!(!XrSessionState::is_loss_error(error));
+        }
+    }
 
     #[test]
     fn tracked_from_xr_covers_every_documented_variant() {

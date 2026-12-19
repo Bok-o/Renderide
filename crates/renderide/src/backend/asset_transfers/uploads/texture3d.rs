@@ -1,5 +1,6 @@
 //! Texture3D format/properties/data IPC and cooperative [`super::super::texture3d_task::Texture3dUploadTask`] integration.
 
+use crate::assets::texture::resolve_texture3d_wgpu_format;
 use crate::gpu_pools::GpuTexture3d;
 use crate::ipc::{DualQueueIpc, SharedMemoryAccessor};
 use crate::shared::{
@@ -13,12 +14,13 @@ use super::super::pending::PendingTextureUpload;
 use super::super::texture3d_task::Texture3dUploadTask;
 use super::PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD;
 use super::allocations::flush_pending_texture3d_allocations;
-use super::texture_common::{TextureUploadAdmission, admit_texture_upload_data};
+use super::texture_common::{
+    TextureUploadAdmission, admit_texture_upload_data, texture_storage_matches,
+    warn_rejected_upload,
+};
 
-enum Texture3dUploadEnqueueResult {
-    Enqueued,
-    Defer(SetTexture3DData),
-    QueueFull { asset_id: i32 },
+fn complete_texture3d_upload(ipc: Option<&mut DualQueueIpc>, asset_id: i32) {
+    send_texture_3d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
 }
 
 fn send_texture_3d_result(
@@ -47,11 +49,9 @@ pub fn on_set_texture_3d_format(
 ) {
     let id = f.asset_id;
     let mut ipc = ipc;
-    let format_generation_changed = queue
-        .catalogs
-        .texture3d_formats
-        .get(&id)
-        .is_none_or(|old| !texture_3d_format_shape_matches(old, &f));
+    let format_generation_changed = queue.catalogs.texture3d_formats.get(&id).is_none_or(|old| {
+        !texture_3d_format_shape_matches(old, &f, queue.gpu.gpu_device.as_deref())
+    });
     if format_generation_changed {
         queue.begin_texture3d_upload_generation(id);
     }
@@ -102,6 +102,7 @@ pub fn on_set_texture_3d_format(
         GpuTexture3d::new_from_format(device.as_ref(), limits.as_ref(), &f, props.as_ref())
     else {
         logger::warn!("texture3d {id}: SetTexture3DFormat rejected (bad size or device)");
+        discard_texture3d_storage(queue, id, ipc.as_deref_mut());
         send_texture_3d_result(
             ipc.as_deref_mut(),
             id,
@@ -111,6 +112,10 @@ pub fn on_set_texture_3d_format(
         return;
     };
     let existed_before = queue.pools.texture3d_pool.insert(tex);
+    if existed_before && !format_generation_changed {
+        // The resident allocation differed even though the two catalog rows agreed.
+        queue.begin_texture3d_upload_generation(id);
+    }
     replay_pending_texture3d_uploads_for_asset(queue, id, ipc.as_deref_mut());
     send_texture_3d_result(
         ipc,
@@ -155,8 +160,17 @@ pub fn on_set_texture_3d_data(
     _shm: Option<&mut SharedMemoryAccessor>,
     ipc: Option<&mut DualQueueIpc>,
 ) {
-    let Some(d) = admit_texture_upload_data(TextureUploadAdmission {
-        asset_id: d.asset_id,
+    submit_texture3d_upload(queue, d, ipc);
+}
+
+fn submit_texture3d_upload(
+    queue: &mut AssetTransferQueue,
+    d: SetTexture3DData,
+    mut ipc: Option<&mut DualQueueIpc>,
+) -> bool {
+    let asset_id = d.asset_id;
+    let admission = admit_texture_upload_data(TextureUploadAdmission {
+        asset_id,
         payload_len: d.data.length,
         data: d,
         kind: "texture3d",
@@ -168,10 +182,12 @@ pub fn on_set_texture_3d_data(
         push_pending: push_pending_texture3d_upload,
         has_resident: |queue, id| queue.pools.texture3d_pool.get(id).is_some(),
         flush_allocations: flush_pending_texture3d_allocations,
-    }) else {
-        return;
+    });
+    let Some(d) =
+        admission.ready_or_acknowledge(|| complete_texture3d_upload(ipc.as_deref_mut(), asset_id))
+    else {
+        return false;
     };
-    let asset_id = d.asset_id;
     logger::trace!(
         "texture3d_upload enqueue asset_id={} payload_bytes={} high_priority={}",
         asset_id,
@@ -179,8 +195,12 @@ pub fn on_set_texture_3d_data(
         d.high_priority,
     );
 
-    let enqueue_result = enqueue_texture3d_upload_task(queue, d);
-    handle_live_texture3d_upload_enqueue_result(queue, enqueue_result, ipc);
+    if let Err(reason) = enqueue_texture3d_upload_task(queue, d) {
+        warn_rejected_upload("texture3d", asset_id, reason);
+        complete_texture3d_upload(ipc, asset_id);
+        return false;
+    }
+    true
 }
 
 /// Replay pending Texture3D data after GPU attach.
@@ -192,24 +212,37 @@ pub fn try_texture3d_upload_with_device(
     _consume_texture_upload_budget: bool,
 ) {
     if pending_texture3d_upload_is_stale(queue, &pending) {
-        logger::trace!(
-            "texture3d {}: dropped stale deferred upload generation {:?}",
+        warn_rejected_upload(
+            "texture3d",
             pending.data.asset_id,
-            pending.generation
+            "stale upload generation",
         );
+        complete_texture3d_upload(ipc, pending.data.asset_id);
         return;
     }
-    let enqueue_result = enqueue_texture3d_upload_task(queue, pending.data.clone());
-    handle_replayed_texture3d_upload_enqueue_result(queue, pending, enqueue_result, ipc);
+    submit_texture3d_upload(queue, pending.data, ipc);
 }
 
 /// Remove a Texture3D asset from CPU tables and the pool.
-pub fn on_unload_texture_3d(queue: &mut AssetTransferQueue, u: UnloadTexture3D) {
+pub fn on_unload_texture_3d(
+    queue: &mut AssetTransferQueue,
+    u: UnloadTexture3D,
+    ipc: Option<&mut DualQueueIpc>,
+) {
     let id = u.asset_id;
     queue.catalogs.texture3d_formats.remove(&id);
     queue.catalogs.texture3d_properties.remove(&id);
     queue.invalidate_texture3d_upload_generation(id);
-    remove_pending_texture3d_uploads_for_asset(queue, id);
+    discard_texture3d_storage(queue, id, ipc);
+}
+
+// A rejected replacement format cannot safely receive uploads into the old allocation.
+fn discard_texture3d_storage(
+    queue: &mut AssetTransferQueue,
+    id: i32,
+    ipc: Option<&mut DualQueueIpc>,
+) {
+    remove_pending_texture3d_uploads_for_asset(queue, id, ipc);
     if let Some(texture) = queue.pools.texture3d_pool.take(id) {
         queue
             .integrator_mut()
@@ -220,98 +253,24 @@ pub fn on_unload_texture_3d(queue: &mut AssetTransferQueue, u: UnloadTexture3D) 
 fn enqueue_texture3d_upload_task(
     queue: &mut AssetTransferQueue,
     d: SetTexture3DData,
-) -> Texture3dUploadEnqueueResult {
+) -> Result<(), &'static str> {
     let id = d.asset_id;
     let Some(fmt) = queue.catalogs.texture3d_formats.get(&id).cloned() else {
-        logger::warn!("texture3d {id}: missing format");
-        return Texture3dUploadEnqueueResult::Defer(d);
+        return Err("missing format");
     };
     let Some(wgpu_fmt) = queue.pools.texture3d_pool.get(id).map(|t| t.wgpu_format) else {
-        logger::warn!("texture3d {id}: missing GPU texture");
-        return Texture3dUploadEnqueueResult::Defer(d);
+        return Err("missing GPU texture");
     };
     let Some(generation) = queue.current_texture3d_upload_generation(id) else {
-        logger::warn!("texture3d {id}: missing upload generation");
-        return Texture3dUploadEnqueueResult::Defer(d);
+        return Err("missing upload generation");
     };
     let high = d.high_priority;
     let task = AssetTask::Texture3d(Texture3dUploadTask::new(d, fmt, wgpu_fmt, generation));
     if queue.integrator_mut().enqueue(task, high) {
-        Texture3dUploadEnqueueResult::Enqueued
+        Ok(())
     } else {
-        Texture3dUploadEnqueueResult::QueueFull { asset_id: id }
+        Err("asset integrator full")
     }
-}
-
-fn handle_live_texture3d_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    result: Texture3dUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) {
-    match result {
-        Texture3dUploadEnqueueResult::Enqueued => {}
-        Texture3dUploadEnqueueResult::Defer(data) => {
-            retain_deferred_texture3d_upload(queue, data, "live enqueue prerequisites changed");
-        }
-        Texture3dUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "texture3d {asset_id}: rejected data upload because asset integrator is full"
-            );
-            send_texture_3d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-        }
-    }
-}
-
-fn handle_replayed_texture3d_upload_enqueue_result(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetTexture3DData>,
-    result: Texture3dUploadEnqueueResult,
-    ipc: Option<&mut DualQueueIpc>,
-) -> bool {
-    match result {
-        Texture3dUploadEnqueueResult::Enqueued => true,
-        Texture3dUploadEnqueueResult::Defer(_data) => {
-            retain_deferred_texture3d_upload_record(queue, pending, "replay prerequisites changed");
-            false
-        }
-        Texture3dUploadEnqueueResult::QueueFull { asset_id } => {
-            logger::warn!(
-                "texture3d {asset_id}: dropping replayed upload because asset integrator is full"
-            );
-            send_texture_3d_result(ipc, asset_id, TextureUpdateResultType::DATA_UPLOAD, false);
-            false
-        }
-    }
-}
-
-fn retain_deferred_texture3d_upload(
-    queue: &mut AssetTransferQueue,
-    data: SetTexture3DData,
-    reason: &'static str,
-) -> bool {
-    let generation = queue.current_texture3d_upload_generation(data.asset_id);
-    retain_deferred_texture3d_upload_record(
-        queue,
-        PendingTextureUpload::new(data, generation),
-        reason,
-    )
-}
-
-fn retain_deferred_texture3d_upload_record(
-    queue: &mut AssetTransferQueue,
-    pending: PendingTextureUpload<SetTexture3DData>,
-    reason: &'static str,
-) -> bool {
-    if queue.pending.pending_texture3d_uploads.len() >= PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD {
-        logger::warn!(
-            "texture3d {}: dropping deferred upload because pending queue reached cap {} ({reason})",
-            pending.data.asset_id,
-            PENDING_TEXTURE3D_UPLOAD_WARN_THRESHOLD
-        );
-        return false;
-    }
-    queue.pending.pending_texture3d_uploads.push_back(pending);
-    true
 }
 
 fn replay_pending_texture3d_uploads_for_asset(
@@ -327,39 +286,41 @@ fn replay_pending_texture3d_uploads_for_asset(
         if pending_upload.data.asset_id == asset_id {
             if pending_texture3d_upload_is_stale(queue, &pending_upload) {
                 dropped_stale += 1;
-            } else {
-                let enqueue_result =
-                    enqueue_texture3d_upload_task(queue, pending_upload.data.clone());
-                if handle_replayed_texture3d_upload_enqueue_result(
-                    queue,
-                    pending_upload,
-                    enqueue_result,
-                    ipc.as_deref_mut(),
-                ) {
-                    replayed += 1;
-                }
+                complete_texture3d_upload(ipc.as_deref_mut(), asset_id);
+            } else if submit_texture3d_upload(queue, pending_upload.data, ipc.as_deref_mut()) {
+                replayed += 1;
             }
         } else {
-            retain_deferred_texture3d_upload_record(queue, pending_upload, "unrelated replay");
+            queue
+                .pending
+                .pending_texture3d_uploads
+                .push_back(pending_upload);
         }
     }
     if replayed > 0 {
         logger::debug!("texture3d {asset_id}: replayed {replayed} deferred data upload(s)");
     }
     if dropped_stale > 0 {
-        logger::debug!("texture3d {asset_id}: dropped {dropped_stale} stale deferred upload(s)");
+        warn_rejected_upload("texture3d", asset_id, "stale deferred uploads");
     }
 }
 
-fn remove_pending_texture3d_uploads_for_asset(queue: &mut AssetTransferQueue, asset_id: i32) {
+fn remove_pending_texture3d_uploads_for_asset(
+    queue: &mut AssetTransferQueue,
+    asset_id: i32,
+    mut ipc: Option<&mut DualQueueIpc>,
+) {
     let pending_before = queue.pending.pending_texture3d_uploads.len();
     queue
         .pending
         .pending_texture3d_uploads
         .retain(|upload| upload.data.asset_id != asset_id);
     let removed = pending_before.saturating_sub(queue.pending.pending_texture3d_uploads.len());
+    for _ in 0..removed {
+        complete_texture3d_upload(ipc.as_deref_mut(), asset_id);
+    }
     if removed > 0 {
-        logger::debug!("texture3d {asset_id}: removed {removed} deferred upload(s) on unload");
+        logger::debug!("texture3d {asset_id}: removed {removed} deferred upload(s)");
     }
 }
 
@@ -380,16 +341,23 @@ fn pending_texture3d_upload_is_stale(
     })
 }
 
-fn texture_3d_format_shape_matches(a: &SetTexture3DFormat, b: &SetTexture3DFormat) -> bool {
+fn texture_3d_format_shape_matches(
+    a: &SetTexture3DFormat,
+    b: &SetTexture3DFormat,
+    device: Option<&wgpu::Device>,
+) -> bool {
     a.width == b.width
         && a.height == b.height
         && a.depth == b.depth
         && a.mipmap_count == b.mipmap_count
         && a.format == b.format
+        && (a.profile == b.profile
+            || texture_storage_matches(device, a, b, resolve_texture3d_wgpu_format))
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::shared::ColorProfile;
     use crate::shared::buffer::SharedMemoryBufferDescriptor;
     use crate::shared::{TextureFilterMode, TextureFormat, TextureWrapMode};
 
@@ -478,6 +446,34 @@ mod tests {
 
         assert_eq!(queue.pending.pending_texture3d_uploads.len(), 1);
         assert_eq!(queue.pending.pending_texture3d_uploads[0].data.asset_id, 9);
+    }
+
+    #[test]
+    fn profile_change_invalidates_only_uploads_for_different_storage() {
+        let mut queue = AssetTransferQueue::new();
+        let set_profile = |queue: &mut AssetTransferQueue, profile| {
+            on_set_texture_3d_format(
+                queue,
+                SetTexture3DFormat {
+                    profile,
+                    ..format(9)
+                },
+                None,
+            );
+            queue
+                .current_texture3d_upload_generation(9)
+                .expect("generation")
+        };
+        let linear = set_profile(&mut queue, ColorProfile::Linear);
+        on_set_texture_3d_data(&mut queue, data(9), None, None);
+
+        let srgb = set_profile(&mut queue, ColorProfile::SRGB);
+        assert!(!queue.texture3d_upload_generation_is_current(9, linear));
+        replay_pending_texture3d_uploads_for_asset(&mut queue, 9, None);
+        assert!(queue.pending.pending_texture3d_uploads.is_empty());
+
+        assert_eq!(set_profile(&mut queue, ColorProfile::SRGBAlpha), srgb);
+        assert_ne!(set_profile(&mut queue, ColorProfile::Linear), srgb);
     }
 
     #[test]

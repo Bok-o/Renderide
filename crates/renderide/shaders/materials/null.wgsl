@@ -10,7 +10,7 @@
 #import renderide::mesh::vertex as mv
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) checker: vec3<f32>,
 }
 

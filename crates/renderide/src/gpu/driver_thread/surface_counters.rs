@@ -13,6 +13,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PresentWaitError {
+    Closed,
+    TimedOut,
+}
 
 /// Monotonic producer/consumer counters with a condvar for present-gated wait.
 ///
@@ -28,9 +35,9 @@ pub(super) struct SurfaceCounters {
     frames_submitted: AtomicU64,
     /// Count of surface-carrying batches for which the driver has completed `present()`.
     frames_presented: AtomicU64,
-    /// Mutex guarding only the condvar wait slot; the counters themselves are atomics.
-    present_mtx: Mutex<()>,
-    /// Signaled by the driver thread after each successful present.
+    /// Guards both the terminal state and the check-to-wait transition.
+    closed: Mutex<bool>,
+    /// Signaled by the driver after each present and on exit.
     present_cvar: Condvar,
 }
 
@@ -39,7 +46,7 @@ impl Default for SurfaceCounters {
         Self {
             frames_submitted: AtomicU64::new(0),
             frames_presented: AtomicU64::new(0),
-            present_mtx: Mutex::new(()),
+            closed: Mutex::new(false),
             present_cvar: Condvar::new(),
         }
     }
@@ -58,9 +65,18 @@ impl SurfaceCounters {
         // `notify_all` rather than `notify_one` keeps the primitive correct even if more
         // than one caller ever waits (not expected today, but cheap insurance).
         let _g = self
-            .present_mtx
+            .closed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.present_cvar.notify_all();
+    }
+
+    /// Wake all waiters without claiming that an abandoned image was presented.
+    pub(super) fn close(&self) {
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.present_cvar.notify_all();
     }
 
@@ -78,34 +94,38 @@ impl SurfaceCounters {
     /// it calls [`wgpu::Surface::get_current_texture`]. Using a larger value would require
     /// wgpu to support multiple outstanding surface textures, which it does not today.
     ///
-    /// The predicate is checked **while holding** [`Self::present_mtx`]. Checking outside
-    /// the mutex would race with [`Self::note_presented`]: a notifier can run the full
-    /// `fetch_add` then `lock` then `notify_all` sequence in the gap between the reader's
-    /// atomic load and its `wait` call, leaving the reader parked on a condvar no one
-    /// will signal again (lost wakeup). Holding the mutex across both the load and the
-    /// `wait` makes the two atomic with respect to the notifier -- [`std::sync::Condvar::wait`]
-    /// releases the same mutex the notifier must acquire before `notify_all`. Do not
-    /// hoist the lock back outside the loop.
-    pub(super) fn wait_for_present_catchup(&self, max_in_flight: u64) {
-        let mut guard = self
-            .present_mtx
+    /// Keep the check and wait under the notifier's mutex to prevent a lost wakeup.
+    /// The timeout covers all wakeups, including partial progress and spurious signals.
+    pub(super) fn wait_for_present_catchup(
+        &self,
+        max_in_flight: u64,
+        timeout: Duration,
+    ) -> Result<(), PresentWaitError> {
+        let mut closed = self
+            .closed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if self.in_flight_count() <= max_in_flight {
-                return;
-            }
-            guard = self
+        if self.in_flight_count() > max_in_flight {
+            (closed, _) = self
                 .present_cvar
-                .wait(guard)
+                .wait_timeout_while(closed, timeout, |closed| {
+                    !*closed && self.in_flight_count() > max_in_flight
+                })
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if *closed {
+            Err(PresentWaitError::Closed)
+        } else if self.in_flight_count() > max_in_flight {
+            Err(PresentWaitError::TimedOut)
+        } else {
+            Ok(())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::SurfaceCounters;
+    use super::{PresentWaitError, SurfaceCounters};
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -114,7 +134,9 @@ mod tests {
     fn wait_for_catchup_returns_immediately_when_no_work() {
         let counters = SurfaceCounters::default();
         // No submissions made; presented == submitted == 0, so wait returns at once.
-        counters.wait_for_present_catchup(0);
+        counters
+            .wait_for_present_catchup(0, Duration::ZERO)
+            .unwrap();
         assert_eq!(counters.in_flight_count(), 0);
     }
 
@@ -141,7 +163,9 @@ mod tests {
             c2.note_presented();
             c2.note_presented();
         });
-        counters.wait_for_present_catchup(0);
+        counters
+            .wait_for_present_catchup(0, Duration::from_secs(2))
+            .unwrap();
         worker.join().expect("worker joined cleanly");
     }
 
@@ -150,6 +174,29 @@ mod tests {
         let counters = SurfaceCounters::default();
         counters.note_submitted();
         // One in-flight; with a cap of 1, wait should return immediately.
-        counters.wait_for_present_catchup(1);
+        counters
+            .wait_for_present_catchup(1, Duration::ZERO)
+            .unwrap();
+    }
+
+    #[test]
+    fn timeout_never_grants_permission_to_reacquire() {
+        let counters = SurfaceCounters::default();
+        counters.note_submitted();
+        assert_eq!(
+            counters.wait_for_present_catchup(0, Duration::from_millis(1)),
+            Err(PresentWaitError::TimedOut)
+        );
+        assert_eq!(counters.in_flight_count(), 1);
+    }
+
+    #[test]
+    fn closed_driver_rejects_waits_even_without_pending_presents() {
+        let counters = SurfaceCounters::default();
+        counters.close();
+        assert_eq!(
+            counters.wait_for_present_catchup(0, Duration::ZERO),
+            Err(PresentWaitError::Closed)
+        );
     }
 }

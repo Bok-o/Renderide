@@ -10,6 +10,7 @@ use crate::embedded_shaders;
 use crate::embedded_shaders::EmbeddedTextureDefaultKind;
 use crate::embedded_shaders::{EmbeddedMaterialDefaultKind, EmbeddedMaterialDefaultValue};
 use crate::materials::host_data::PropertyIdRegistry;
+use crate::materials::pipeline_build_error::MaterialErrorScopes;
 use crate::materials::{
     ReflectedRasterLayout, ReflectedUniformScalarKind, reflect_raster_material_wgsl,
 };
@@ -209,10 +210,12 @@ pub(crate) fn build_stem_material_layout(
     let reflected =
         reflect_raster_material_wgsl(wgsl).map_err(|e| format!("reflect {stem}: {e}"))?;
 
+    let scopes = MaterialErrorScopes::new(device);
     let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("embedded_raster_material"),
         entries: &reflected.material_entries,
     });
+    scopes.check().map_err(|error| error.to_string())?;
 
     let ids = Arc::new(StemEmbeddedPropertyIds::build(
         property_registry,
@@ -243,6 +246,25 @@ mod tests {
     use crate::embedded_shaders;
     use crate::materials::host_data::PropertyIdRegistry;
     use crate::materials::reflect_raster_material_wgsl;
+
+    #[test]
+    fn rejected_material_layout_reports_the_device_error() {
+        let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_bindings_per_bind_group: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let error = super::build_stem_material_layout(
+            &device,
+            "pbsmetallic_default",
+            &PropertyIdRegistry::new(),
+        )
+        .err()
+        .expect("a rejected layout must not be cached as a valid handle");
+        assert!(error.contains("embedded_raster_material"), "{error}");
+    }
 
     #[test]
     fn xiexe_module_textures_resolve_to_unmangled_property_ids() {

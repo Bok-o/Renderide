@@ -1,7 +1,62 @@
 //! Runtime-owned queues for host-submit completion work that must drain before begin-frame.
 
+use super::camera::CameraTaskExtent;
+use crate::gpu_pools::{GpuRenderTexture, RenderTexturePool};
 use crate::scene::RenderSpaceId;
-use crate::shared::{CameraRenderTask, FrameSubmitData, ReflectionProbeRenderTask};
+use crate::shared::{
+    CameraRenderTask, FrameSubmitData, ReflectionProbeRenderTask, TextureReadbackTask,
+    TextureReadbackTaskTextureReadbackType,
+};
+
+/// Identity of the allocation at the time the host requested its pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RenderTextureSnapshot {
+    generation: u64,
+    extent: CameraTaskExtent,
+}
+
+impl From<&GpuRenderTexture> for RenderTextureSnapshot {
+    fn from(target: &GpuRenderTexture) -> Self {
+        Self {
+            generation: target.color_view_generation,
+            extent: CameraTaskExtent {
+                width: target.width,
+                height: target.height,
+            },
+        }
+    }
+}
+
+/// Keep the original task for failure reporting even when its source is unavailable.
+pub(super) struct QueuedTextureReadback {
+    pub(super) task: TextureReadbackTask,
+    at_enqueue: Option<RenderTextureSnapshot>,
+}
+
+fn readback_target<'a>(
+    task: &TextureReadbackTask,
+    textures: &'a RenderTexturePool,
+) -> Option<&'a GpuRenderTexture> {
+    match task.texture_type {
+        TextureReadbackTaskTextureReadbackType::RenderTexture => textures.get(task.asset_id),
+        TextureReadbackTaskTextureReadbackType::VideoTexture => None,
+    }
+}
+
+impl QueuedTextureReadback {
+    /// Allocation may finish after enqueue. Only an already resident texture pins the
+    /// generation and extent that must still be present at drain.
+    pub(super) fn resolve<'a>(
+        &self,
+        textures: &'a RenderTexturePool,
+    ) -> Option<(&'a GpuRenderTexture, CameraTaskExtent)> {
+        let target = readback_target(&self.task, textures)?;
+        let current = RenderTextureSnapshot::from(target);
+        self.at_enqueue
+            .is_none_or(|original| original == current)
+            .then_some((target, current.extent))
+    }
+}
 
 /// Reflection-probe bake task plus the render space that carried it.
 #[derive(Clone, Debug)]
@@ -16,7 +71,7 @@ pub(in crate::runtime) struct QueuedReflectionProbeRenderTask {
 #[derive(Default)]
 pub(in crate::runtime) struct SubmitCompletionWorkQueue {
     camera_render_tasks: Vec<CameraRenderTask>,
-    texture_readbacks: Vec<crate::shared::TextureReadbackTask>,
+    texture_readbacks: Vec<QueuedTextureReadback>,
     reflection_probe_render_tasks: Vec<QueuedReflectionProbeRenderTask>,
 }
 
@@ -36,14 +91,16 @@ impl SubmitCompletionWorkQueue {
     /// Preserve submission order across frame batches and standalone commands.
     pub(in crate::runtime) fn queue_texture_readbacks(
         &mut self,
-        tasks: impl IntoIterator<Item = crate::shared::TextureReadbackTask>,
+        textures: &RenderTexturePool,
+        tasks: impl IntoIterator<Item = TextureReadbackTask>,
     ) {
-        self.texture_readbacks.extend(tasks);
+        self.texture_readbacks.extend(tasks.into_iter().map(|task| {
+            let at_enqueue = readback_target(&task, textures).map(RenderTextureSnapshot::from);
+            QueuedTextureReadback { task, at_enqueue }
+        }));
     }
 
-    pub(in crate::runtime) fn take_texture_readbacks(
-        &mut self,
-    ) -> Vec<crate::shared::TextureReadbackTask> {
+    pub(super) fn take_texture_readbacks(&mut self) -> Vec<QueuedTextureReadback> {
         std::mem::take(&mut self.texture_readbacks)
     }
 
@@ -101,24 +158,23 @@ impl SubmitCompletionWorkQueue {
 
 #[cfg(test)]
 mod tests {
-    use crate::shared::{CameraRenderTask, FrameSubmitData, ReflectionProbeRenderTask};
-
-    use super::SubmitCompletionWorkQueue;
+    use super::*;
 
     #[test]
     fn texture_requests_block_completion_and_drain_in_order() {
         let mut queue = SubmitCompletionWorkQueue::new();
-        let request = |readback_task_id| crate::shared::TextureReadbackTask {
+        let textures = RenderTexturePool::new();
+        let request = |readback_task_id| TextureReadbackTask {
             readback_task_id,
             ..Default::default()
         };
-        queue.queue_texture_readbacks([request(3), request(1)]);
-        queue.queue_texture_readbacks([request(2)]);
+        queue.queue_texture_readbacks(&textures, [request(3), request(1)]);
+        queue.queue_texture_readbacks(&textures, [request(2)]);
         assert!(!queue.is_empty());
         let ids: Vec<_> = queue
             .take_texture_readbacks()
             .into_iter()
-            .map(|task| task.readback_task_id)
+            .map(|queued| queued.task.readback_task_id)
             .collect();
         assert_eq!(ids, [3, 1, 2]);
         assert!(queue.is_empty());

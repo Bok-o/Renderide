@@ -14,6 +14,7 @@ use super::super::uniform_pack::{
 };
 use crate::frame_upload_batch::GraphUploadSink;
 use crate::materials::host_data::{MaterialPropertyLookupIds, MaterialPropertyStore};
+use crate::mesh_deform::{Range, RangeAllocator};
 
 const INITIAL_MATERIAL_UNIFORM_ARENA_BYTES: u64 = 64 * 1024;
 
@@ -34,12 +35,13 @@ pub(super) struct MaterialUniformArenaSlotBinding {
     pub(super) buffer: Arc<wgpu::Buffer>,
     pub(super) dynamic_offset: u32,
     pub(super) size: NonZeroU64,
+    pub(super) shard_index: usize,
     pub(super) buffer_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct MaterialUniformSlot {
-    offset: u64,
+    range: Range,
     size: u64,
     last_written_generation: u64,
     last_written_texture_state_sig: u64,
@@ -58,7 +60,7 @@ struct MaterialUniformSlotResolution {
 #[derive(Debug)]
 struct MaterialUniformArenaAllocator {
     slots: HashMap<MaterialUniformCacheKey, MaterialUniformSlot>,
-    cursor: u64,
+    ranges: RangeAllocator,
     capacity: u64,
     max_bytes: u64,
     alignment: u64,
@@ -67,12 +69,15 @@ struct MaterialUniformArenaAllocator {
 
 impl MaterialUniformArenaAllocator {
     fn new(capacity: u64, max_bytes: u64, alignment: u64) -> Self {
+        let alignment = alignment.max(1);
         Self {
             slots: HashMap::new(),
-            cursor: 0,
-            capacity,
+            // Reserve only address space. The GPU buffer grows to cover actual payloads,
+            // so the final range's alignment padding may extend past max_bytes.
+            ranges: RangeAllocator::new(align_up(max_bytes, alignment), alignment),
+            capacity: capacity.min(max_bytes),
             max_bytes,
-            alignment: alignment.max(1),
+            alignment,
             generation: 0,
         }
     }
@@ -104,23 +109,28 @@ impl MaterialUniformArenaAllocator {
                 || slot.last_written_texture_state_sig != texture_state_sig
                 || slot.buffer_generation != self.generation;
             return Ok(MaterialUniformSlotResolution {
-                offset: slot.offset,
+                offset: slot.range.offset_bytes,
                 size: non_zero_u64(size)?,
                 buffer_generation: self.generation,
                 needs_write,
             });
         }
 
-        let offset = align_up(self.cursor, self.alignment);
-        let end = offset.checked_add(size).ok_or_else(|| {
-            EmbeddedMaterialBindError::from("material uniform arena offset overflow".to_string())
+        let range = self.ranges.allocate(size).ok_or_else(|| {
+            EmbeddedMaterialBindError::from(format!(
+                "material uniform arena has no {size}-byte range within cap {}",
+                self.max_bytes
+            ))
         })?;
-        self.ensure_capacity(end)?;
-        self.cursor = end;
+        let offset = range.offset_bytes;
+        if let Err(error) = self.ensure_capacity(offset.saturating_add(size)) {
+            self.ranges.free(range);
+            return Err(error);
+        }
         self.slots.insert(
             key,
             MaterialUniformSlot {
-                offset,
+                range,
                 size,
                 last_written_generation: u64::MAX,
                 last_written_texture_state_sig: u64::MAX,
@@ -159,15 +169,18 @@ impl MaterialUniformArenaAllocator {
         property_block_ids: &HashSet<i32>,
     ) -> usize {
         let before = self.slots.len();
-        self.slots.retain(|key, _slot| {
-            !material_ids.contains(&key.material_asset_id)
-                && key
+        let released = self.slots.extract_if(|key, _| {
+            material_ids.contains(&key.material_asset_id)
+                || key
                     .property_block_slot0
-                    .is_none_or(|id| !property_block_ids.contains(&id))
+                    .is_some_and(|id| property_block_ids.contains(&id))
+                || key
+                    .renderer_property_block_id
+                    .is_some_and(|id| property_block_ids.contains(&id))
         });
+        self.ranges.free_many(released.map(|(_, slot)| slot.range));
         let removed = before.saturating_sub(self.slots.len());
         if self.slots.is_empty() && removed > 0 {
-            self.cursor = 0;
             self.generation = self.generation.wrapping_add(1);
         }
         removed
@@ -192,26 +205,31 @@ impl MaterialUniformArenaAllocator {
 
 /// Shared GPU buffer plus slot allocator for embedded material uniform constants.
 pub(super) struct MaterialUniformArena {
+    shard_index: usize,
     device: Arc<wgpu::Device>,
     allocator: MaterialUniformArenaAllocator,
     buffer: Arc<wgpu::Buffer>,
 }
 
 impl MaterialUniformArena {
-    pub(super) fn new(device: Arc<wgpu::Device>, limits: Arc<crate::gpu::GpuLimits>) -> Self {
+    pub(super) fn new(
+        shard_index: usize,
+        device: Arc<wgpu::Device>,
+        limits: Arc<crate::gpu::GpuLimits>,
+    ) -> Self {
         let alignment = u64::from(limits.min_uniform_buffer_offset_alignment()).max(1);
         let max_bytes = limits.max_buffer_size().min(u64::from(u32::MAX));
         let initial = align_up(
-            INITIAL_MATERIAL_UNIFORM_ARENA_BYTES
-                .min(max_bytes)
-                .max(alignment),
+            INITIAL_MATERIAL_UNIFORM_ARENA_BYTES.max(alignment),
             alignment,
-        );
+        )
+        .min(max_bytes);
         let buffer = Arc::new(create_material_uniform_arena_buffer(
             device.as_ref(),
             initial,
         ));
         Self {
+            shard_index,
             device,
             allocator: MaterialUniformArenaAllocator::new(initial, max_bytes, alignment),
             buffer,
@@ -251,6 +269,7 @@ impl MaterialUniformArena {
                 buffer: self.buffer.clone(),
                 dynamic_offset,
                 size: resolved.size,
+                shard_index: self.shard_index,
                 buffer_generation: resolved.buffer_generation,
             },
             resolved.needs_write,
@@ -502,5 +521,77 @@ mod tests {
         assert!(!allocator.slots.contains_key(&key(1)));
         assert!(!allocator.slots.contains_key(&key_with_block(2, 20)));
         assert!(allocator.slots.contains_key(&key(3)));
+    }
+
+    #[test]
+    fn material_churn_reuses_aligned_slots_while_another_material_survives() {
+        let mut allocator = MaterialUniformArenaAllocator::new(512, 512, 256);
+        let size = NonZeroU64::new(80).unwrap();
+        let live = allocator.resolve_slot(key(1), size, 3, 5).unwrap();
+        allocator.mark_written(&key(1), live.buffer_generation, 3, 5);
+        for id in 2..1002 {
+            let slot = allocator.resolve_slot(key(id), size, 3, 5).unwrap();
+            assert_eq!(slot.offset, 256);
+            assert!(slot.needs_write);
+            allocator.mark_written(&key(id), slot.buffer_generation, 3, 5);
+            assert_eq!(
+                allocator.purge_material_assets(&HashSet::from([id]), &HashSet::new()),
+                1
+            );
+        }
+        let survivor = allocator.resolve_slot(key(1), size, 3, 5).unwrap();
+        assert_eq!(survivor.offset, live.offset);
+        assert!(!survivor.needs_write);
+        assert_eq!(allocator.generation(), 0);
+    }
+
+    #[test]
+    fn renderer_block_purge_coalesces_all_matching_ranges_and_preserves_other_blocks() {
+        let mut allocator = MaterialUniformArenaAllocator::new(1024, 1024, 256);
+        let size = NonZeroU64::new(96).unwrap();
+        let renderer = MaterialUniformCacheKey {
+            renderer_property_block_id: Some(50),
+            ..key_with_block(1, 10)
+        };
+        let variant = MaterialUniformCacheKey {
+            shader_variant_bits: Some(1),
+            ..renderer
+        };
+        let survivor = MaterialUniformCacheKey {
+            renderer_property_block_id: Some(10),
+            ..key(2)
+        };
+        for k in [renderer, variant, key_with_block(3, 50), survivor] {
+            allocator.resolve_slot(k, size, 0, 0).unwrap();
+        }
+        assert_eq!(
+            allocator.purge_material_assets(&HashSet::new(), &HashSet::from([50])),
+            3
+        );
+        assert_eq!(allocator.slots.len(), 1);
+        assert_eq!(
+            allocator.resolve_slot(survivor, size, 0, 0).unwrap().offset,
+            768
+        );
+        let larger = allocator
+            .resolve_slot(key(4), NonZeroU64::new(600).unwrap(), 0, 0)
+            .unwrap();
+        assert_eq!(larger.offset, 0);
+        assert!(larger.needs_write);
+    }
+
+    #[test]
+    fn failed_allocation_preserves_last_partially_padded_range() {
+        let mut allocator = MaterialUniformArenaAllocator::new(256, 320, 256);
+        let size = NonZeroU64::new(64).unwrap();
+        allocator.resolve_slot(key(1), size, 0, 0).unwrap();
+        assert!(
+            allocator
+                .resolve_slot(key(2), NonZeroU64::new(65).unwrap(), 0, 0)
+                .is_err()
+        );
+        let last = allocator.resolve_slot(key(3), size, 0, 0).unwrap();
+        assert_eq!(last.offset, 256);
+        assert_eq!(allocator.capacity(), 320);
     }
 }

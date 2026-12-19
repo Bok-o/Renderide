@@ -1,6 +1,7 @@
 //! Per-render-space mesh-swap LOD group mirror state.
 
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::scene::dense_update::{non_negative_i32s, swap_remove_dense_indices};
 use crate::scene::error::SceneError;
 use crate::scene::meshes::types::MeshRendererInstanceId;
@@ -8,6 +9,12 @@ use crate::scene::overrides::{MeshRendererOverrideTarget, decode_packed_mesh_ren
 use crate::scene::render_space::RenderSpaceState;
 use crate::shared::packing_extras::LOD_GROUP_STATE_HOST_ROW_BYTES;
 use crate::shared::{LODGroupRenderablesUpdate, LODGroupState, LODState};
+
+static INVALID_LOD_COUNT_LOG: LogThrottle = LogThrottle::new();
+static INVALID_GROUP_INDEX_LOG: LogThrottle = LogThrottle::new();
+
+/// Limit eager allocation even for large, complete slabs. Valid lists can still grow.
+const MAX_LOD_PREALLOC_ROWS: usize = 64;
 
 /// Static or skinned renderer table selected by a packed LOD renderer id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,60 +138,75 @@ pub(in crate::scene) fn apply_lod_group_renderables_update_extracted(
         });
     }
 
-    let mut lod_cursor = 0usize;
-    let mut renderer_cursor = 0usize;
+    let mut lod_rows = extracted.lod_states.as_slice();
+    let mut renderer_ids = extracted.packed_mesh_renderer_ids.as_slice();
     for state in &extracted.states {
         if state.renderable_index < 0 {
             break;
         }
         let idx = state.renderable_index as usize;
-        let lods = consume_lod_entries(
-            space,
-            extracted,
-            state.lod_count.max(0) as usize,
-            &mut lod_cursor,
-            &mut renderer_cursor,
-            scene_id,
-        );
-        let Some(group) = space.lod_groups.get_mut(idx) else {
-            logger::warn!(
-                "LOD group state ignored: scene_id={} renderable_index={} group_count={}",
-                scene_id,
-                idx,
-                space.lod_groups.len()
-            );
-            continue;
+        let Some((rows, ids)) = take_group_rows(&mut lod_rows, &mut renderer_ids, state.lod_count)
+        else {
+            if let Some(occurrence) = INVALID_LOD_COUNT_LOG.should_log(4, 128) {
+                logger::warn!(
+                    "Invalid LOD or renderer count: scene_id={scene_id} renderable_index={idx} lod_count={} remaining_lods={} remaining_renderers={} occurrence={occurrence}",
+                    state.lod_count,
+                    lod_rows.len(),
+                    renderer_ids.len()
+                );
+            }
+            // Neither slab carries independent offsets for the next group.
+            break;
         };
+        if idx >= space.lod_groups.len() {
+            if let Some(occurrence) = INVALID_GROUP_INDEX_LOG.should_log(4, 128) {
+                logger::warn!(
+                    "LOD group state ignored: scene_id={scene_id} renderable_index={idx} group_count={} occurrence={occurrence}",
+                    space.lod_groups.len()
+                );
+            }
+            continue;
+        }
+        let lods = consume_lod_entries(space, rows, ids);
+        let group = &mut space.lod_groups[idx];
         group.cross_fade = state.cross_fade;
         group.animate_cross_fading = state.animate_cross_fading;
         group.lods = lods;
     }
 }
 
-/// Consumes the ordered LOD rows and renderer id rows for one group state.
+/// Advances both slabs together, including for unknown groups, without allocating.
+fn take_group_rows<'a>(
+    lod_rows: &mut &'a [LODState],
+    renderer_ids: &mut &'a [i32],
+    lod_count: i32,
+) -> Option<(&'a [LODState], &'a [i32])> {
+    let (rows, remaining_lods) = lod_rows.split_at_checked(usize::try_from(lod_count).ok()?)?;
+    let renderer_count = rows.iter().try_fold(0usize, |total, row| {
+        total.checked_add(usize::try_from(row.renderer_count).ok()?)
+    })?;
+    let (ids, remaining_ids) = renderer_ids.split_at_checked(renderer_count)?;
+    *lod_rows = remaining_lods;
+    *renderer_ids = remaining_ids;
+    Some((rows, ids))
+}
+
+/// Resolves only the validated rows belonging to this group.
 fn consume_lod_entries(
     space: &RenderSpaceState,
-    extracted: &ExtractedLodGroupRenderablesUpdate,
-    lod_count: usize,
-    lod_cursor: &mut usize,
-    renderer_cursor: &mut usize,
-    scene_id: i32,
+    rows: &[LODState],
+    renderer_ids: &[i32],
 ) -> Vec<LodEntry> {
-    let mut lods = Vec::with_capacity(lod_count);
-    for _ in 0..lod_count {
-        let Some(lod_state) = extracted.lod_states.get(*lod_cursor) else {
-            logger::warn!(
-                "LOD group row truncated: scene_id={} requested_lod_rows={} available_lod_rows={}",
-                scene_id,
-                lod_count,
-                extracted.lod_states.len()
-            );
-            break;
-        };
-        *lod_cursor += 1;
-        let renderer_count = lod_state.renderer_count.max(0) as usize;
-        let renderers =
-            consume_lod_renderers(space, extracted, renderer_count, renderer_cursor, scene_id);
+    let mut lods = Vec::with_capacity(rows.len().min(MAX_LOD_PREALLOC_ROWS));
+    let mut ids = renderer_ids.iter();
+    for lod_state in rows {
+        let count = lod_state.renderer_count as usize;
+        let mut renderers = Vec::with_capacity(count.min(MAX_LOD_PREALLOC_ROWS));
+        renderers.extend(
+            ids.by_ref()
+                .take(count)
+                .filter_map(|&id| resolve_lod_renderer_ref(space, id)),
+        );
         lods.push(LodEntry {
             screen_relative_transition_height: lod_state.screen_relative_transition_height,
             fade_transition_width: lod_state.fade_transition_width,
@@ -192,37 +214,6 @@ fn consume_lod_entries(
         });
     }
     lods
-}
-
-/// Consumes and resolves renderer ids for one LOD row.
-fn consume_lod_renderers(
-    space: &RenderSpaceState,
-    extracted: &ExtractedLodGroupRenderablesUpdate,
-    renderer_count: usize,
-    renderer_cursor: &mut usize,
-    scene_id: i32,
-) -> Vec<LodRendererRef> {
-    let mut renderers = Vec::with_capacity(renderer_count);
-    for _ in 0..renderer_count {
-        let Some(packed) = extracted
-            .packed_mesh_renderer_ids
-            .get(*renderer_cursor)
-            .copied()
-        else {
-            logger::warn!(
-                "LOD group renderer id slab truncated: scene_id={} requested_renderer_rows={} available_renderer_rows={}",
-                scene_id,
-                renderer_count,
-                extracted.packed_mesh_renderer_ids.len()
-            );
-            break;
-        };
-        *renderer_cursor += 1;
-        if let Some(renderer_ref) = resolve_lod_renderer_ref(space, packed) {
-            renderers.push(renderer_ref);
-        }
-    }
-    renderers
 }
 
 /// Resolves one packed static/skinned renderer id into a stable LOD renderer reference.
@@ -280,6 +271,121 @@ mod tests {
     /// Host packed id for a skinned renderer.
     fn packed_skinned(index: i32) -> i32 {
         (1i32 << 30) | index
+    }
+
+    fn group_state(renderable_index: i32, lod_count: i32) -> LODGroupState {
+        LODGroupState {
+            renderable_index,
+            lod_count,
+            cross_fade: true,
+            ..Default::default()
+        }
+    }
+
+    fn lod_state(renderer_count: i32) -> LODState {
+        LODState {
+            renderer_count,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn invalid_counts_leave_group_intact_even_for_unknown_indices() {
+        let original = LodGroupEntry {
+            node_id: 8,
+            lods: vec![LodEntry::default()],
+            ..Default::default()
+        };
+        for index in [0, i32::MAX] {
+            for (lod_count, renderer_count) in [(i32::MAX, 0), (-1, 0), (1, i32::MAX), (1, -1)] {
+                let mut space = RenderSpaceState {
+                    lod_groups: vec![original.clone()],
+                    ..Default::default()
+                };
+                let extracted = ExtractedLodGroupRenderablesUpdate {
+                    states: vec![group_state(index, lod_count)],
+                    lod_states: vec![lod_state(renderer_count)],
+                    ..Default::default()
+                };
+
+                apply_lod_group_renderables_update_extracted(&mut space, &extracted, 1);
+                assert_eq!(space.lod_groups[0], original);
+            }
+        }
+    }
+
+    #[test]
+    fn group_counts_must_fit_remaining_rows_before_any_group_fields_change() {
+        for second_lod_count in [3, 2] {
+            let mut space = RenderSpaceState {
+                lod_groups: vec![LodGroupEntry::default(); 2],
+                static_mesh_renderers: vec![static_renderer(100, 1)],
+                ..Default::default()
+            };
+            // After the first group there are two LOD rows but only one renderer id.
+            let extracted = ExtractedLodGroupRenderablesUpdate {
+                states: vec![group_state(0, 1), group_state(1, second_lod_count)],
+                lod_states: vec![lod_state(1), lod_state(1), lod_state(1)],
+                packed_mesh_renderer_ids: vec![packed_static(0); 2],
+                ..Default::default()
+            };
+
+            apply_lod_group_renderables_update_extracted(&mut space, &extracted, 1);
+            assert!(space.lod_groups[0].cross_fade);
+            assert_eq!(space.lod_groups[0].lods[0].renderers.len(), 1);
+            assert_eq!(space.lod_groups[1], LodGroupEntry::default());
+        }
+    }
+
+    #[test]
+    fn unknown_group_consumes_its_rows_without_misaligning_next_group() {
+        let mut space = RenderSpaceState {
+            lod_groups: vec![LodGroupEntry::default()],
+            static_mesh_renderers: vec![static_renderer(100, 1), static_renderer(101, 2)],
+            ..Default::default()
+        };
+        let extracted = ExtractedLodGroupRenderablesUpdate {
+            states: vec![group_state(8, 1), group_state(0, 2)],
+            lod_states: vec![lod_state(2), lod_state(1), lod_state(1)],
+            packed_mesh_renderer_ids: vec![
+                packed_static(0),
+                packed_static(0),
+                packed_static(99),
+                packed_static(1),
+            ],
+            ..Default::default()
+        };
+
+        apply_lod_group_renderables_update_extracted(&mut space, &extracted, 1);
+        let lods = &space.lod_groups[0].lods;
+        assert!(lods[0].renderers.is_empty());
+        assert_eq!(lods[1].renderers.len(), 1);
+        assert_eq!(
+            lods[1].renderers[0].instance_id,
+            MeshRendererInstanceId(101)
+        );
+    }
+
+    #[test]
+    fn complete_lists_can_exceed_the_initial_reservation() {
+        let count = MAX_LOD_PREALLOC_ROWS + 1;
+        let mut space = RenderSpaceState {
+            lod_groups: vec![LodGroupEntry::default()],
+            static_mesh_renderers: vec![static_renderer(100, 1)],
+            ..Default::default()
+        };
+        let mut lod_states: Vec<_> = (0..count).map(|_| lod_state(0)).collect();
+        lod_states[0].renderer_count = count as i32;
+        let extracted = ExtractedLodGroupRenderablesUpdate {
+            states: vec![group_state(0, count as i32)],
+            lod_states,
+            packed_mesh_renderer_ids: vec![packed_static(0); count],
+            ..Default::default()
+        };
+
+        apply_lod_group_renderables_update_extracted(&mut space, &extracted, 1);
+        assert_eq!(space.lod_groups[0].lods.len(), count);
+        assert_eq!(space.lod_groups[0].lods[0].renderers.len(), count);
     }
 
     #[test]

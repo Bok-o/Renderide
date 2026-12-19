@@ -1,14 +1,16 @@
 //! Host camera render-task queue, offscreen render, GPU readback, and IPC writeback.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use hashbrown::HashSet;
 
 use crate::backend::RenderBackend;
 use crate::camera::{ViewId, camera_render_task_world_matrix, host_camera_frame_for_render_task};
-use crate::gpu::GpuContext;
+use crate::gpu::driver_thread::{DriverWaitError, SubmitToken};
+use crate::gpu::readback::{AwaitBufferMapError, await_buffer_map};
+use crate::gpu::{FrameSubmitKind, GpuContext, GpuLimits, GpuRetainedResources};
 use crate::ipc::SharedMemoryAccessor;
+use crate::log_throttle::LogThrottle;
 use crate::render_graph::{
     FrameViewClear, GraphExecuteError, OffscreenWriteTarget, RenderPathProfile, ViewPostProcessing,
 };
@@ -26,10 +28,7 @@ use super::super::frame::schedule::{
 use super::super::frame::view_plan::{
     FrameViewPlan, FrameViewPlanParams, FrameViewPlanTarget, OffscreenTargetHandles,
 };
-use super::readback::{
-    AwaitBufferMapError, LinearTextureReadbackPlan, LinearTextureReadbackPlanError,
-    await_buffer_map,
-};
+use super::readback::{LinearTextureReadbackPlan, LinearTextureReadbackPlanError};
 
 mod alpha_coverage;
 mod camera360;
@@ -41,8 +40,7 @@ mod texture_readback;
 pub(in crate::runtime) use result_write::zero_camera_render_task_results;
 use result_write::{output_byte_count, write_camera_task_result, zero_task_result};
 
-/// Maximum time to wait for the blocking task readback callback after `device.poll`.
-const CAMERA_READBACK_TIMEOUT: Duration = Duration::from_secs(5);
+static CAMERA_FAILURE_LOG: LogThrottle = LogThrottle::new();
 /// Color attachment format used for CPU camera readback tasks.
 const CAMERA_TASK_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Bytes per texel copied from the readback color target.
@@ -135,6 +133,16 @@ pub(super) enum CameraReadbackError {
     ReadbackBufferTooLarge { size: u64, max: u64 },
     #[error("CameraRenderTask output byte count overflow")]
     OutputByteCountOverflow,
+    #[error(
+        "CameraRenderTask result exceeds {max} bytes (required {required}, descriptor {actual})"
+    )]
+    ResultTooLarge {
+        required: usize,
+        actual: usize,
+        max: usize,
+    },
+    #[error(transparent)]
+    Budget(#[from] super::CaptureBudgetError),
     #[error("CameraRenderTask mapped readback is too small: need {required} bytes, got {actual}")]
     MappedReadbackTooSmall { required: usize, actual: usize },
     #[error(
@@ -145,8 +153,12 @@ pub(super) enum CameraReadbackError {
     SharedMemoryMapFailed,
     #[error("CameraRenderTask render graph failed: {0}")]
     Graph(#[from] GraphExecuteError),
-    #[error("device lost during CameraRenderTask readback poll: {0}")]
-    DeviceLost(String),
+    #[error("GPU driver rejected camera readback submission")]
+    SubmitRejected,
+    #[error("CameraRenderTask readback skipped: {0}")]
+    Driver(#[from] DriverWaitError),
+    #[error("CameraRenderTask readback poll failed: {0}")]
+    Poll(wgpu::PollError),
     #[error("CameraRenderTask map_async timed out")]
     ReadbackTimeout,
     #[error("CameraRenderTask map_async failed: {0}")]
@@ -156,7 +168,7 @@ pub(super) enum CameraReadbackError {
 impl From<AwaitBufferMapError> for CameraReadbackError {
     fn from(err: AwaitBufferMapError) -> Self {
         match err {
-            AwaitBufferMapError::DeviceLost(s) => Self::DeviceLost(s),
+            AwaitBufferMapError::Poll(error) => Self::Poll(error),
             AwaitBufferMapError::Timeout => Self::ReadbackTimeout,
             AwaitBufferMapError::Map(s) => Self::Map(s),
         }
@@ -192,6 +204,54 @@ struct CameraReadbackDrainStats {
     failed: u64,
 }
 
+/// Validated output shared by flat captures and the Camera360 projection pass.
+#[derive(Debug)]
+struct CameraOutputPlan {
+    extent: CameraTaskExtent,
+    format: CameraTaskOutputFormat,
+    allocation_bytes: u64,
+}
+
+fn plan_camera_output(
+    parameters: &CameraRenderParameters,
+    descriptor_length: i32,
+    limits: &GpuLimits,
+) -> Result<CameraOutputPlan, CameraReadbackError> {
+    let format = CameraTaskOutputFormat::from_texture_format(parameters.texture_format).ok_or(
+        CameraReadbackError::UnsupportedFormat(parameters.texture_format),
+    )?;
+    let extent = CameraTaskExtent::from_parameters(parameters)?;
+    result_write::validate_camera_result(extent, format, descriptor_length)?;
+    if !limits.texture_2d_fits(extent.width, extent.height) {
+        return Err(CameraReadbackError::ExtentExceedsLimit {
+            width: extent.width,
+            height: extent.height,
+            max: limits.max_texture_dimension_2d(),
+        });
+    }
+    let readback = LinearTextureReadbackPlan::new(
+        wgpu::Extent3d {
+            width: extent.width,
+            height: extent.height,
+            depth_or_array_layers: 1,
+        },
+        RGBA8_BYTES_PER_PIXEL as u32,
+        limits.max_buffer_size(),
+    )?;
+    // Output color and depth, a padded GPU readback and a tight CPU RGBA copy.
+    // RGB24 results also use RGBA throughout rendering and readback.
+    let pixels = u64::from(extent.width) * u64::from(extent.height);
+    let allocation_bytes = pixels
+        .saturating_mul(2 * RGBA8_BYTES_PER_PIXEL as u64 + super::DEPTH_STENCIL_BYTES_PER_TEXEL)
+        .saturating_add(readback.buffer_size());
+    super::CaptureBudget::standard(0).check(allocation_bytes)?;
+    Ok(CameraOutputPlan {
+        extent,
+        format,
+        allocation_bytes,
+    })
+}
+
 struct CameraTaskTargets {
     color_texture: Arc<wgpu::Texture>,
     color_view: Arc<wgpu::TextureView>,
@@ -202,15 +262,8 @@ struct CameraTaskTargets {
 }
 
 impl CameraTaskTargets {
-    fn create(gpu: &GpuContext, extent: CameraTaskExtent) -> Result<Self, CameraReadbackError> {
-        let max_dim = gpu.limits().max_texture_dimension_2d();
-        if extent.width > max_dim || extent.height > max_dim {
-            return Err(CameraReadbackError::ExtentExceedsLimit {
-                width: extent.width,
-                height: extent.height,
-                max: max_dim,
-            });
-        }
+    fn create(gpu: &GpuContext, output: &CameraOutputPlan) -> Self {
+        let extent = output.extent;
         let size = wgpu::Extent3d {
             width: extent.width,
             height: extent.height,
@@ -248,14 +301,14 @@ impl CameraTaskTargets {
             Arc::new(depth_texture.create_view(&wgpu::TextureViewDescriptor::default()));
         crate::profiling::note_resource_churn!(TextureView, "runtime::camera_task_depth_view");
 
-        Ok(Self {
+        Self {
             color_texture,
             color_view,
             depth_texture,
             depth_view,
             color_format: CAMERA_TASK_COLOR_FORMAT,
             extent,
-        })
+        }
     }
 
     fn to_offscreen_handles(&self) -> OffscreenTargetHandles {
@@ -332,11 +385,13 @@ impl RendererRuntime {
                 Ok(()) => stats.completed = stats.completed.saturating_add(1),
                 Err(error) => {
                     stats.failed = stats.failed.saturating_add(1);
-                    logger::warn!(
-                        "CameraRenderTask readback failed for render_space_id={} task_index={task_index}: {error}",
-                        task.render_space_id
-                    );
-                    zero_task_result(shm, &task);
+                    if let Some(occurrence) = CAMERA_FAILURE_LOG.should_log(4, 128) {
+                        logger::warn!(
+                            "CameraRenderTask readback failed for render_space_id={} task_index={task_index}: {error} occurrence={occurrence}",
+                            task.render_space_id
+                        );
+                    }
+                    zero_task_result(shm, &task.result_data);
                 }
             }
             let remaining = total.saturating_sub(index.saturating_add(1));
@@ -377,10 +432,11 @@ fn render_camera_task(ctx: CameraTaskRenderCtx<'_>) -> Result<(), CameraReadback
         ctx.frame_time_seconds,
     )?;
     render_camera_task_offscreen(ctx.gpu, ctx.backend, ctx.scene, planned.plan)?;
+    let mut commands = CameraReadbackCommands::new(ctx.gpu);
     if planned.output_format.needs_alpha_coverage_repair() {
-        alpha_coverage::apply_camera_task_alpha_coverage(ctx.gpu, &planned.targets);
+        alpha_coverage::apply_camera_task_alpha_coverage(ctx.gpu, &mut commands, &planned.targets);
     }
-    let rgba = readback_camera_task_texture(ctx.gpu, planned.targets.color_texture.as_ref())?;
+    let rgba = readback_camera_task_texture(ctx.gpu, commands, &planned.targets)?;
     write_camera_task_result(
         ctx.shm,
         ctx.task,
@@ -426,19 +482,11 @@ where
         .parameters
         .as_ref()
         .ok_or(CameraReadbackError::MissingParameters)?;
-    let output_format = CameraTaskOutputFormat::from_texture_format(parameters.texture_format)
-        .ok_or(CameraReadbackError::UnsupportedFormat(
-            parameters.texture_format,
-        ))?;
-    let extent = CameraTaskExtent::from_parameters(parameters)?;
-    let required = output_byte_count(extent, output_format)?;
-    let actual = usize::try_from(task.result_data.length).unwrap_or(0);
-    if actual < required {
-        return Err(CameraReadbackError::ResultDescriptorTooSmall { required, actual });
-    }
+    let output = plan_camera_output(parameters, task.result_data.length, gpu.limits())?;
+    let extent = output.extent;
     let render_space_id = RenderSpaceId(task.render_space_id);
     active_camera_task_space(scene, task.render_space_id)?;
-    let targets = CameraTaskTargets::create(gpu, extent)?;
+    let targets = CameraTaskTargets::create(gpu, &output);
     let camera_world_matrix = camera_render_task_world_matrix(task.position, task.rotation);
     let host_camera = host_camera_frame_for_render_task(
         base_camera,
@@ -468,7 +516,7 @@ where
     Ok(PlannedCameraTask {
         plan,
         targets,
-        output_format,
+        output_format: output.format,
     })
 }
 
@@ -528,15 +576,41 @@ fn render_camera_task_offscreen(
     .map_err(CameraReadbackError::Graph)
 }
 
+/// Dependent passes and the final copy share a single driver submission behind the graph.
+struct CameraReadbackCommands {
+    encoder: wgpu::CommandEncoder,
+    retained: GpuRetainedResources,
+}
+
+impl CameraReadbackCommands {
+    fn new(gpu: &GpuContext) -> Self {
+        Self {
+            encoder: gpu
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("renderide-camera-task-readback"),
+                }),
+            retained: GpuRetainedResources::new(),
+        }
+    }
+}
+
 fn readback_camera_task_texture(
     gpu: &mut GpuContext,
-    color_texture: &wgpu::Texture,
+    commands: CameraReadbackCommands,
+    targets: &CameraTaskTargets,
 ) -> Result<Vec<u8>, CameraReadbackError> {
-    readback_texture(gpu, color_texture, RGBA8_BYTES_PER_PIXEL as u32)
+    readback_texture(
+        gpu,
+        commands,
+        &targets.color_texture,
+        RGBA8_BYTES_PER_PIXEL as u32,
+    )
 }
 
 fn readback_texture(
     gpu: &mut GpuContext,
+    mut commands: CameraReadbackCommands,
     color_texture: &wgpu::Texture,
     bytes_per_pixel: u32,
 ) -> Result<Vec<u8>, CameraReadbackError> {
@@ -547,11 +621,31 @@ fn readback_texture(
         gpu.limits().max_buffer_size(),
     )?;
     let readback = create_readback_buffer(gpu, plan);
-    submit_texture_to_buffer_copy(gpu, color_texture, plan, &readback);
+    encode_texture_to_buffer_copy(gpu, &mut commands.encoder, color_texture, plan, &readback);
+    let command_buffer = {
+        profiling::scope!("CommandEncoder::finish::camera_task_readback");
+        commands.encoder.finish()
+    };
+    // The worker can still own this batch if the bounded flush times out.
+    commands.retained.retain_texture(color_texture.clone());
+    commands.retained.retain_buffer(readback.clone());
+    let token = gpu.submit_frame_batch_with_retained_resources(
+        FrameSubmitKind::BackgroundGpuWork,
+        vec![command_buffer],
+        None,
+        None,
+        Vec::new(),
+        commands.retained,
+    );
+    await_readback_submit(
+        token,
+        |token| gpu.is_submit_done(token),
+        || gpu.flush_driver(),
+    )?;
     let slice = readback.slice(..);
     {
         profiling::scope!("camera_task::map_readback");
-        await_buffer_map(slice, gpu.device(), CAMERA_READBACK_TIMEOUT)?;
+        await_buffer_map(slice, gpu.device())?;
     }
     let tight = {
         profiling::scope!("camera_task::copy_padded_rows");
@@ -560,6 +654,22 @@ fn readback_texture(
     };
     readback.unmap();
     Ok(tight)
+}
+
+/// Mapping must start after the copy reaches Queue::submit. The map then waits for GPU completion.
+fn await_readback_submit(
+    token: Option<SubmitToken>,
+    is_done: impl Fn(SubmitToken) -> bool,
+    flush: impl FnOnce() -> Result<(), DriverWaitError>,
+) -> Result<(), CameraReadbackError> {
+    let token = token.ok_or(CameraReadbackError::SubmitRejected)?;
+    if !is_done(token) {
+        flush()?;
+        if !is_done(token) {
+            return Err(DriverWaitError::NotReady.into());
+        }
+    }
+    Ok(())
 }
 
 fn create_readback_buffer(gpu: &GpuContext, plan: LinearTextureReadbackPlan) -> wgpu::Buffer {
@@ -573,22 +683,17 @@ fn create_readback_buffer(gpu: &GpuContext, plan: LinearTextureReadbackPlan) -> 
     buffer
 }
 
-fn submit_texture_to_buffer_copy(
+fn encode_texture_to_buffer_copy(
     gpu: &mut GpuContext,
+    encoder: &mut wgpu::CommandEncoder,
     color_texture: &wgpu::Texture,
     plan: LinearTextureReadbackPlan,
     readback: &wgpu::Buffer,
 ) {
     profiling::scope!("camera_task::gpu_copy");
-    gpu.flush_driver();
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("renderide-camera-task-readback"),
-        });
     let copy_query = gpu
         .gpu_profiler_mut()
-        .map(|p| p.begin_query("camera_task::texture_to_buffer_copy", &mut encoder));
+        .map(|p| p.begin_query("camera_task::texture_to_buffer_copy", encoder));
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: color_texture,
@@ -605,12 +710,7 @@ fn submit_texture_to_buffer_copy(
     if let Some(query) = copy_query
         && let Some(prof) = gpu.gpu_profiler_mut()
     {
-        prof.end_query(&mut encoder, query);
-        prof.resolve_queries(&mut encoder);
+        prof.end_query(encoder, query);
+        prof.resolve_queries(encoder);
     }
-    let command_buffer = {
-        profiling::scope!("CommandEncoder::finish::camera_task_readback");
-        encoder.finish()
-    };
-    gpu.queue().submit(std::iter::once(command_buffer));
 }

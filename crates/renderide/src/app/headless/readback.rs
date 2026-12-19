@@ -1,31 +1,102 @@
 //! Headless color-target readback and atomic PNG writing.
 
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc::{self, TryRecvError};
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
-use crate::gpu::GpuContext;
+use crate::gpu::{FrameSubmitKind, GpuContext, GpuRetainedResources};
 
-/// Copies the headless primary color texture to CPU memory and writes a PNG atomically.
-pub(super) fn readback_and_write_png_atomically(
-    gpu: &GpuContext,
-    output_path: &Path,
-) -> Result<(), HeadlessReadbackError> {
-    let color_texture = gpu
-        .headless_color_texture()
-        .ok_or(HeadlessReadbackError::NoOffscreenTexture)?;
-    let layout = compute_readback_layout(color_texture.size(), gpu.limits().max_buffer_size())?;
-    let readback = create_readback_buffer(gpu, &layout);
+/// A cold software adapter can take several seconds to execute its first lit draw.
+/// Keep one copy in flight instead of repeatedly abandoning it and submitting more work.
+/// Together with the 120 s pipeline deadline this leaves 15 s of the harness's 180 s budget.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(45);
 
-    submit_texture_to_buffer_copy(gpu, color_texture, &layout, &readback);
-    let slice = readback.slice(..);
-    await_buffer_map(slice, gpu.device())?;
-    let tight = {
-        let view = slice.get_mapped_range();
-        copy_padded_rows_to_tight(&view, &layout)
-    };
-    readback.unmap();
+/// One ordered copy from the headless color target, polled between IPC ticks.
+pub(super) struct PendingPng {
+    buffer: wgpu::Buffer,
+    layout: ReadbackLayout,
+    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    deadline: Instant,
+}
 
-    write_png_atomically(&tight, layout.width, layout.height, output_path)
+impl PendingPng {
+    /// Enqueue behind the rendered frame on the same driver FIFO. Mapping starts at
+    /// submit, so neither the driver nor the GPU needs to be waited on here.
+    pub(super) fn start(gpu: &GpuContext) -> Result<Self, HeadlessReadbackError> {
+        let color = gpu
+            .headless_color_texture()
+            .ok_or(HeadlessReadbackError::NoOffscreenTexture)?;
+        let layout = compute_readback_layout(color.size(), gpu.limits().max_buffer_size())?;
+        let buffer = create_readback_buffer(gpu.device(), &layout);
+        let mut encoder = gpu
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("renderide-headless-readback"),
+            });
+        encode_texture_to_buffer_copy(&mut encoder, color, &layout, &buffer);
+        let (tx, mapped) = mpsc::channel();
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| {
+            let _ = tx.send(result);
+        });
+        let command = {
+            profiling::scope!("CommandEncoder::finish::headless_readback");
+            encoder.finish()
+        };
+        let mut retained = GpuRetainedResources::default();
+        retained.retain_texture(color.clone());
+        retained.retain_buffer(buffer.clone());
+        gpu.submit_frame_batch_with_retained_resources(
+            FrameSubmitKind::BackgroundGpuWork,
+            vec![command],
+            None,
+            None,
+            Vec::new(),
+            retained,
+        )
+        .ok_or(HeadlessReadbackError::SubmitRejected)?;
+        Ok(Self {
+            buffer,
+            layout,
+            mapped,
+            deadline: Instant::now() + READBACK_TIMEOUT,
+        })
+    }
+
+    /// Pump callbacks without waiting. Only a successful map can replace the previous PNG.
+    pub(super) fn poll_and_write(
+        &self,
+        device: &wgpu::Device,
+        output_path: &Path,
+    ) -> Poll<Result<(), HeadlessReadbackError>> {
+        device.poll(wgpu::PollType::Poll)?;
+        match self.mapped.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Poll::Ready(Err(HeadlessReadbackError::Map(error.to_string())));
+            }
+            Err(TryRecvError::Empty) if Instant::now() < self.deadline => return Poll::Pending,
+            Err(TryRecvError::Empty) => {
+                return Poll::Ready(Err(HeadlessReadbackError::ReadbackTimeout));
+            }
+            Err(TryRecvError::Disconnected) => {
+                return Poll::Ready(Err(HeadlessReadbackError::Map(
+                    "map callback disconnected".into(),
+                )));
+            }
+        }
+        let tight = {
+            let view = self.buffer.slice(..).get_mapped_range();
+            copy_padded_rows_to_tight(&view, &self.layout)
+        };
+        self.buffer.unmap();
+        Poll::Ready(write_png_atomically(
+            tight,
+            self.layout.width,
+            self.layout.height,
+            output_path,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,8 +138,8 @@ fn compute_readback_layout(
     })
 }
 
-fn create_readback_buffer(gpu: &GpuContext, layout: &ReadbackLayout) -> wgpu::Buffer {
-    let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+fn create_readback_buffer(device: &wgpu::Device, layout: &ReadbackLayout) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("renderide-headless-readback"),
         size: layout.buffer_size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -78,19 +149,12 @@ fn create_readback_buffer(gpu: &GpuContext, layout: &ReadbackLayout) -> wgpu::Bu
     buffer
 }
 
-fn submit_texture_to_buffer_copy(
-    gpu: &GpuContext,
+fn encode_texture_to_buffer_copy(
+    encoder: &mut wgpu::CommandEncoder,
     color_texture: &wgpu::Texture,
     layout: &ReadbackLayout,
     readback: &wgpu::Buffer,
 ) {
-    gpu.flush_driver();
-
-    let mut encoder = gpu
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("renderide-headless-readback"),
-        });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: color_texture,
@@ -112,33 +176,6 @@ fn submit_texture_to_buffer_copy(
             depth_or_array_layers: 1,
         },
     );
-    let command_buffer = {
-        profiling::scope!("CommandEncoder::finish::headless_readback");
-        encoder.finish()
-    };
-    gpu.queue().submit(std::iter::once(command_buffer));
-}
-
-fn await_buffer_map(
-    slice: wgpu::BufferSlice<'_>,
-    device: &wgpu::Device,
-) -> Result<(), HeadlessReadbackError> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| HeadlessReadbackError::DeviceLost(format!("{e:?}")))?;
-    match receiver.recv_timeout(Duration::from_secs(5)) {
-        Ok(result) => result.map_err(|e| HeadlessReadbackError::Map(format!("{e:?}"))),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(HeadlessReadbackError::ReadbackTimeout)
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(HeadlessReadbackError::Map(
-            "map_async callback disconnected".to_owned(),
-        )),
-    }
 }
 
 fn copy_padded_rows_to_tight(bytes: &[u8], layout: &ReadbackLayout) -> Vec<u8> {
@@ -155,7 +192,7 @@ fn copy_padded_rows_to_tight(bytes: &[u8], layout: &ReadbackLayout) -> Vec<u8> {
 }
 
 fn write_png_atomically(
-    rgba_bytes: &[u8],
+    rgba_bytes: Vec<u8>,
     width: u32,
     height: u32,
     output_path: &Path,
@@ -165,7 +202,7 @@ fn write_png_atomically(
     {
         std::fs::create_dir_all(parent).map_err(HeadlessReadbackError::Io)?;
     }
-    let buffer = image::RgbaImage::from_raw(width, height, rgba_bytes.to_vec())
+    let buffer = image::RgbaImage::from_raw(width, height, rgba_bytes)
         .ok_or(HeadlessReadbackError::EncodeBufferSize)?;
     let tmp_path = output_path.with_extension("png.tmp");
     buffer
@@ -183,10 +220,13 @@ pub(super) enum HeadlessReadbackError {
     /// The offscreen target had a zero-sized extent.
     #[error("headless offscreen target has empty extent")]
     EmptyExtent,
-    /// `device.poll` reported device loss while waiting on `map_async`.
-    #[error("device lost during readback poll: {0}")]
-    DeviceLost(String),
-    /// `map_async` callback never delivered a result before the timeout.
+    /// The driver could not enqueue the copy.
+    #[error("GPU driver rejected headless readback submission")]
+    SubmitRejected,
+    /// `device.poll` rejected the readback wait.
+    #[error("readback poll failed: {0}")]
+    Poll(#[from] wgpu::PollError),
+    /// Polling or waiting for the map callback exhausted the readback deadline.
     #[error("buffer.map_async timed out")]
     ReadbackTimeout,
     /// `map_async` returned an error.
@@ -213,7 +253,61 @@ pub(super) enum HeadlessReadbackError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeadlessReadbackError, compute_readback_layout, copy_padded_rows_to_tight};
+    use super::*;
+
+    #[test]
+    fn readback_publishes_only_after_the_queued_copy_is_mapped() {
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        let layout = compute_readback_layout(wgpu::Extent3d::default(), 1024).unwrap();
+        let buffer = create_readback_buffer(&device, &layout);
+        let (tx, mapped) = mpsc::channel();
+        let encoder = device.create_command_encoder(&Default::default());
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, .., move |result| {
+            tx.send(result).unwrap();
+        });
+        let readback = PendingPng {
+            buffer,
+            layout,
+            mapped,
+            deadline: Instant::now() + READBACK_TIMEOUT,
+        };
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let output = dir.path().join("actual.png");
+        std::fs::write(&output, b"previous capture").unwrap();
+        assert!(readback.poll_and_write(&device, &output).is_pending());
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous capture");
+
+        let pixel = [10, 20, 30, 255];
+        queue.write_buffer(&readback.buffer, 0, &pixel);
+        queue.submit([encoder.finish()]);
+        assert!(matches!(
+            readback.poll_and_write(&device, &output),
+            Poll::Ready(Ok(()))
+        ));
+        let image = image::open(&output).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.as_raw(), &pixel);
+    }
+
+    #[test]
+    fn readback_timeout_does_not_replace_the_output() {
+        let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        let layout = compute_readback_layout(wgpu::Extent3d::default(), 1024).unwrap();
+        let (_tx, mapped) = mpsc::channel();
+        let readback = PendingPng {
+            buffer: create_readback_buffer(&device, &layout),
+            layout,
+            mapped,
+            deadline: Instant::now(),
+        };
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let output = dir.path().join("actual.png");
+        assert!(matches!(
+            readback.poll_and_write(&device, &output),
+            Poll::Ready(Err(HeadlessReadbackError::ReadbackTimeout))
+        ));
+        assert!(!output.exists());
+    }
 
     #[test]
     fn constant_variants_render_stable_messages() {
@@ -237,8 +331,9 @@ mod tests {
 
     #[test]
     fn payload_variants_interpolate_inner_string() {
-        let lost = HeadlessReadbackError::DeviceLost("adapter went away".into()).to_string();
-        assert!(lost.contains("adapter went away"), "got {lost:?}");
+        let poll =
+            HeadlessReadbackError::Poll(wgpu::PollError::WrongSubmissionIndex(2, 1)).to_string();
+        assert!(poll.contains("submission index"), "got {poll:?}");
 
         let mapped = HeadlessReadbackError::Map("OOM".into()).to_string();
         assert!(mapped.contains("OOM"), "got {mapped:?}");

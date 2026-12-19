@@ -1,7 +1,10 @@
 //! Lazy OpenXR stereo swapchain and renderer-owned HMD target allocation.
 
+use std::time::Duration;
+
 use crate::gpu::GpuContext;
 use crate::log_throttle::LogThrottle;
+use crate::xr::swapchain::XrSwapchainError;
 use crate::xr::{
     XR_COLOR_FORMAT, XR_VIEW_COUNT, XrStereoDepthSwapchain, XrStereoSwapchain,
     create_stereo_depth_texture,
@@ -10,10 +13,52 @@ use crate::xr::{
 use super::types::{XrOwnedHmdTargets, XrSessionBundle};
 
 static DEPTH_SWAPCHAIN_FAILURE_LOG: LogThrottle = LogThrottle::new();
+static SWAPCHAIN_DRAIN_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
-/// Creates the lazy stereo swapchain on first successful HMD path.
-pub(super) fn ensure_stereo_swapchain(bundle: &mut XrSessionBundle) -> bool {
+/// The preceding finalize signal guarantees Queue::submit returned, but the GPU
+/// can still reference the runtime's VkImages. Keep both handles on a timeout
+/// and retry before the next acquisition. Healthy frames never wait on the GPU.
+fn retire_failed_swapchains(gpu: &GpuContext, bundle: &mut XrSessionBundle) -> bool {
+    let color = bundle
+        .stereo_swapchain
+        .as_ref()
+        .is_some_and(|sc| sc.handle.lock().needs_recreation_after_finalize());
+    let depth = bundle
+        .depth_swapchain
+        .as_ref()
+        .is_some_and(|sc| sc.handle.lock().needs_recreation_after_finalize());
+    if !color && !depth {
+        return true;
+    }
+    if gpu.device_lost() || gpu.driver_failed() {
+        return false;
+    }
+    if let Err(error) = gpu.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(Duration::from_millis(100)),
+    }) {
+        if let Some(occurrence) = SWAPCHAIN_DRAIN_FAILURE_LOG.should_log(4, 128) {
+            logger::warn!(
+                "OpenXR swapchain recovery waiting for GPU: {error:?} occurrence={occurrence}"
+            );
+        }
+        return false;
+    }
+    if color {
+        bundle.stereo_swapchain = None;
+    }
+    if depth {
+        bundle.depth_swapchain = None;
+    }
+    true
+}
+
+/// Retires unusable images before either lazy swapchain can be reused.
+pub(super) fn ensure_stereo_swapchain(gpu: &GpuContext, bundle: &mut XrSessionBundle) -> bool {
     profiling::scope!("xr::ensure_stereo_swapchain");
+    if !retire_failed_swapchains(gpu, bundle) {
+        return false;
+    }
     if bundle.stereo_swapchain.is_some() {
         return true;
     }
@@ -31,6 +76,9 @@ pub(super) fn ensure_stereo_swapchain(bundle: &mut XrSessionBundle) -> bool {
             true
         }
         Err(e) => {
+            if let XrSwapchainError::OpenXr(error) = &e {
+                bundle.handles.xr_session.observe_runtime_error(*error);
+            }
             logger::debug!("OpenXR swapchain not created: {e}");
             false
         }
@@ -67,6 +115,9 @@ pub(super) fn ensure_stereo_depth_swapchain(
             true
         }
         Err(e) => {
+            if let XrSwapchainError::OpenXr(error) = &e {
+                bundle.handles.xr_session.observe_runtime_error(*error);
+            }
             if let Some(occurrence) = DEPTH_SWAPCHAIN_FAILURE_LOG.should_log(4, 128) {
                 logger::warn!("OpenXR depth swapchain not created: {e} occurrence={occurrence}");
             }

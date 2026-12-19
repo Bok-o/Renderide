@@ -50,8 +50,8 @@ pub(crate) struct SolidColorIblSource {
 pub(crate) struct RuntimeCubemapIblSource {
     /// Render space that owns the captured probe.
     pub render_space_id: i32,
-    /// Dense reflection-probe renderable index.
-    pub renderable_index: i32,
+    /// Stable probe identity across dense renderable swaps.
+    pub instance_id: u64,
     /// Monotonic renderer-side capture generation.
     pub generation: u64,
     /// Source cubemap face edge in texels.

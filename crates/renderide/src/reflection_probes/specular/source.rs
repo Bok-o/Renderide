@@ -56,13 +56,12 @@ fn resolve_runtime_capture_source(
     probe: &ReflectionProbeEntry,
     captures: &RuntimeReflectionProbeCaptureStore,
 ) -> Option<SkyboxIblSource> {
-    let capture = captures.get(RuntimeReflectionProbeCaptureKey {
-        space_id,
-        renderable_index: probe.renderable_index,
-    })?;
+    let capture = captures.get(RuntimeReflectionProbeCaptureKey::for_probe(
+        space_id, probe,
+    )?)?;
     Some(SkyboxIblSource::RuntimeCubemap(RuntimeCubemapIblSource {
         render_space_id: capture.key.space_id.0,
-        renderable_index: capture.key.renderable_index,
+        instance_id: capture.key.instance_id,
         generation: capture.generation,
         face_size: capture.face_size,
         mip_levels: capture.mip_levels,
@@ -250,6 +249,7 @@ mod tests {
         let assets = EmptyCubemapAssets;
         let captures = RuntimeReflectionProbeCaptureStore::default();
         let probe = ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 5,
             transform_id: 1,
             state: ReflectionProbeState {
@@ -270,6 +270,7 @@ mod tests {
         let assets = EmptyCubemapAssets;
         let captures = RuntimeReflectionProbeCaptureStore::default();
         let probe = ReflectionProbeEntry {
+            instance_id: 1,
             renderable_index: 8,
             transform_id: 1,
             state: ReflectionProbeState {

@@ -3,7 +3,7 @@
 //! Owns the prologue, the lock-step / output forwards the app driver invokes inside one
 //! redraw iteration, and the two top-level tick entry points that compose [`Self::poll_ipc`],
 //! [`Self::maintain_nonblocking_gpu_jobs`], [`Self::drain_reflection_probe_render_tasks`],
-//! [`Self::drain_camera_render_tasks`], [`Self::pre_frame`], [`Self::pre_frame_one_credit`],
+//! [`Self::drain_camera_render_tasks`], [`Self::pre_frame`],
 //! [`Self::run_asset_integration`], and [`Self::render_desktop_frame`] in their fixed order.
 
 use std::time::{Duration, Instant};
@@ -328,61 +328,49 @@ impl RendererRuntime {
         self.frontend.last_output_state()
     }
 
-    /// Runs the canonical per-frame phase order shared between the winit-driven
-    /// app-driver redraw tick (non-VR) and the headless interval driver.
+    /// Runs a headless capture attempt. The windowed driver has its own redraw phases.
     ///
-    /// Phases: drain IPC, drain completed GPU/offscreen results, emit idle lock-step
-    /// `FrameStartData` via [`Self::pre_frame`] before wait-work when allowed, dispatch asset
-    /// integration, emit any still-allowed frame-start, and call [`Self::render_frame`] with the
-    /// main camera included. Mode-specific epilogue (HUD overlay encode + present in winit, PNG
-    /// readback in headless) happens on the caller side after this returns.
+    /// A one-credit early FrameStartData would finalize the host submit and allow the
+    /// next one to replace the scene while the image is pending. Use the same IPC and
+    /// asset phases on every tick. The driver calls [`Self::note_frame_render_attempted`]
+    /// only after it has finished the capture, leaving the current submit renderable.
     pub fn tick_one_frame(&mut self, gpu: &mut GpuContext, inputs: InputState) -> TickOutcome {
         profiling::scope!("tick::one_frame");
-        crash_context::set_tick_phase(TickPhase::IpcPoll);
-        self.poll_ipc();
-        if self.shutdown_requested() {
-            return TickOutcome {
-                shutdown_requested: true,
-                ..Default::default()
-            };
-        }
-        if self.fatal_error() {
-            return TickOutcome {
-                fatal_error: true,
-                ..Default::default()
-            };
-        }
-        self.update_decoupling_activation(Instant::now());
-        self.drain_submit_completion_work(gpu);
-        crash_context::set_tick_phase(TickPhase::Lockstep);
-        if self.record_lockstep_pipeline_decision() == LockstepPipelineAction::SendEarlyNextFrame {
-            self.pre_frame_one_credit(inputs.clone());
-        }
-        crash_context::set_tick_phase(TickPhase::Lockstep);
-        if self.should_send_begin_frame_before_wait_work() {
-            self.pre_frame(inputs.clone());
-        }
-        self.update_decoupling_activation(Instant::now());
-        crash_context::set_tick_phase(TickPhase::AssetIntegration);
-        self.run_asset_integration();
-        crash_context::set_tick_phase(TickPhase::Lockstep);
-        self.record_lockstep_pipeline_decision();
-        if self.should_send_begin_frame() {
-            self.pre_frame(inputs);
-        }
-        if !self.should_render_frame() {
+        let outcome = self.tick_one_frame_lockstep_only(Some(gpu), inputs);
+        if outcome.shutdown_requested
+            || outcome.fatal_error
+            || !self.should_render_frame()
+            // Avoid compiling an empty startup frame while the first uploads are arriving.
+            || (self.is_ipc_connected() && !self.frontend.pending_frame_submit_render())
+        {
             return TickOutcome {
                 render_skipped: true,
-                ..Default::default()
+                ..outcome
             };
         }
         crash_context::set_tick_phase(TickPhase::RenderViews);
         let graph_error = self.render_desktop_frame(gpu).err();
-        self.note_frame_render_attempted();
         TickOutcome {
             graph_error,
-            ..Default::default()
+            ..outcome
         }
+    }
+
+    /// A new submission can drain at least one finished material worker job.
+    pub(crate) fn has_pipeline_build_completions(&self) -> bool {
+        self.backend
+            .material_registry()
+            .is_some_and(crate::materials::MaterialRegistry::has_pipeline_build_completions)
+    }
+
+    /// Pending material draws from the last headless render, excluding warmups.
+    pub(crate) fn take_pending_draw_pipelines(
+        &self,
+    ) -> hashbrown::HashSet<crate::materials::RasterPipelineKind> {
+        self.backend
+            .material_registry()
+            .map(crate::materials::MaterialRegistry::take_pending_draw_pipelines)
+            .unwrap_or_default()
     }
 
     /// Same as [`Self::tick_one_frame`] but skips the render call.
@@ -422,7 +410,7 @@ impl RendererRuntime {
         self.run_asset_integration();
         crash_context::set_tick_phase(TickPhase::Lockstep);
         self.record_lockstep_pipeline_decision();
-        if self.should_send_begin_frame() {
+        if !self.frontend.pending_frame_submit_render() && self.should_send_begin_frame() {
             self.pre_frame(inputs);
         }
         TickOutcome::default()

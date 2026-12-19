@@ -88,26 +88,60 @@ fn rebuild_children_clears_existing_children_before_rebuild() {
 
 #[test]
 fn mark_descendants_uncomputed_propagates_through_subtree() {
-    let children = vec![vec![1, 2], vec![3], vec![], vec![]];
+    let mut hierarchy = WorldHierarchyScratch {
+        children: vec![vec![1, 2], vec![3], vec![], vec![]],
+        ..Default::default()
+    };
     let mut computed = vec![false, true, true, true];
-    mark_descendants_uncomputed(&children, &mut computed);
+    mark_descendants_uncomputed(&mut hierarchy, &mut computed, None);
     assert_eq!(computed, vec![false, false, false, false]);
 }
 
 #[test]
 fn mark_descendants_uncomputed_no_op_when_all_computed() {
-    let children = vec![vec![1], vec![]];
+    let mut hierarchy = WorldHierarchyScratch {
+        children: vec![vec![1], vec![]],
+        ..Default::default()
+    };
     let mut computed = vec![true, true];
-    mark_descendants_uncomputed(&children, &mut computed);
+    mark_descendants_uncomputed(&mut hierarchy, &mut computed, None);
     assert_eq!(computed, vec![true, true]);
 }
 
 #[test]
 fn mark_descendants_uncomputed_handles_empty_input() {
-    let children: Vec<Vec<usize>> = Vec::new();
     let mut computed: Vec<bool> = Vec::new();
-    mark_descendants_uncomputed(&children, &mut computed);
+    mark_descendants_uncomputed(&mut WorldHierarchyScratch::default(), &mut computed, None);
     assert!(computed.is_empty());
+}
+
+#[test]
+fn descendant_invalidation_visits_cycles_once_in_full_and_incremental_walks() {
+    let mut hierarchy = WorldHierarchyScratch {
+        children: vec![vec![1], vec![0, 2, usize::MAX], vec![3], vec![], vec![]],
+        ..Default::default()
+    };
+    let mut computed = [false, true, true, true, true];
+    mark_descendants_uncomputed(&mut hierarchy, &mut computed, None);
+    assert_eq!(computed, [false, false, false, false, true]);
+
+    // An already dirty intermediate node must not hide a still-clean descendant.
+    computed = [true, false, true, true, true];
+    mark_descendants_uncomputed(&mut hierarchy, &mut computed, Some(&[0, 0, usize::MAX]));
+    assert_eq!(computed, [false, false, false, false, true]);
+}
+
+#[test]
+fn descendant_invalidation_clears_old_visits_when_epoch_wraps() {
+    let mut hierarchy = WorldHierarchyScratch {
+        children: vec![vec![1], vec![]],
+        visit_epoch: vec![0, 1],
+        walk_epoch: u32::MAX,
+        ..Default::default()
+    };
+    let mut computed = [false, true];
+    mark_descendants_uncomputed(&mut hierarchy, &mut computed, None);
+    assert_eq!(computed, [false, false]);
 }
 
 #[test]

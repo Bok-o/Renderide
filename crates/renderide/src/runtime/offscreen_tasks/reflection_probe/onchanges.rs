@@ -1,129 +1,449 @@
 //! Time-sliced runtime reflection-probe captures.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 
-use crate::backend::RenderBackend;
+use crate::assets::texture::estimate_gpu_cubemap_bytes;
 use crate::camera::{HostCameraFrame, ViewId};
 use crate::gpu::GpuContext;
 use crate::reflection_probes::specular::{
-    RuntimeReflectionProbeCapture, RuntimeReflectionProbeCaptureKey,
+    RuntimeCaptureStatus, RuntimeReflectionProbeCapture,
+    RuntimeReflectionProbeCaptureKey as CaptureKey,
 };
 use crate::render_graph::RenderPathProfile;
 use crate::scene::{
-    ReflectionProbeOnChangesRenderRequest, RenderSpaceId, SceneCoordinator,
+    ReflectionProbeEntry, ReflectionProbeOnChangesRenderRequest, RenderSpaceId, SceneCoordinator,
     changed_probe_completion, reflection_probe_solid_color,
 };
 use crate::shared::{
-    ReflectionProbeState, ReflectionProbeTimeSlicingMode, ReflectionProbeType, RenderingContext,
+    ReflectionProbeChangeRenderResult, ReflectionProbeState, ReflectionProbeTimeSlicingMode,
+    ReflectionProbeType, RenderingContext,
 };
 
+use super::super::{CaptureBudget, MAX_CAPTURE_BYTES};
 use super::{
-    FrameViewPlan, FrameViewPlanParams, FrameViewPlanTarget, ProbeCubeFace, ProbeTaskExtent,
-    ProbeTaskTargets, ReflectionProbeBakeError, RendererRuntime, clear_from_reflection_probe_state,
+    CUBE_FACE_COUNT, FrameViewPlan, FrameViewPlanParams, FrameViewPlanTarget,
+    PROBE_TASK_COLOR_FORMAT, ProbeCubeFace, ProbeTaskExtent, ProbeTaskTargets,
+    ReflectionProbeBakeError, RendererRuntime, clear_from_reflection_probe_state,
     create_probe_task_targets, draw_filter_from_reflection_probe_state,
     host_camera_frame_for_probe_face, render_reflection_probe_faces_offscreen,
 };
 
-/// Active OnChanges probe capture, retained across ticks when host time slicing requests it.
-pub(crate) struct ActiveOnChangesReflectionProbeCapture {
-    /// Host render request that started this capture.
-    pub(in crate::runtime) request: ReflectionProbeOnChangesRenderRequest,
-    /// Renderer-side capture generation.
-    generation: u64,
-    /// Cubemap target size and mip count.
-    extent: ProbeTaskExtent,
-    /// GPU targets that retain partially rendered faces between ticks.
-    targets: ProbeTaskTargets,
-    /// Face rendering and post-render time-slice progress.
-    progress: RuntimeProbeCaptureProgress,
-    /// Latest host unique id queued while this probe is still capturing.
-    pub(in crate::runtime) queued_unique_id: Option<i32>,
+/// Current scene rows indexed by stable identity. A swap changes only the row we resolve.
+#[derive(Default)]
+struct LiveProbes<'a> {
+    entries: HashMap<(RenderSpaceId, u64), &'a ReflectionProbeEntry>,
+    realtime: Vec<CaptureKey>,
 }
 
-/// Active realtime probe capture, retained across ticks while multi-frame time slicing advances.
-pub(crate) struct ActiveRealtimeReflectionProbeCapture {
-    /// Stable host probe identity.
-    key: RuntimeReflectionProbeCaptureKey,
-    /// Renderer-side capture generation.
-    generation: u64,
-    /// Cubemap target size and mip count.
-    extent: ProbeTaskExtent,
-    /// GPU targets that retain partially rendered faces between ticks.
-    targets: ProbeTaskTargets,
-    /// Face rendering and post-render time-slice progress.
-    progress: RuntimeProbeCaptureProgress,
+impl<'a> LiveProbes<'a> {
+    fn collect(
+        scene: &'a SceneCoordinator,
+        sh2_needs_capture: impl Fn(CaptureKey) -> bool,
+    ) -> Self {
+        let mut live = Self::default();
+        for space_id in scene.render_space_ids() {
+            let Some(space) = scene.space(space_id).filter(|space| space.is_active()) else {
+                continue;
+            };
+            for probe in space.reflection_probes() {
+                if realtime_probe_state_needs_capture(probe.state)
+                    && let Some(key) = CaptureKey::for_probe(space_id, probe)
+                {
+                    // With no specular consumer, capture only on demand for host SH2.
+                    if probe.state.intensity <= 0.0 && !sh2_needs_capture(key) {
+                        continue;
+                    }
+                    live.realtime.push(key);
+                }
+                live.entries.insert((space_id, probe.instance_id), probe);
+            }
+        }
+        live
+    }
+
+    fn get(&self, key: CaptureKey) -> Option<&'a ReflectionProbeEntry> {
+        self.entries.get(&(key.space_id, key.instance_id)).copied()
+    }
 }
 
-/// OnChanges completion waiting for final specular IBL readiness.
-pub(in crate::runtime) struct PendingOnChangesReflectionProbeCompletion {
-    /// Host request whose completion should be sent after final IBL readiness.
-    pub(in crate::runtime) request: ReflectionProbeOnChangesRenderRequest,
-    /// Renderer-side capture generation being filtered.
-    pub(in crate::runtime) generation: u64,
-    /// Latest host unique id queued while this completion was waiting.
-    pub(in crate::runtime) queued_unique_id: Option<i32>,
+/// Only a partially rendered probe owns targets. Filtering retains the color texture in the backend.
+enum CaptureStage<T> {
+    Waiting,
+    Rendering {
+        generation: u64,
+        extent: ProbeTaskExtent,
+        rendered_faces: u8,
+        targets: T,
+    },
+    Filtering {
+        generation: u64,
+        extent: ProbeTaskExtent,
+    },
 }
 
-/// Progress state for a runtime cubemap capture.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct RuntimeProbeCaptureProgress {
-    /// Bit mask of cubemap faces rendered into the capture target.
-    rendered_faces: u8,
+impl<T> CaptureStage<T> {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Waiting => 0,
+            Self::Rendering { extent, .. } => extent.cube().target_bytes(PROBE_TASK_COLOR_FORMAT),
+            Self::Filtering { extent, .. } => {
+                estimate_gpu_cubemap_bytes(PROBE_TASK_COLOR_FORMAT, extent.size, extent.mip_levels)
+            }
+        }
+    }
 }
 
-/// Inputs used to build render plans for a runtime cubemap capture step.
-struct RuntimeReflectionProbeFacePlan<'a> {
-    /// Scene data used to resolve probe transforms and render spaces.
-    scene: &'a SceneCoordinator,
-    /// Base camera frame supplying renderer-wide camera state.
-    base_camera: &'a HostCameraFrame,
-    /// Stable host probe identity.
-    key: RuntimeReflectionProbeCaptureKey,
-    /// View task id used to make per-face view ids stable.
+struct CaptureJob<T> {
+    key: CaptureKey,
+    /// Only OnChanges requests have a host completion id.
+    unique_id: Option<i32>,
+    queued_unique_id: Option<i32>,
+    stage: CaptureStage<T>,
+}
+
+impl<T> CaptureJob<T> {
+    fn waiting(key: CaptureKey, unique_id: Option<i32>) -> Self {
+        Self {
+            key,
+            unique_id,
+            queued_unique_id: None,
+            stage: CaptureStage::Waiting,
+        }
+    }
+
+    fn finish(&self, results: &mut Vec<ReflectionProbeChangeRenderResult>, reset: bool) {
+        for id in [self.unique_id, self.queued_unique_id]
+            .into_iter()
+            .flatten()
+        {
+            results.push(changed_probe_completion(self.key.space_id.0, id, reset));
+        }
+    }
+
+    fn restart(&mut self, results: &mut Vec<ReflectionProbeChangeRenderResult>) {
+        if let Some(id) = self.queued_unique_id.take() {
+            self.finish(results, true);
+            self.unique_id = Some(id);
+        }
+        self.stage = CaptureStage::Waiting;
+    }
+
+    fn record_step(
+        &mut self,
+        generation: u64,
+        extent: ProbeTaskExtent,
+        rendered_faces: u8,
+        targets: T,
+    ) -> Option<CompletedCapture<T>> {
+        if rendered_faces == ProbeCubeFace::ALL_MASK {
+            self.stage = CaptureStage::Filtering { generation, extent };
+            Some(CompletedCapture {
+                key: self.key,
+                generation,
+                extent,
+                targets,
+            })
+        } else {
+            self.stage = CaptureStage::Rendering {
+                generation,
+                extent,
+                rendered_faces,
+                targets,
+            };
+            None
+        }
+    }
+}
+
+/// A single shared round-robin queue. The target type allows testing admission without a GPU.
+pub(in crate::runtime) struct RuntimeProbeCaptures<T = Box<ProbeTaskTargets>> {
+    jobs: VecDeque<CaptureJob<T>>,
+    next_generation: u64,
+    advanced_this_tick: bool,
+}
+
+struct CaptureStep<'a> {
+    key: CaptureKey,
+    probe: &'a ReflectionProbeEntry,
     view_task_id: i32,
-    /// Cubemap render target size.
     extent: ProbeTaskExtent,
-    /// Cubemap face render targets.
-    targets: &'a ProbeTaskTargets,
-    /// Current host reflection probe state.
-    state: ReflectionProbeState,
-    /// Elapsed renderer runtime in seconds for Unity-style shader time inputs.
-    frame_time_seconds: f32,
+    faces: &'a [ProbeCubeFace],
 }
 
-/// Result of advancing one runtime capture by one renderer tick.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RuntimeProbeCaptureStep {
-    /// Capture still has more work before it can be published.
-    Pending,
-    /// Capture is ready to publish.
-    Complete,
+struct CompletedCapture<T> {
+    key: CaptureKey,
+    generation: u64,
+    extent: ProbeTaskExtent,
+    targets: T,
 }
 
-impl RuntimeProbeCaptureProgress {
-    /// Cubemap faces that should render this tick.
-    fn faces_for_step(self, mode: ReflectionProbeTimeSlicingMode) -> Vec<ProbeCubeFace> {
-        if self.rendered_faces == ProbeCubeFace::ALL_MASK {
-            return Vec::new();
-        }
-        capture_faces_for_step(mode, self.rendered_faces)
-    }
-
-    /// Marks a set of cubemap faces as rendered.
-    fn mark_rendered(&mut self, faces: &[ProbeCubeFace]) {
-        for face in faces {
-            self.rendered_faces |= face.bit();
+impl<T> RuntimeProbeCaptures<T> {
+    pub(in crate::runtime) fn new() -> Self {
+        Self {
+            jobs: VecDeque::new(),
+            next_generation: 1,
+            advanced_this_tick: false,
         }
     }
 
-    /// Reports whether all cubemap faces have rendered.
-    fn advance_after_step(self, _mode: ReflectionProbeTimeSlicingMode) -> RuntimeProbeCaptureStep {
-        if self.rendered_faces != ProbeCubeFace::ALL_MASK {
-            return RuntimeProbeCaptureStep::Pending;
+    pub(in crate::runtime) fn begin_tick(&mut self) {
+        self.advanced_this_tick = false;
+    }
+
+    pub(super) fn queue_onchanges(&mut self, requests: Vec<ReflectionProbeOnChangesRenderRequest>) {
+        for request in requests {
+            let key = CaptureKey {
+                space_id: RenderSpaceId(request.render_space_id),
+                instance_id: request.instance_id,
+                realtime: false,
+            };
+            if let Some(job) = self.jobs.iter_mut().find(|job| job.key == key) {
+                if matches!(job.stage, CaptureStage::Waiting) {
+                    job.unique_id = Some(request.unique_id);
+                } else {
+                    job.queued_unique_id = Some(request.unique_id);
+                }
+            } else {
+                self.jobs
+                    .push_back(CaptureJob::waiting(key, Some(request.unique_id)));
+            }
         }
-        RuntimeProbeCaptureStep::Complete
+    }
+
+    /// Invalidate removed or ineligible sources before consulting backend readiness. New
+    /// requests and completed realtime cycles join the tail behind existing waiters.
+    fn reconcile(
+        &mut self,
+        live: &LiveProbes<'_>,
+        status: impl Fn(CaptureKey, u64) -> RuntimeCaptureStatus,
+        results: &mut Vec<ReflectionProbeChangeRenderResult>,
+    ) {
+        let mut present = HashSet::new();
+        let mut restart = Vec::new();
+        self.jobs.retain_mut(|job| {
+            let key = job.key;
+            let Some(probe) = live.get(key) else {
+                job.finish(results, true);
+                return false;
+            };
+            if CaptureKey::for_probe(key.space_id, probe) != Some(key) {
+                // The host considers solid colors complete without a GPU capture.
+                job.finish(results, !reflection_probe_solid_color(probe.state));
+                return false;
+            }
+            match job.stage {
+                CaptureStage::Rendering { extent, .. } | CaptureStage::Filtering { extent, .. }
+                    if i32::try_from(extent.size).ok() != Some(probe.state.resolution) =>
+                {
+                    job.restart(results);
+                }
+                CaptureStage::Filtering { generation, .. } => {
+                    match status(key, generation) {
+                        RuntimeCaptureStatus::Missing => {
+                            // The backend may have seen an intervening solid-color submit.
+                            // Recapture for the still-live request instead of awaiting a lost source.
+                            job.restart(results);
+                        }
+                        RuntimeCaptureStatus::Filtering if probe.state.intensity > 0.0 => {}
+                        // Nonpositive intensity suppresses specular filtering, so the raw
+                        // capture is the final result for this request.
+                        RuntimeCaptureStatus::Ready | RuntimeCaptureStatus::Filtering => {
+                            if let Some(id) = job.queued_unique_id.take() {
+                                restart.push(CaptureJob::waiting(key, Some(id)));
+                            }
+                            job.finish(results, false);
+                            return false;
+                        }
+                    }
+                }
+                CaptureStage::Rendering { .. } | CaptureStage::Waiting => {}
+            }
+            present.insert(key);
+            true
+        });
+        self.jobs.extend(restart);
+        for &key in &live.realtime {
+            if !present.contains(&key) {
+                self.jobs.push_back(CaptureJob::waiting(key, None));
+            }
+        }
+    }
+
+    /// Run at most one cubemap's worth of work, even when the driver drains twice this tick.
+    fn advance(
+        &mut self,
+        live: &LiveProbes<'_>,
+        results: &mut Vec<ReflectionProbeChangeRenderResult>,
+        mut render: impl FnMut(CaptureStep<'_>, Option<T>) -> Result<T, ReflectionProbeBakeError>,
+    ) -> Vec<CompletedCapture<T>> {
+        let mut completed = Vec::new();
+        if self.advanced_this_tick || self.jobs.is_empty() {
+            return completed;
+        }
+        self.advanced_this_tick = true;
+        let mut bytes_left = self.jobs.iter().fold(MAX_CAPTURE_BYTES, |left, job| {
+            left.saturating_sub(job.stage.bytes())
+        });
+        let mut faces_left = CUBE_FACE_COUNT;
+        let mut admit_new = true;
+        let mut serviced = Vec::new();
+        // Visit each original entry once. Blocked jobs keep their relative order
+        // and every probe that got a turn moves behind them.
+        for _ in 0..self.jobs.len() {
+            let Some(mut job) = self.jobs.pop_front() else {
+                break;
+            };
+            if faces_left == 0
+                || matches!(job.stage, CaptureStage::Filtering { .. })
+                || (!admit_new && matches!(job.stage, CaptureStage::Waiting))
+            {
+                self.jobs.push_back(job);
+                continue;
+            }
+            let Some(probe) = live.get(job.key) else {
+                job.finish(results, true);
+                continue;
+            };
+            let rendered_faces = match &job.stage {
+                CaptureStage::Rendering { rendered_faces, .. } => *rendered_faces,
+                _ => 0,
+            };
+            let faces = capture_faces_for_step(probe.state.time_slicing_mode, rendered_faces);
+            if faces.len() > faces_left {
+                // Keep all-at-once groups intact and first in line next tick.
+                faces_left = 0;
+                self.jobs.push_back(job);
+                continue;
+            }
+            let (generation, extent, targets) =
+                match std::mem::replace(&mut job.stage, CaptureStage::Waiting) {
+                    CaptureStage::Waiting => {
+                        let extent = match runtime_extent(probe.state.resolution) {
+                            Ok(extent) => extent,
+                            Err(error) => {
+                                capture_failed(&job, probe, error, results);
+                                continue;
+                            }
+                        };
+                        let bytes = extent.cube().target_bytes(PROBE_TASK_COLOR_FORMAT);
+                        if bytes > bytes_left {
+                            // Do not let smaller new jobs starve this waiter. Existing captures
+                            // behind it must still be allowed to finish and free their targets.
+                            admit_new = false;
+                            self.jobs.push_back(job);
+                            continue;
+                        }
+                        bytes_left -= bytes;
+                        let generation = self.next_generation;
+                        self.next_generation = self.next_generation.saturating_add(1);
+                        (generation, extent, None)
+                    }
+                    CaptureStage::Rendering {
+                        generation,
+                        extent,
+                        targets,
+                        ..
+                    } => (generation, extent, Some(targets)),
+                    CaptureStage::Filtering { .. } => continue,
+                };
+            faces_left -= faces.len();
+            let step = CaptureStep {
+                key: job.key,
+                probe,
+                view_task_id: job
+                    .unique_id
+                    .unwrap_or_else(|| runtime_capture_view_task_id(generation)),
+                extent,
+                faces: &faces,
+            };
+            match render(step, targets) {
+                Ok(targets) => {
+                    let mask = faces
+                        .iter()
+                        .fold(rendered_faces, |mask, face| mask | face.bit());
+                    if let Some(capture) = job.record_step(generation, extent, mask, targets) {
+                        completed.push(capture);
+                    }
+                    serviced.push(job);
+                }
+                Err(error) => capture_failed(&job, probe, error, results),
+            }
+        }
+        self.jobs.extend(serviced);
+        completed
+    }
+}
+
+/// Runtime sources are sampled only at mip zero. IBL builds its own separate mip pyramid.
+fn runtime_extent(size: i32) -> Result<ProbeTaskExtent, ReflectionProbeBakeError> {
+    let mut extent = ProbeTaskExtent::from_size(size)?;
+    extent.mip_levels = 1;
+    CaptureBudget::standard(0).check(extent.cube().target_bytes(PROBE_TASK_COLOR_FORMAT))?;
+    Ok(extent)
+}
+
+fn capture_failed<T>(
+    job: &CaptureJob<T>,
+    probe: &ReflectionProbeEntry,
+    error: ReflectionProbeBakeError,
+    results: &mut Vec<ReflectionProbeChangeRenderResult>,
+) {
+    if super::PROBE_FAILURE_LOG.should_log(4, 128).is_some() {
+        logger::warn!(
+            "Runtime reflection probe capture failed for render_space_id={} renderable_index={} instance_id={}: {error}",
+            job.key.space_id.0,
+            probe.renderable_index,
+            job.key.instance_id
+        );
+    }
+    job.finish(results, true);
+}
+
+impl RendererRuntime {
+    /// Both dynamic update modes compete for the same memory and per-tick face budget.
+    pub(super) fn drain_runtime_reflection_probe_captures(&mut self, gpu: &mut GpuContext) {
+        profiling::scope!("reflection_probe_runtime::drain");
+        let live = LiveProbes::collect(&self.scene, |key| {
+            self.backend.reflection_probe_sh2_needs_capture(key)
+        });
+        let mut results = Vec::new();
+        let frame_time_seconds = self.tick_state.frame_time_seconds();
+        let captures = &mut self.tick_state.runtime_probe_captures;
+        captures.reconcile(
+            &live,
+            |key, generation| {
+                self.backend
+                    .reflection_probe_capture_status(key, generation)
+            },
+            &mut results,
+        );
+        let completed = captures.advance(&live, &mut results, |step, targets| {
+            let targets = match targets {
+                Some(targets) => targets,
+                None => Box::new(create_probe_task_targets(
+                    gpu,
+                    step.extent,
+                    CaptureBudget::standard(0),
+                )?),
+            };
+            let plans = plan_runtime_reflection_probe_faces(
+                &self.scene,
+                &self.host_camera,
+                frame_time_seconds,
+                &step,
+                &targets,
+            )?;
+            render_reflection_probe_faces_offscreen(gpu, &mut self.backend, &self.scene, plans)?;
+            Ok(targets)
+        });
+        for capture in completed {
+            self.backend
+                .register_runtime_reflection_probe_capture(capture.into_runtime_capture());
+        }
+        self.frontend.enqueue_rendered_reflection_probes(results);
     }
 }
 
@@ -142,622 +462,25 @@ fn capture_faces_for_step(
     }
 }
 
-impl RendererRuntime {
-    /// Advances host-requested OnChanges reflection-probe captures.
-    pub(in crate::runtime) fn drain_onchanges_reflection_probe_captures(
-        &mut self,
-        gpu: &mut GpuContext,
-    ) {
-        profiling::scope!("reflection_probe_onchanges::drain");
-        self.drain_pending_onchanges_reflection_probe_completions();
-        self.start_pending_onchanges_reflection_probe_captures(gpu);
-        if self
-            .tick_state
-            .active_onchanges_reflection_probe_captures
-            .is_empty()
-        {
-            return;
-        }
-
-        let base_camera = &self.host_camera;
-        let frame_time_seconds = self.tick_state.frame_time_seconds();
-        let active =
-            std::mem::take(&mut self.tick_state.active_onchanges_reflection_probe_captures);
-        let mut still_active = Vec::with_capacity(active.len());
-        let mut completed_results = Vec::new();
-        for mut capture in active {
-            match step_onchanges_reflection_probe_capture(OnChangesCaptureStepCtx {
-                gpu,
-                backend: &mut self.backend,
-                scene: &self.scene,
-                base_camera,
-                frame_time_seconds,
-                capture: &mut capture,
-            }) {
-                Ok(RuntimeProbeCaptureStep::Pending) => still_active.push(capture),
-                Ok(RuntimeProbeCaptureStep::Complete) => {
-                    let completed_request = capture.request;
-                    let generation = capture.generation;
-                    let queued_unique_id = capture.queued_unique_id.take();
-                    self.backend
-                        .register_runtime_reflection_probe_capture(capture.into_runtime_capture());
-                    self.tick_state
-                        .pending_onchanges_reflection_probe_completions
-                        .push(PendingOnChangesReflectionProbeCompletion {
-                            request: completed_request,
-                            generation,
-                            queued_unique_id,
-                        });
-                }
-                Err(error) => {
-                    logger::warn!(
-                        "OnChanges reflection probe capture failed for render_space_id={} renderable_index={} unique_id={}: {error}",
-                        capture.request.render_space_id,
-                        capture.request.renderable_index,
-                        capture.request.unique_id
-                    );
-                    completed_results.push(changed_probe_completion(
-                        capture.request.render_space_id,
-                        capture.request.unique_id,
-                        true,
-                    ));
-                }
-            }
-        }
-        self.tick_state.active_onchanges_reflection_probe_captures = still_active;
-        self.frontend
-            .enqueue_rendered_reflection_probes(completed_results);
-    }
-
-    /// Emits OnChanges completions whose final specular IBL bake has finished.
-    fn drain_pending_onchanges_reflection_probe_completions(&mut self) {
-        profiling::scope!("reflection_probe_onchanges::drain_pending_completions");
-        let pending = std::mem::take(
-            &mut self
-                .tick_state
-                .pending_onchanges_reflection_probe_completions,
-        );
-        if pending.is_empty() {
-            return;
-        }
-        let mut still_pending = Vec::with_capacity(pending.len());
-        let mut completed_results = Vec::new();
-        for completion in pending {
-            let final_ready = self
-                .backend
-                .reflection_probe_final_ready_generation(
-                    completion.request.render_space_id,
-                    completion.request.renderable_index,
-                )
-                .is_some_and(|generation| generation >= completion.generation);
-            if final_ready {
-                completed_results.push(changed_probe_completion(
-                    completion.request.render_space_id,
-                    completion.request.unique_id,
-                    false,
-                ));
-                if let Some(unique_id) = completion.queued_unique_id {
-                    self.tick_state
-                        .pending_onchanges_reflection_probe_requests
-                        .push(ReflectionProbeOnChangesRenderRequest {
-                            unique_id,
-                            ..completion.request
-                        });
-                }
-                continue;
-            }
-            if onchanges_capture_state(&self.scene, completion.request).is_err() {
-                completed_results.push(changed_probe_completion(
-                    completion.request.render_space_id,
-                    completion.request.unique_id,
-                    true,
-                ));
-                continue;
-            }
-            still_pending.push(completion);
-        }
-        self.tick_state
-            .pending_onchanges_reflection_probe_completions = still_pending;
-        self.frontend
-            .enqueue_rendered_reflection_probes(completed_results);
-    }
-
-    /// Starts any queued OnChanges reflection-probe captures.
-    fn start_pending_onchanges_reflection_probe_captures(&mut self, gpu: &GpuContext) {
-        profiling::scope!("reflection_probe_onchanges::start_pending");
-        let pending =
-            std::mem::take(&mut self.tick_state.pending_onchanges_reflection_probe_requests);
-        if pending.is_empty() {
-            return;
-        }
-        let mut completed_results = Vec::new();
-        for request in pending {
-            let generation = self.tick_state.next_onchanges_reflection_probe_generation;
-            self.tick_state.next_onchanges_reflection_probe_generation = self
-                .tick_state
-                .next_onchanges_reflection_probe_generation
-                .saturating_add(1);
-            match start_onchanges_reflection_probe_capture(gpu, &self.scene, request, generation) {
-                Ok(OnChangesCaptureStart::ImmediateComplete) => {
-                    completed_results.push(changed_probe_completion(
-                        request.render_space_id,
-                        request.unique_id,
-                        false,
-                    ));
-                }
-                Ok(OnChangesCaptureStart::Capture(capture)) => {
-                    self.tick_state
-                        .active_onchanges_reflection_probe_captures
-                        .push(*capture);
-                }
-                Err(error) => {
-                    logger::warn!(
-                        "OnChanges reflection probe capture could not start for render_space_id={} renderable_index={} unique_id={}: {error}",
-                        request.render_space_id,
-                        request.renderable_index,
-                        request.unique_id
-                    );
-                    completed_results.push(changed_probe_completion(
-                        request.render_space_id,
-                        request.unique_id,
-                        true,
-                    ));
-                }
-            }
-        }
-        self.frontend
-            .enqueue_rendered_reflection_probes(completed_results);
-    }
-
-    /// Advances continuously refreshing realtime reflection-probe captures.
-    pub(in crate::runtime) fn drain_realtime_reflection_probe_captures(
-        &mut self,
-        gpu: &mut GpuContext,
-    ) {
-        profiling::scope!("reflection_probe_realtime::drain");
-        self.start_missing_realtime_reflection_probe_captures(gpu);
-        if self
-            .tick_state
-            .active_realtime_reflection_probe_captures
-            .is_empty()
-        {
-            return;
-        }
-
-        let base_camera = &self.host_camera;
-        let frame_time_seconds = self.tick_state.frame_time_seconds();
-        let active = std::mem::take(&mut self.tick_state.active_realtime_reflection_probe_captures);
-        let mut still_active = Vec::with_capacity(active.len());
-        for mut capture in active {
-            if !realtime_capture_is_still_valid(&self.scene, &capture) {
-                continue;
-            }
-            match step_realtime_reflection_probe_capture(RealtimeCaptureStepCtx {
-                gpu,
-                backend: &mut self.backend,
-                scene: &self.scene,
-                base_camera,
-                frame_time_seconds,
-                capture: &mut capture,
-            }) {
-                Ok(RuntimeProbeCaptureStep::Pending) => still_active.push(capture),
-                Ok(RuntimeProbeCaptureStep::Complete) => {
-                    let key = capture.key;
-                    let generation = capture.generation;
-                    self.backend
-                        .register_runtime_reflection_probe_capture(capture.into_runtime_capture());
-                    self.tick_state
-                        .realtime_reflection_probe_pending_generations
-                        .insert(key, generation);
-                }
-                Err(error) => {
-                    logger::debug!(
-                        "Realtime reflection probe capture failed for render_space_id={} renderable_index={} generation={}: {error}",
-                        capture.key.space_id.0,
-                        capture.key.renderable_index,
-                        capture.generation
-                    );
-                }
-            }
-        }
-        self.tick_state.active_realtime_reflection_probe_captures = still_active;
-    }
-
-    /// Starts realtime capture cycles for active probes that do not already have one in flight.
-    fn start_missing_realtime_reflection_probe_captures(&mut self, gpu: &GpuContext) {
-        profiling::scope!("reflection_probe_realtime::start_missing");
-        let active_keys = active_realtime_probe_keys(&self.scene);
-        let backend = &self.backend;
-        self.tick_state
-            .realtime_reflection_probe_pending_generations
-            .retain(|key, generation| {
-                active_keys.contains(key)
-                    && backend
-                        .reflection_probe_final_ready_generation(
-                            key.space_id.0,
-                            key.renderable_index,
-                        )
-                        .is_none_or(|ready_generation| ready_generation < *generation)
-            });
-        self.tick_state
-            .active_realtime_reflection_probe_captures
-            .retain(|capture| {
-                active_keys.contains(&capture.key)
-                    && realtime_capture_is_still_valid(&self.scene, capture)
-            });
-        for key in active_keys {
-            let already_active = self
-                .tick_state
-                .active_realtime_reflection_probe_captures
-                .iter()
-                .any(|capture| capture.key == key);
-            if already_active {
-                continue;
-            }
-            if self
-                .tick_state
-                .realtime_reflection_probe_pending_generations
-                .contains_key(&key)
-            {
-                continue;
-            }
-            let generation = self.tick_state.next_realtime_reflection_probe_generation;
-            self.tick_state.next_realtime_reflection_probe_generation = self
-                .tick_state
-                .next_realtime_reflection_probe_generation
-                .saturating_add(1);
-            match start_realtime_reflection_probe_capture(gpu, &self.scene, key, generation) {
-                Ok(capture) => self
-                    .tick_state
-                    .active_realtime_reflection_probe_captures
-                    .push(*capture),
-                Err(error) => {
-                    logger::debug!(
-                        "Realtime reflection probe capture could not start for render_space_id={} renderable_index={}: {error}",
-                        key.space_id.0,
-                        key.renderable_index
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// Result of attempting to start an OnChanges capture.
-enum OnChangesCaptureStart {
-    /// No GPU capture is required before notifying the host.
-    ImmediateComplete,
-    /// GPU cubemap capture is active.
-    Capture(Box<ActiveOnChangesReflectionProbeCapture>),
-}
-
-/// Inputs for advancing one OnChanges capture.
-struct OnChangesCaptureStepCtx<'a> {
-    /// GPU context used to render cubemap faces.
-    gpu: &'a mut GpuContext,
-    /// Backend facade used by offscreen render extraction.
-    backend: &'a mut RenderBackend,
-    /// Scene snapshot containing probe and transform state.
-    scene: &'a SceneCoordinator,
-    /// Current host camera used as the base for offscreen face cameras.
-    base_camera: &'a HostCameraFrame,
-    /// Elapsed renderer runtime in seconds for Unity-style shader time inputs.
-    frame_time_seconds: f32,
-    /// Capture state advanced by this step.
-    capture: &'a mut ActiveOnChangesReflectionProbeCapture,
-}
-
-/// Starts an OnChanges capture for one host request.
-fn start_onchanges_reflection_probe_capture(
-    gpu: &GpuContext,
-    scene: &SceneCoordinator,
-    request: ReflectionProbeOnChangesRenderRequest,
-    generation: u64,
-) -> Result<OnChangesCaptureStart, ReflectionProbeBakeError> {
-    let space_id = RenderSpaceId(request.render_space_id);
-    let space = scene
-        .space(space_id)
-        .ok_or(ReflectionProbeBakeError::MissingRenderSpace(
-            request.render_space_id,
-        ))?;
-    if !space.is_active() {
-        return Err(ReflectionProbeBakeError::InactiveRenderSpace(
-            request.render_space_id,
-        ));
-    }
-    let probe_index = usize::try_from(request.renderable_index).map_err(|_err| {
-        ReflectionProbeBakeError::InvalidRenderableIndex(request.renderable_index)
-    })?;
-    let probe = space.reflection_probes().get(probe_index).ok_or(
-        ReflectionProbeBakeError::MissingProbe(request.renderable_index),
-    )?;
-    if reflection_probe_solid_color(probe.state) {
-        return Ok(OnChangesCaptureStart::ImmediateComplete);
-    }
-    if probe.state.r#type != ReflectionProbeType::OnChanges {
-        return Err(ReflectionProbeBakeError::MissingProbe(
-            request.renderable_index,
-        ));
-    }
-    let extent = ProbeTaskExtent::from_size(probe.state.resolution)?;
-    let targets = create_probe_task_targets(gpu, extent)?;
-    Ok(OnChangesCaptureStart::Capture(Box::new(
-        ActiveOnChangesReflectionProbeCapture {
-            request,
-            generation,
-            extent,
-            targets,
-            progress: RuntimeProbeCaptureProgress::default(),
-            queued_unique_id: None,
-        },
-    )))
-}
-
-/// Returns active realtime probe identities in deterministic render-space order.
-fn active_realtime_probe_keys(scene: &SceneCoordinator) -> Vec<RuntimeReflectionProbeCaptureKey> {
-    let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    for space_id in scene.render_space_ids() {
-        let Some(space) = scene.space(space_id) else {
-            continue;
-        };
-        if !space.is_active() {
-            continue;
-        }
-        for probe in space.reflection_probes() {
-            if !realtime_probe_state_needs_capture(probe.state) {
-                continue;
-            }
-            let key = RuntimeReflectionProbeCaptureKey {
-                space_id,
-                renderable_index: probe.renderable_index,
-            };
-            if seen.insert(key) {
-                keys.push(key);
-            }
-        }
-    }
-    keys
-}
-
 /// Returns whether a probe state should have a realtime cubemap capture in flight.
 pub(in crate::runtime) fn realtime_probe_state_needs_capture(state: ReflectionProbeState) -> bool {
     state.r#type == ReflectionProbeType::Realtime && !reflection_probe_solid_color(state)
 }
 
-/// Starts a realtime capture generation for one active probe.
-fn start_realtime_reflection_probe_capture(
-    gpu: &GpuContext,
-    scene: &SceneCoordinator,
-    key: RuntimeReflectionProbeCaptureKey,
-    generation: u64,
-) -> Result<Box<ActiveRealtimeReflectionProbeCapture>, ReflectionProbeBakeError> {
-    let state = realtime_capture_state(scene, key)?;
-    let extent = ProbeTaskExtent::from_size(state.resolution)?;
-    let targets = create_probe_task_targets(gpu, extent)?;
-    Ok(Box::new(ActiveRealtimeReflectionProbeCapture {
-        key,
-        generation,
-        extent,
-        targets,
-        progress: RuntimeProbeCaptureProgress::default(),
-    }))
-}
-
-/// Returns whether an in-flight realtime capture still matches the scene state.
-fn realtime_capture_is_still_valid(
-    scene: &SceneCoordinator,
-    capture: &ActiveRealtimeReflectionProbeCapture,
-) -> bool {
-    let Ok(state) = realtime_capture_state(scene, capture.key) else {
-        return false;
-    };
-    match ProbeTaskExtent::from_size(state.resolution) {
-        Ok(extent) => extent == capture.extent,
-        Err(_error) => false,
-    }
-}
-
-/// Inputs for advancing one realtime capture.
-struct RealtimeCaptureStepCtx<'a> {
-    /// GPU context used to render cubemap faces.
-    gpu: &'a mut GpuContext,
-    /// Backend facade used by offscreen render extraction.
-    backend: &'a mut RenderBackend,
-    /// Scene snapshot containing probe and transform state.
-    scene: &'a SceneCoordinator,
-    /// Current host camera used as the base for offscreen face cameras.
-    base_camera: &'a HostCameraFrame,
-    /// Elapsed renderer runtime in seconds for Unity-style shader time inputs.
-    frame_time_seconds: f32,
-    /// Capture state advanced by this step.
-    capture: &'a mut ActiveRealtimeReflectionProbeCapture,
-}
-
-/// Advances one realtime capture by one renderer tick.
-fn step_realtime_reflection_probe_capture(
-    ctx: RealtimeCaptureStepCtx<'_>,
-) -> Result<RuntimeProbeCaptureStep, ReflectionProbeBakeError> {
-    profiling::scope!("reflection_probe_realtime::step");
-    let state = realtime_capture_state(ctx.scene, ctx.capture.key)?;
-    let faces = ctx.capture.progress.faces_for_step(state.time_slicing_mode);
-    if !faces.is_empty() {
-        let plans = plan_realtime_reflection_probe_faces(
-            ctx.scene,
-            ctx.base_camera,
-            ctx.capture,
-            state,
-            ctx.frame_time_seconds,
-            &faces,
-        )?;
-        let render_result =
-            render_reflection_probe_faces_offscreen(ctx.gpu, ctx.backend, ctx.scene, plans);
-        render_result?;
-        ctx.capture.progress.mark_rendered(&faces);
-    }
-    Ok(ctx
-        .capture
-        .progress
-        .advance_after_step(state.time_slicing_mode))
-}
-
-/// Advances one OnChanges capture by one renderer tick.
-fn step_onchanges_reflection_probe_capture(
-    ctx: OnChangesCaptureStepCtx<'_>,
-) -> Result<RuntimeProbeCaptureStep, ReflectionProbeBakeError> {
-    profiling::scope!("reflection_probe_onchanges::step");
-    let state = onchanges_capture_state(ctx.scene, ctx.capture.request)?;
-    let faces = ctx.capture.progress.faces_for_step(state.time_slicing_mode);
-    if !faces.is_empty() {
-        let plans = plan_onchanges_reflection_probe_faces(
-            ctx.scene,
-            ctx.base_camera,
-            ctx.capture,
-            state,
-            ctx.frame_time_seconds,
-            &faces,
-        )?;
-        let render_result =
-            render_reflection_probe_faces_offscreen(ctx.gpu, ctx.backend, ctx.scene, plans);
-        render_result?;
-        ctx.capture.progress.mark_rendered(&faces);
-    }
-    Ok(ctx
-        .capture
-        .progress
-        .advance_after_step(state.time_slicing_mode))
-}
-
-/// Returns the current OnChanges probe state for a capture request.
-fn onchanges_capture_state(
-    scene: &SceneCoordinator,
-    request: ReflectionProbeOnChangesRenderRequest,
-) -> Result<ReflectionProbeState, ReflectionProbeBakeError> {
-    let space_id = RenderSpaceId(request.render_space_id);
-    let space = scene
-        .space(space_id)
-        .ok_or(ReflectionProbeBakeError::MissingRenderSpace(
-            request.render_space_id,
-        ))?;
-    if !space.is_active() {
-        return Err(ReflectionProbeBakeError::InactiveRenderSpace(
-            request.render_space_id,
-        ));
-    }
-    let probe_index = usize::try_from(request.renderable_index).map_err(|_err| {
-        ReflectionProbeBakeError::InvalidRenderableIndex(request.renderable_index)
-    })?;
-    let probe = space.reflection_probes().get(probe_index).ok_or(
-        ReflectionProbeBakeError::MissingProbe(request.renderable_index),
-    )?;
-    if probe.state.r#type != ReflectionProbeType::OnChanges {
-        return Err(ReflectionProbeBakeError::MissingProbe(
-            request.renderable_index,
-        ));
-    }
-    Ok(probe.state)
-}
-
-/// Returns the current realtime probe state for a capture key.
-fn realtime_capture_state(
-    scene: &SceneCoordinator,
-    key: RuntimeReflectionProbeCaptureKey,
-) -> Result<ReflectionProbeState, ReflectionProbeBakeError> {
-    let space = scene
-        .space(key.space_id)
-        .ok_or(ReflectionProbeBakeError::MissingRenderSpace(key.space_id.0))?;
-    if !space.is_active() {
-        return Err(ReflectionProbeBakeError::InactiveRenderSpace(
-            key.space_id.0,
-        ));
-    }
-    let probe_index = usize::try_from(key.renderable_index)
-        .map_err(|_err| ReflectionProbeBakeError::InvalidRenderableIndex(key.renderable_index))?;
-    let probe = space
-        .reflection_probes()
-        .get(probe_index)
-        .ok_or(ReflectionProbeBakeError::MissingProbe(key.renderable_index))?;
-    if probe.state.r#type != ReflectionProbeType::Realtime {
-        return Err(ReflectionProbeBakeError::MissingProbe(key.renderable_index));
-    }
-    Ok(probe.state)
-}
-
-/// Builds render plans for OnChanges cubemap faces.
-fn plan_onchanges_reflection_probe_faces(
-    scene: &SceneCoordinator,
-    base_camera: &HostCameraFrame,
-    capture: &ActiveOnChangesReflectionProbeCapture,
-    state: ReflectionProbeState,
-    frame_time_seconds: f32,
-    faces: &[ProbeCubeFace],
-) -> Result<Vec<FrameViewPlan<'static>>, ReflectionProbeBakeError> {
-    let key = RuntimeReflectionProbeCaptureKey {
-        space_id: RenderSpaceId(capture.request.render_space_id),
-        renderable_index: capture.request.renderable_index,
-    };
-    plan_runtime_reflection_probe_faces(
-        RuntimeReflectionProbeFacePlan {
-            scene,
-            base_camera,
-            key,
-            view_task_id: capture.request.unique_id,
-            extent: capture.extent,
-            targets: &capture.targets,
-            state,
-            frame_time_seconds,
-        },
-        faces,
-    )
-}
-
-/// Builds render plans for realtime cubemap faces.
-fn plan_realtime_reflection_probe_faces(
-    scene: &SceneCoordinator,
-    base_camera: &HostCameraFrame,
-    capture: &ActiveRealtimeReflectionProbeCapture,
-    state: ReflectionProbeState,
-    frame_time_seconds: f32,
-    faces: &[ProbeCubeFace],
-) -> Result<Vec<FrameViewPlan<'static>>, ReflectionProbeBakeError> {
-    plan_runtime_reflection_probe_faces(
-        RuntimeReflectionProbeFacePlan {
-            scene,
-            base_camera,
-            key: capture.key,
-            view_task_id: runtime_capture_view_task_id(capture.generation),
-            extent: capture.extent,
-            targets: &capture.targets,
-            state,
-            frame_time_seconds,
-        },
-        faces,
-    )
-}
-
-/// Builds render plans for dynamic reflection-probe cubemap faces.
+/// Builds face plans from the same live entry whose instance was validated by the scheduler.
 fn plan_runtime_reflection_probe_faces(
-    plan: RuntimeReflectionProbeFacePlan<'_>,
-    faces: &[ProbeCubeFace],
+    scene: &SceneCoordinator,
+    base_camera: &HostCameraFrame,
+    frame_time_seconds: f32,
+    step: &CaptureStep<'_>,
+    targets: &ProbeTaskTargets,
 ) -> Result<Vec<FrameViewPlan<'static>>, ReflectionProbeBakeError> {
-    let RuntimeReflectionProbeFacePlan {
-        scene,
-        base_camera,
-        key,
-        view_task_id,
-        extent,
-        targets,
-        state,
-        frame_time_seconds,
-    } = plan;
-    let space_id = key.space_id;
-    let space = scene
-        .space(space_id)
-        .ok_or(ReflectionProbeBakeError::MissingRenderSpace(space_id.0))?;
-    let probe = space
-        .reflection_probes()
-        .get(key.renderable_index as usize)
-        .ok_or(ReflectionProbeBakeError::MissingProbe(key.renderable_index))?;
+    let space_id = step.key.space_id;
+    let probe = step.probe;
+    let state = probe.state;
+    let extent = step.extent;
+    let view_task_id = step.view_task_id;
+    let faces = step.faces;
     let transform_index = usize::try_from(probe.transform_id)
         .map_err(|_err| ReflectionProbeBakeError::InvalidProbeTransform(probe.transform_id))?;
     let probe_world = scene
@@ -821,24 +544,15 @@ pub(in crate::runtime) fn onchanges_faces_for_step(
 pub(in crate::runtime) fn runtime_capture_ticks_to_complete(
     mode: ReflectionProbeTimeSlicingMode,
 ) -> usize {
-    let mut progress = RuntimeProbeCaptureProgress::default();
-    let mut ticks = 0usize;
-    loop {
-        ticks = ticks.saturating_add(1);
-        let faces = progress.faces_for_step(mode);
-        progress.mark_rendered(&faces);
-        if progress.advance_after_step(mode) == RuntimeProbeCaptureStep::Complete {
-            return ticks;
+    let mut rendered_faces = 0;
+    let mut ticks = 0;
+    while rendered_faces != ProbeCubeFace::ALL_MASK {
+        ticks += 1;
+        for face in capture_faces_for_step(mode, rendered_faces) {
+            rendered_faces |= face.bit();
         }
     }
-}
-
-/// Returns whether two OnChanges requests target the same probe.
-pub(in crate::runtime) fn same_onchanges_probe(
-    a: ReflectionProbeOnChangesRenderRequest,
-    b: ReflectionProbeOnChangesRenderRequest,
-) -> bool {
-    a.render_space_id == b.render_space_id && a.renderable_index == b.renderable_index
+    ticks
 }
 
 /// Maps an internal capture generation into the existing one-shot probe view id space.
@@ -846,29 +560,7 @@ fn runtime_capture_view_task_id(generation: u64) -> i32 {
     (generation & i32::MAX as u64) as i32
 }
 
-impl ActiveOnChangesReflectionProbeCapture {
-    /// Converts a completed capture into the backend runtime-cubemap source.
-    fn into_runtime_capture(self) -> RuntimeReflectionProbeCapture {
-        RuntimeReflectionProbeCapture {
-            key: RuntimeReflectionProbeCaptureKey {
-                space_id: RenderSpaceId(self.request.render_space_id),
-                renderable_index: self.request.renderable_index,
-            },
-            generation: self.generation,
-            face_size: self.extent.size,
-            mip_levels: self.extent.mip_levels,
-            texture: Arc::clone(&self.targets.cube_texture),
-            view: self
-                .targets
-                .cube_sample_view("renderide-reflection-probe-onchanges-cube-view"),
-            array_view: self
-                .targets
-                .array_sample_view("renderide-reflection-probe-onchanges-array-view"),
-        }
-    }
-}
-
-impl ActiveRealtimeReflectionProbeCapture {
+impl CompletedCapture<Box<ProbeTaskTargets>> {
     /// Converts a completed capture into the backend runtime-cubemap source.
     fn into_runtime_capture(self) -> RuntimeReflectionProbeCapture {
         RuntimeReflectionProbeCapture {
@@ -879,10 +571,13 @@ impl ActiveRealtimeReflectionProbeCapture {
             texture: Arc::clone(&self.targets.cube_texture),
             view: self
                 .targets
-                .cube_sample_view("renderide-reflection-probe-realtime-cube-view"),
+                .cube_sample_view("renderide-reflection-probe-runtime-cube-view"),
             array_view: self
                 .targets
-                .array_sample_view("renderide-reflection-probe-realtime-array-view"),
+                .array_sample_view("renderide-reflection-probe-runtime-array-view"),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

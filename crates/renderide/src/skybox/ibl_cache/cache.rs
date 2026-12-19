@@ -55,12 +55,10 @@ struct SourceMip0EncodeContext<'a> {
 struct BakeTextures {
     /// Stitched source radiance mip pyramid.
     source_cube: super::resources::IblCubeTexture,
-    /// Scratch target for source mip generation before stitching.
-    source_scratch_cube: super::resources::IblCubeTexture,
+    /// Mip zero and each subsequent generated mip take turns using this single level.
+    scratch_cube: super::resources::IblCubeTexture,
     /// Final prefiltered specular cubemap.
     filtered_cube: super::resources::IblCubeTexture,
-    /// Scratch target for filtered mip generation before stitching.
-    filtered_scratch_cube: super::resources::IblCubeTexture,
     /// Full-mip 2D-array view of [`Self::source_cube`].
     source_sample_view: Arc<wgpu::TextureView>,
 }
@@ -69,29 +67,17 @@ impl BakeTextures {
     /// Allocates the textures and source sample view needed by one bake.
     fn create(device: &wgpu::Device, face_size: u32, mip_levels: u32) -> Self {
         let source_cube = create_ibl_cube(device, "skybox_ibl_source_cube", face_size, mip_levels);
-        let source_scratch_cube = create_ibl_cube(
-            device,
-            "skybox_ibl_source_scratch_cube",
-            face_size,
-            mip_levels,
-        );
+        let scratch_cube = create_ibl_cube(device, "skybox_ibl_scratch_cube", face_size, 1);
         let filtered_cube =
             create_ibl_cube(device, "skybox_ibl_filtered_cube", face_size, mip_levels);
-        let filtered_scratch_cube = create_ibl_cube(
-            device,
-            "skybox_ibl_filtered_scratch_cube",
-            face_size,
-            mip_levels,
-        );
         let source_sample_view = Arc::new(create_full_array_sample_view(
             &source_cube.texture,
             mip_levels,
         ));
         Self {
             source_cube,
-            source_scratch_cube,
+            scratch_cube,
             filtered_cube,
-            filtered_scratch_cube,
             source_sample_view,
         }
     }
@@ -99,12 +85,7 @@ impl BakeTextures {
     /// Retains transient textures and views until the submitted bake completes.
     fn retain_transient(&self, resources: &mut PendingBakeResources) {
         resources.textures.push(self.source_cube.texture.clone());
-        resources
-            .textures
-            .push(self.source_scratch_cube.texture.clone());
-        resources
-            .textures
-            .push(self.filtered_scratch_cube.texture.clone());
+        resources.textures.push(self.scratch_cube.texture.clone());
         resources.source_sample_view = Some(self.source_sample_view.clone());
     }
 }
@@ -183,7 +164,7 @@ impl ActiveIblBake {
                 SourceMip0EncodeContext {
                     gpu,
                     encoder: &mut encoder,
-                    texture: self.textures.source_scratch_cube.texture.as_ref(),
+                    texture: self.textures.scratch_cube.texture.as_ref(),
                     face_size: self.face_size,
                     sampler: self.sampler.as_ref(),
                     profiler: profiler.as_deref(),
@@ -196,9 +177,9 @@ impl ActiveIblBake {
                     device: gpu.device(),
                     encoder: &mut encoder,
                     pipeline: stitch_pipeline,
-                    src_texture: self.textures.source_scratch_cube.texture.as_ref(),
+                    src_texture: self.textures.scratch_cube.texture.as_ref(),
                     dst_texture: self.textures.source_cube.texture.as_ref(),
-                    mip: 0,
+                    dst_mip: 0,
                     dst_size: self.face_size,
                     profiler: profiler.as_deref(),
                     label: "skybox_ibl stitch source mip0",
@@ -221,7 +202,7 @@ impl ActiveIblBake {
                         pipeline: downsample_pipeline,
                         stitch_pipeline,
                         texture: self.textures.source_cube.texture.as_ref(),
-                        scratch_texture: self.textures.source_scratch_cube.texture.as_ref(),
+                        scratch_texture: self.textures.scratch_cube.texture.as_ref(),
                         face_size: self.face_size,
                         mip,
                         profiler: profiler.as_deref(),
@@ -238,7 +219,7 @@ impl ActiveIblBake {
                     pipeline: convolve_pipeline,
                     stitch_pipeline,
                     texture: self.textures.filtered_cube.texture.as_ref(),
-                    scratch_texture: self.textures.filtered_scratch_cube.texture.as_ref(),
+                    scratch_texture: self.textures.scratch_cube.texture.as_ref(),
                     src_view: self.textures.source_sample_view.as_ref(),
                     sampler: self.sampler.as_ref(),
                     face_size: self.face_size,
@@ -280,6 +261,9 @@ pub(crate) struct SkyboxIblCache {
     active_sliced: HashMap<SkyboxIblKey, ActiveIblBake>,
     /// Round-robin queue for active sliced IBL bake keys.
     sliced_queue: VecDeque<SkyboxIblKey>,
+    /// Captures waiting for a bake slot. A recapture at a lower dense index must
+    /// not repeatedly jump ahead of an older source during scene traversal.
+    waiting_runtime: VecDeque<SkyboxIblKey>,
     /// Completed prefiltered cubes for the active skybox key.
     completed: HashMap<SkyboxIblKey, PrefilteredCube>,
     /// Lazily-built compute pipelines and cached input sampler.
@@ -300,6 +284,7 @@ impl SkyboxIblCache {
             pending: HashMap::new(),
             active_sliced: HashMap::new(),
             sliced_queue: VecDeque::new(),
+            waiting_runtime: VecDeque::new(),
             completed: HashMap::new(),
             pipelines: PipelineStore::default(),
         }
@@ -332,6 +317,7 @@ impl SkyboxIblCache {
         self.active_sliced.retain(|key, _| !predicate(key));
         self.sliced_queue
             .retain(|key| self.active_sliced.contains_key(key));
+        self.waiting_runtime.retain(|key| !predicate(key));
         self.completed.retain(|key, _| !predicate(key));
         self.jobs.retain(|key| !predicate(key));
         pending_before.saturating_sub(self.pending.len())
@@ -351,7 +337,7 @@ impl SkyboxIblCache {
             || self.pending.contains_key(&key)
             || self.jobs.contains_key(&key)
             || self.active_sliced.contains_key(&key)
-            || self.in_flight_len() >= MAX_IN_FLIGHT_IBL_BAKES
+            || !self.admit_bake(&key, self.in_flight_len() < MAX_IN_FLIGHT_IBL_BAKES)
         {
             return false;
         }
@@ -373,6 +359,27 @@ impl SkyboxIblCache {
             return false;
         }
         true
+    }
+
+    /// Preserve the order in which runtime cubes reached the filter. Only keys are
+    /// queued, so removed probes cannot keep GPU resources alive here.
+    fn admit_bake(&mut self, key: &SkyboxIblKey, has_slot: bool) -> bool {
+        if !matches!(key, SkyboxIblKey::RuntimeCubemap { .. }) {
+            return has_slot;
+        }
+        if has_slot
+            && self
+                .waiting_runtime
+                .front()
+                .is_none_or(|first| first == key)
+        {
+            self.waiting_runtime.pop_front();
+            return true;
+        }
+        if !self.waiting_runtime.contains(key) {
+            self.waiting_runtime.push_back(key.clone());
+        }
+        false
     }
 
     /// Returns the number of IBL bakes waiting for submit-completion callbacks.
@@ -522,7 +529,7 @@ impl SkyboxIblCache {
             SourceMip0EncodeContext {
                 gpu,
                 encoder: &mut encoder,
-                texture: textures.source_scratch_cube.texture.as_ref(),
+                texture: textures.scratch_cube.texture.as_ref(),
                 face_size,
                 sampler: input_sampler.as_ref(),
                 profiler: profiler.as_deref(),
@@ -538,9 +545,9 @@ impl SkyboxIblCache {
                 device: gpu.device(),
                 encoder: &mut encoder,
                 pipeline: stitch_pipeline,
-                src_texture: textures.source_scratch_cube.texture.as_ref(),
+                src_texture: textures.scratch_cube.texture.as_ref(),
                 dst_texture: textures.source_cube.texture.as_ref(),
-                mip: 0,
+                dst_mip: 0,
                 dst_size: face_size,
                 profiler: profiler.as_deref(),
                 label: "skybox_ibl stitch source mip0",
@@ -562,7 +569,7 @@ impl SkyboxIblCache {
                 pipeline: downsample_pipeline,
                 stitch_pipeline,
                 texture: textures.source_cube.texture.as_ref(),
-                scratch_texture: textures.source_scratch_cube.texture.as_ref(),
+                scratch_texture: textures.scratch_cube.texture.as_ref(),
                 face_size,
                 mip_levels,
                 profiler: profiler.as_deref(),
@@ -576,7 +583,7 @@ impl SkyboxIblCache {
                 pipeline: convolve_pipeline,
                 stitch_pipeline,
                 texture: textures.filtered_cube.texture.as_ref(),
-                scratch_texture: textures.filtered_scratch_cube.texture.as_ref(),
+                scratch_texture: textures.scratch_cube.texture.as_ref(),
                 src_view: textures.source_sample_view.as_ref(),
                 sampler: input_sampler.as_ref(),
                 face_size,
@@ -720,6 +727,30 @@ fn convolve_mips_for_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_runtime_bakes_precede_recaptures_and_drop_obsolete_generations() {
+        let mut cache = SkyboxIblCache::new();
+        let key = |instance_id, generation| SkyboxIblKey::RuntimeCubemap {
+            render_space_id: 1,
+            instance_id,
+            generation,
+            mip_levels: 1,
+            storage_v_inverted: true,
+            face_size: 256,
+        };
+        let third = key(3, 3);
+        let cancelled = key(4, 4);
+        let recapture = key(1, 5);
+        assert!(!cache.admit_bake(&third, false));
+        assert!(!cache.admit_bake(&third, false));
+        assert!(!cache.admit_bake(&cancelled, false));
+        assert!(!cache.admit_bake(&recapture, true));
+        assert!(cache.admit_bake(&third, true));
+        cache.purge_where(|key| key == &cancelled);
+        assert!(cache.admit_bake(&recapture, true));
+        assert!(cache.waiting_runtime.is_empty());
+    }
 
     #[test]
     fn unity_sliced_default_256_assigns_one_filtered_mip_per_slice() {

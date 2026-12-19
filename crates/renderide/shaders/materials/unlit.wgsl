@@ -70,7 +70,7 @@ const UNLIT_KW_VERTEXCOLORS: u32 = 1u << 13u;
 @group(1) @binding(6) var _MaskTex_sampler: sampler;
 
 struct VertexOutput {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) view_layer: u32,

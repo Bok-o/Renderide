@@ -169,16 +169,12 @@ impl CompiledRenderGraph {
             view.graph_resources,
             sample_count,
         )?;
-        let stencil_ops = merged_template
-            .depth_stencil_attachment
-            .as_ref()
-            .and_then(|depth| first_pass.stencil_ops_override(&ctx, depth));
-        let depth_stencil_attachment = helpers::resolve_depth_attachment_with_stencil(
-            "render-graph-raster-merged",
+        let depth_stencil_attachment = helpers::resolve_depth_attachment(
+            first_pass,
             &merged_template,
             view.graph_resources,
             sample_count,
-            stencil_ops,
+            &ctx,
         )?;
         let multiview_mask = first_pass.multiview_mask_override(&ctx, &merged_template);
         let merged_profile_label = self.materialized_group_profile_label(steps);

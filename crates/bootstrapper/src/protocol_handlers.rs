@@ -3,11 +3,13 @@
 mod clipboard;
 mod renderer;
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use interprocess::Publisher;
 
+use crate::BootstrapError;
 use crate::child_lifetime::ChildLifetimeGroup;
 use crate::config::ResoBootConfig;
 use crate::constants::heartbeat_refresh_timeout;
@@ -37,15 +39,21 @@ pub(crate) fn dispatch_command(
     lifetime: &ChildLifetimeGroup,
     heartbeat_deadline: &Arc<Mutex<Instant>>,
     renderer_child: &SharedChildSlot,
-) -> LoopAction {
+    cancel: &AtomicBool,
+) -> Result<LoopAction, BootstrapError> {
     match cmd {
-        HostCommand::Heartbeat => handle_heartbeat(heartbeat_deadline),
-        HostCommand::Shutdown => handle_shutdown(),
-        HostCommand::GetText => clipboard::handle_get_text(outgoing),
-        HostCommand::SetText(text) => clipboard::handle_set_text(&text),
-        HostCommand::StartRenderer(args) => {
-            renderer::handle_start_renderer(&args, outgoing, config, lifetime, renderer_child)
-        }
+        HostCommand::Heartbeat => Ok(handle_heartbeat(heartbeat_deadline)),
+        HostCommand::Shutdown => Ok(handle_shutdown()),
+        HostCommand::GetText => Ok(clipboard::handle_get_text(outgoing)),
+        HostCommand::SetText(text) => Ok(clipboard::handle_set_text(&text)),
+        HostCommand::StartRenderer(args) => renderer::handle_start_renderer(
+            &args,
+            |response| outgoing.try_enqueue(response),
+            config,
+            lifetime,
+            renderer_child,
+            cancel,
+        ),
     }
 }
 
@@ -55,7 +63,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use interprocess::{Publisher, QueueOptions, Subscriber};
-    use logger::LogLevel;
 
     use super::*;
     use crate::constants::heartbeat_refresh_timeout;
@@ -118,21 +125,25 @@ mod tests {
     }
 
     #[test]
-    fn start_renderer_missing_executable_continues() {
-        let dir = std::env::temp_dir().join(format!("bootstrapper_ph_se_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tmp = dir.join("resonite");
-        std::fs::create_dir_all(&tmp).unwrap();
-        let cfg = sample_config(tmp.join("definitely_missing_exe_12345"), tmp);
+    fn missing_renderer_returns_actionable_error_without_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = sample_config(dir.path().join("missing_renderer"), dir.path().into());
         let lifetime = ChildLifetimeGroup::new().expect("lifetime");
-        let (mut publisher, _) = make_publisher_subscriber(&dir);
-        let slot = renderer_slot();
-        assert_eq!(
-            renderer::handle_start_renderer(&[], &mut publisher, &cfg, &lifetime, &slot),
-            LoopAction::Continue
+        let error = renderer::handle_start_renderer(
+            &[],
+            |_| panic!("failed spawn must not be acknowledged"),
+            &cfg,
+            &lifetime,
+            &renderer_slot(),
+            &AtomicBool::new(false),
+        )
+        .expect_err("missing executable must stop launch");
+        assert!(matches!(error, BootstrapError::RendererStartup(_)));
+        assert!(
+            error
+                .to_string()
+                .contains(&cfg.renderite_executable.display().to_string())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -148,7 +159,15 @@ mod tests {
         let (mut publisher, mut subscriber) = make_publisher_subscriber(&dir);
         let slot = renderer_slot();
         assert_eq!(
-            renderer::handle_start_renderer(&[], &mut publisher, &cfg, &lifetime, &slot),
+            renderer::handle_start_renderer(
+                &[],
+                |response| publisher.try_enqueue(response),
+                &cfg,
+                &lifetime,
+                &slot,
+                &AtomicBool::new(false),
+            )
+            .expect("start renderer"),
             LoopAction::Continue
         );
         for _ in 0..50 {
@@ -178,6 +197,7 @@ mod tests {
         let (mut publisher, _) = make_publisher_subscriber(&dir);
         let deadline = Arc::new(Mutex::new(Instant::now()));
         let slot = renderer_slot();
+        let cancel = AtomicBool::new(false);
         assert_eq!(
             dispatch_command(
                 HostCommand::Heartbeat,
@@ -185,8 +205,10 @@ mod tests {
                 &cfg,
                 &lifetime,
                 &deadline,
-                &slot
-            ),
+                &slot,
+                &cancel,
+            )
+            .expect("heartbeat"),
             LoopAction::Continue
         );
         assert_eq!(
@@ -196,28 +218,11 @@ mod tests {
                 &cfg,
                 &lifetime,
                 &deadline,
-                &slot
-            ),
+                &slot,
+                &cancel,
+            )
+            .expect("shutdown"),
             LoopAction::Break
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn start_renderer_appends_log_level() {
-        let dir = std::env::temp_dir().join(format!("bootstrapper_ph_ll_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let tmp = dir.join("g2");
-        std::fs::create_dir_all(&tmp).unwrap();
-        let mut cfg = sample_config(tmp.join("missing2"), tmp);
-        cfg.renderide_log_level = Some(LogLevel::Warn);
-        let lifetime = ChildLifetimeGroup::new().expect("lifetime");
-        let (mut publisher, _) = make_publisher_subscriber(&dir);
-        let slot = renderer_slot();
-        assert_eq!(
-            renderer::handle_start_renderer(&[], &mut publisher, &cfg, &lifetime, &slot),
-            LoopAction::Continue
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -257,6 +262,7 @@ mod tests {
         let (mut publisher, _subscriber) = make_publisher_subscriber(&dir);
         let deadline = Arc::new(Mutex::new(Instant::now()));
         let slot = renderer_slot();
+        let cancel = AtomicBool::new(false);
         assert_eq!(
             dispatch_command(
                 HostCommand::GetText,
@@ -264,8 +270,10 @@ mod tests {
                 &cfg,
                 &lifetime,
                 &deadline,
-                &slot
-            ),
+                &slot,
+                &cancel,
+            )
+            .expect("get text"),
             LoopAction::Continue
         );
         assert_eq!(
@@ -275,21 +283,24 @@ mod tests {
                 &cfg,
                 &lifetime,
                 &deadline,
-                &slot
-            ),
+                &slot,
+                &cancel,
+            )
+            .expect("set text"),
             LoopAction::Continue
         );
-        assert_eq!(
+        assert!(matches!(
             dispatch_command(
                 HostCommand::StartRenderer(Vec::new()),
                 &mut publisher,
                 &cfg,
                 &lifetime,
                 &deadline,
-                &slot
+                &slot,
+                &cancel,
             ),
-            LoopAction::Continue
-        );
+            Err(BootstrapError::RendererStartup(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

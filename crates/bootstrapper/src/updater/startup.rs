@@ -1,9 +1,16 @@
 //! Startup update and rollback orchestration.
 
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
 use super::{
     ENV_SKIP_UPDATE_CHECK, ReleaseBuildMetadata, StartupUpdateOutcome, UpdateCandidate,
-    UpdateNotice, UpdateNoticeLevel, UpdatePrompt, UpdatePromptChoice, github, install, state,
+    UpdateError, UpdateNotice, UpdateNoticeLevel, UpdatePrompt, UpdatePromptChoice, github,
+    install, state,
 };
+
+/// Total startup budget for DNS, connections and all pages of the release list.
+const UPDATE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Runs the startup update check and optional install flow.
 pub(super) fn run_startup_update_check<P, N>(prompt_update: P, notify: N) -> StartupUpdateOutcome
@@ -19,13 +26,11 @@ where
         return StartupUpdateOutcome::Continue;
     }
 
-    let candidate = match github::fetch_latest_candidate(&metadata) {
-        Ok(Some(candidate)) => candidate,
-        Ok(None) => return StartupUpdateOutcome::Continue,
-        Err(e) => {
-            logger::warn!("Update check failed: {e}");
-            return StartupUpdateOutcome::Continue;
-        }
+    let lookup_metadata = metadata.clone();
+    let Some(candidate) = lookup_with_timeout(UPDATE_LOOKUP_TIMEOUT, move || {
+        github::fetch_latest_candidate(&lookup_metadata)
+    }) else {
+        return StartupUpdateOutcome::Continue;
     };
 
     if state::skipped_release_tag().is_some_and(|tag| tag == candidate.tag) {
@@ -47,6 +52,32 @@ where
         }
         UpdatePromptChoice::Update => install_prompted_candidate(&metadata, &candidate, notify),
     }
+}
+
+/// Only the read-only fetch can outlive the deadline. Dropping the receiver discards
+/// late results, so the worker can never prompt or install during a running session.
+fn lookup_with_timeout(
+    timeout: Duration,
+    lookup: impl FnOnce() -> Result<Option<UpdateCandidate>, UpdateError> + Send + 'static,
+) -> Option<UpdateCandidate> {
+    let start = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(lookup());
+    }) {
+        logger::warn!("Could not start update check: {e}");
+        return None;
+    }
+
+    match rx.recv_timeout(timeout.saturating_sub(start.elapsed())) {
+        Ok(Ok(candidate)) => return candidate,
+        Ok(Err(e)) => logger::warn!("Update check failed: {e}"),
+        Err(RecvTimeoutError::Timeout) => {
+            logger::warn!("Update check timed out after {timeout:?}. Continuing launch.");
+        }
+        Err(RecvTimeoutError::Disconnected) => logger::warn!("Update check worker stopped early."),
+    }
+    None
 }
 
 /// Restores the newest local update backup and exits so the restored launcher can be restarted.
@@ -161,8 +192,7 @@ mod tests {
     use super::*;
     use crate::updater::{RELEASE_CHANNEL, github::asset_name_for};
 
-    #[test]
-    fn prompt_from_candidate_carries_changelog() {
+    fn sample_release() -> (ReleaseBuildMetadata, UpdateCandidate) {
         let metadata = ReleaseBuildMetadata {
             channel: RELEASE_CHANNEL.to_owned(),
             tag: "nightly-2026-05-26-1111111".to_owned(),
@@ -174,15 +204,46 @@ mod tests {
         let candidate = UpdateCandidate {
             tag: "nightly-2026-05-27-2222222".to_owned(),
             commit: "2222222222222222222222222222222222222222".to_owned(),
-            changelog: changelog.clone(),
+            changelog,
             asset: ReleaseAsset {
                 name: asset_name_for(&metadata.platform, "nightly-2026-05-27-2222222"),
                 download_url: String::new(),
             },
         };
+        (metadata, candidate)
+    }
+
+    #[test]
+    fn lookup_timeout_continues_launch_while_fetch_is_still_blocked() {
+        let (release, blocked) = mpsc::channel();
+        let result = lookup_with_timeout(Duration::from_millis(10), move || {
+            blocked
+                .recv_timeout(Duration::from_secs(5))
+                .expect("release fetch");
+            Ok(Some(sample_release().1))
+        });
+        assert!(result.is_none());
+        release.send(()).expect("worker was still waiting");
+    }
+
+    #[test]
+    fn lookup_delivers_timely_candidate_and_skips_failures() {
+        let (_, candidate) = sample_release();
+        let expected_tag = candidate.tag.clone();
+        let result = lookup_with_timeout(UPDATE_LOOKUP_TIMEOUT, move || Ok(Some(candidate)));
+        assert_eq!(result.expect("timely update").tag, expected_tag);
+        let failed = lookup_with_timeout(UPDATE_LOOKUP_TIMEOUT, || {
+            Err(UpdateError::SelfUpdate("offline".into()))
+        });
+        assert!(failed.is_none());
+    }
+
+    #[test]
+    fn prompt_from_candidate_carries_changelog() {
+        let (metadata, candidate) = sample_release();
 
         let prompt = prompt_from_candidate(&metadata, &candidate);
 
-        assert_eq!(prompt.changelog, changelog);
+        assert_eq!(prompt.changelog, candidate.changelog);
     }
 }

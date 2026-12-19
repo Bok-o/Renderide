@@ -48,7 +48,10 @@ impl RendererRuntime {
             IpcDispatchEffect::Ignore => {}
             IpcDispatchEffect::ApplyInitData(d) => {
                 self.apply_renderer_init_data(d);
-                crash_context::set_init_state(CrashInitState::InitDataReceived);
+                if self.frontend.init_state() == InitState::InitReceived {
+                    self.ipc_state.init_received_at = Some(received_at);
+                    crash_context::set_init_state(CrashInitState::InitDataReceived);
+                }
             }
             IpcDispatchEffect::Finalize => {
                 logger::info!("IPC init finalized; renderer entering running command dispatch");
@@ -109,7 +112,10 @@ impl RendererRuntime {
     ) {
         match effect {
             RunningCommandEffect::KeepAlive => {}
-            RunningCommandEffect::RequestShutdown => self.frontend.set_shutdown_requested(true),
+            RunningCommandEffect::RequestShutdown => {
+                self.frontend.set_shutdown_requested(true);
+                self.ipc_state.take_deferred_pre_finalize_commands();
+            }
             RunningCommandEffect::FrameSubmit(data) => {
                 self.apply_frame_submit_data_received_at(data, received_at);
             }
@@ -174,7 +180,7 @@ impl RendererRuntime {
             RunningCommandEffect::TextureReadbackTask(task) => self
                 .tick_state
                 .submit_completion_work
-                .queue_texture_readbacks([task]),
+                .queue_texture_readbacks(self.backend.render_texture_pool(), [task]),
             RunningCommandEffect::RenderTextureResult => {
                 logger::trace!(
                     "runtime: render_texture_result from host (ignored; renderer is source)"

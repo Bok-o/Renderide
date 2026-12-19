@@ -32,7 +32,7 @@ pub struct ExternalOffscreenTargets<'a> {
     pub extent_px: (u32, u32),
     /// Color attachment format (must match pipeline targets).
     pub color_format: wgpu::TextureFormat,
-    /// Optional color copy into the host render texture after this view has finished rendering.
+    /// Optional host color and depth destination for a partial viewport rendered to scratch.
     pub copy_to_color: Option<OffscreenColorCopyTarget<'a>>,
 }
 
@@ -41,6 +41,8 @@ pub struct ExternalOffscreenTargets<'a> {
 pub struct OffscreenColorCopyTarget<'a> {
     /// Destination texture receiving the rendered partial viewport.
     pub destination_texture: &'a wgpu::Texture,
+    /// Host depth texture covering the same rectangle.
+    pub destination_depth: &'a wgpu::Texture,
     /// Destination origin in render-texture storage coordinates.
     pub destination_origin_px: (u32, u32),
     /// Copy extent in pixels.

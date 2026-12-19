@@ -5,7 +5,10 @@ use std::collections::VecDeque;
 use super::retired::RetiredAssetResource;
 use super::step::{AssetTask, ShaderRouteTask};
 use crate::backend::asset_transfers::limits::MAX_ASSET_INTEGRATION_QUEUE_TASKS;
+use crate::log_throttle::LogThrottle;
 use crate::shared::MaterialsUpdateBatch;
+
+static QUEUE_FULL_LOG: LogThrottle = LogThrottle::new();
 
 /// Combined queued integration task count that emits queue-pressure diagnostics.
 pub const ASSET_INTEGRATION_QUEUE_WARN_THRESHOLD: usize = 2048;
@@ -260,11 +263,11 @@ impl AssetIntegrator {
     fn admit_task(&self) -> bool {
         let queued = self.total_queued();
         if queued >= MAX_ASSET_INTEGRATION_QUEUE_TASKS {
-            logger::warn!(
-                "asset integrator backlog full: queued={} cap={}",
-                queued,
-                MAX_ASSET_INTEGRATION_QUEUE_TASKS
-            );
+            if let Some(occurrence) = QUEUE_FULL_LOG.should_log(4, 128) {
+                logger::warn!(
+                    "asset integrator backlog full: queued={queued} cap={MAX_ASSET_INTEGRATION_QUEUE_TASKS} (occurrence {occurrence})"
+                );
+            }
             return false;
         }
         true

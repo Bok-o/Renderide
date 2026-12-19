@@ -4,10 +4,9 @@ use serde::{Deserialize, Serialize};
 
 /// Desktop display frame-pacing caps. Persisted as `[display]`.
 ///
-/// Non-zero values cap desktop redraw scheduling via winit (`ControlFlow::WaitUntil`) while
-/// presentation mode is not presentation-paced. HMD compositor-paced frames ignore these caps so
-/// headset frame pacing is unchanged, but desktop presentation still uses them when an OpenXR
-/// session exists.
+/// Non-zero values cap desktop redraw scheduling via winit (`ControlFlow::WaitUntil`) when
+/// presentation does not pace frames. With presentation suspended, host ticks follow the
+/// monitor refresh rate up to the active cap. HMD compositor-paced frames ignore these caps.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplaySettings {

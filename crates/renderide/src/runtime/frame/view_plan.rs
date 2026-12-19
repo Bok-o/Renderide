@@ -19,10 +19,12 @@ use crate::scene::RenderSpaceId;
 use crate::shared::RenderingContext;
 use crate::world_mesh::{CameraTransformDrawFilter, ViewLayerPolicy, ViewRenderSpaceScope};
 
-/// Final color-copy destination for a partial secondary render-texture camera viewport.
+/// Host attachments behind a partial secondary render-texture camera viewport.
 pub(in crate::runtime) struct OffscreenColorCopy {
     /// Host render texture that receives the resolved partial viewport.
     pub(in crate::runtime) destination_texture: wgpu::Texture,
+    /// Matching host depth attachment shared by cameras targeting this texture.
+    pub(in crate::runtime) destination_depth: wgpu::Texture,
     /// Destination origin in render-texture storage coordinates.
     pub(in crate::runtime) destination_origin_px: (u32, u32),
     /// Copy extent in pixels.
@@ -45,12 +47,12 @@ pub(in crate::runtime) struct OffscreenTargetHandles {
     pub(in crate::runtime) extent_px: (u32, u32),
     /// Color attachment format.
     pub(in crate::runtime) color_format: wgpu::TextureFormat,
-    /// Optional copy from this view's color texture into a host render texture.
+    /// Optional host color and depth destination for a partial viewport.
     pub(in crate::runtime) copy_to_color: Option<OffscreenColorCopy>,
 }
 
 impl OffscreenTargetHandles {
-    /// Builds offscreen attachment handles with no post-render color copy.
+    /// Builds offscreen attachment handles with no viewport writeback.
     pub(in crate::runtime) fn new(
         write_target: OffscreenWriteTarget,
         color_texture: wgpu::Texture,
@@ -72,7 +74,7 @@ impl OffscreenTargetHandles {
         }
     }
 
-    /// Adds a post-render color copy destination.
+    /// Adds a host destination for viewport writeback.
     pub(in crate::runtime) fn with_copy_to_color(
         mut self,
         copy_to_color: OffscreenColorCopy,
@@ -272,6 +274,7 @@ impl<'a> FrameViewPlan<'a> {
                     copy_to_color: handles.copy_to_color.as_ref().map(|copy| {
                         OffscreenColorCopyTarget {
                             destination_texture: &copy.destination_texture,
+                            destination_depth: &copy.destination_depth,
                             destination_origin_px: copy.destination_origin_px,
                             extent_px: copy.extent_px,
                         }

@@ -409,20 +409,19 @@ impl FrameResourceManager {
             self.rebuild_per_view_frame_bind_groups_for_global_sync(device, view_layouts);
         }
         let shadow_max_draw_slots = self.shadow_max_draw_slots();
-        let shadow_sync = if let Some((requested_resolution, requested_layers)) =
-            self.shadow_resource_request()
-            && let Some(fgpu) = self.frame_gpu_mut()
-        {
+        // A shadowless frame interrupts any pending resolution promotion. The fallback
+        // fits every existing atlas, so it never triggers a texture allocation.
+        let (requested_resolution, requested_layers) =
+            self.shadow_resource_request().unwrap_or((1, 1));
+        let shadow_sync = self.frame_gpu_mut().map(|fgpu| {
             profiling::scope!("render::pre_record_sync_for_views::shadow_resources");
-            Some(fgpu.sync_shadow_resources(
+            fgpu.sync_shadow_resources(
                 device,
                 requested_resolution,
                 requested_layers,
                 shadow_max_draw_slots,
-            ))
-        } else {
-            None
-        };
+            )
+        });
         if let Some(sync) = shadow_sync {
             let resolution = sync.resolution;
             let changed = sync.changed;

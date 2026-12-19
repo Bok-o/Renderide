@@ -59,7 +59,9 @@ pub struct OpenxrFrameTick {
     pub predicted_display_time: xr::Time,
     /// Whether the runtime expects rendering work this frame.
     pub should_render: bool,
-    /// Stereo views from `locate_views` (may be empty when `should_render` is false).
+    /// Host tracking pose. Absent for rotation-only frames with fallback positions.
+    pub(crate) tracked_head_pose: Option<(glam::Vec3, glam::Quat)>,
+    /// Renderable views, empty when rendering is skipped or orientation is invalid.
     pub views: Vec<xr::View>,
     /// Effective HMD clip planes used by the renderer for this frame.
     pub(crate) clip_planes: OpenxrClipPlanes,

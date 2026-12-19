@@ -29,7 +29,9 @@ use crate::gpu::GpuContext;
 use crate::ipc::SharedMemoryAccessor;
 use crate::profiling;
 use crate::reflection_probes::ReflectionProbeCubemapAssets;
-use crate::reflection_probes::specular::RuntimeReflectionProbeCaptureStore;
+use crate::reflection_probes::specular::{
+    RuntimeReflectionProbeCaptureKey, RuntimeReflectionProbeCaptureStore,
+};
 use crate::scene::SceneCoordinator;
 use crate::shared::{FrameSubmitData, RenderSH2};
 use crate::skybox::specular::SkyboxIblSource;
@@ -90,23 +92,33 @@ impl ReflectionProbeSh2System {
             return 0;
         }
         profiling::scope!("reflection_probe_sh2::purge_render_space_resources");
+        self.purge_sources(|key| sh2_key_matches_closed_spaces(key, spaces))
+    }
+
+    /// Release queued and in-flight raw cubemaps when a runtime source disappears.
+    pub(super) fn purge_runtime_generations(&mut self, retired: &HashSet<u64>) {
+        if !retired.is_empty() {
+            self.purge_sources(|key| {
+                matches!(key,
+                    Sh2SourceKey::RuntimeCubemap { generation, .. } if retired.contains(generation)
+                )
+            });
+        }
+    }
+
+    fn purge_sources(&mut self, remove: impl Fn(&Sh2SourceKey) -> bool) -> usize {
         let before = self.completed.len()
             + self.failed.len()
             + self.queued_sources.len()
             + self.readback_jobs.len();
-        self.completed
-            .retain(|key, _| !sh2_key_matches_closed_spaces(key, spaces));
-        self.failed
-            .retain(|key| !sh2_key_matches_closed_spaces(key, spaces));
-        self.queued_sources
-            .retain(|key, _| !sh2_key_matches_closed_spaces(key, spaces));
+        self.completed.retain(|key, _| !remove(key));
+        self.failed.retain(|key| !remove(key));
+        self.queued_sources.retain(|key, _| !remove(key));
         let queued_sources = &self.queued_sources;
         self.queue_order
             .retain(|key| queued_sources.contains_key(key));
-        self.touched_this_pass
-            .retain(|key| !sh2_key_matches_closed_spaces(key, spaces));
-        self.readback_jobs
-            .retain(|key| !sh2_key_matches_closed_spaces(key, spaces));
+        self.touched_this_pass.retain(|key| !remove(key));
+        self.readback_jobs.retain(|key| !remove(key));
         let after = self.completed.len()
             + self.failed.len()
             + self.queued_sources.len()
@@ -141,6 +153,15 @@ impl ReflectionProbeSh2System {
             );
         }
         self.prune_untouched_failures();
+    }
+
+    /// Did a host SH2 task postpone because this probe has no raw cubemap yet?
+    pub(crate) fn awaiting_capture(&self, key: RuntimeReflectionProbeCaptureKey) -> bool {
+        self.touched_this_pass
+            .contains(&Sh2SourceKey::missing_runtime_capture(
+                key.space_id.0,
+                key.instance_id,
+            ))
     }
 
     /// Advances GPU callbacks, maps completed buffers, and schedules queued work.
@@ -280,7 +301,7 @@ fn sh2_source_from_ibl_source(
         SkyboxIblSource::RuntimeCubemap(src) => (
             Sh2SourceKey::RuntimeCubemap {
                 render_space_id,
-                renderable_index: src.renderable_index,
+                instance_id: src.instance_id,
                 generation: src.generation,
                 size: src.face_size,
                 sample_size: DEFAULT_SAMPLE_SIZE,
