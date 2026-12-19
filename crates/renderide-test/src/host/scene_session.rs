@@ -54,6 +54,8 @@ use spawn::spawn_renderer;
 /// Selects which test scene the session uploads and renders.
 #[derive(Clone, Debug)]
 pub enum SessionTemplate {
+    /// A planar mirror with a red marker behind the viewer.
+    Mirror,
     /// Original UV sphere baseline (no shader uploaded; renders on Null/checkerboard).
     Sphere,
     /// Procedural torus rendered through the embedded `unlit_default` shader with a texture.
@@ -123,6 +125,24 @@ pub(super) fn run_session(
         DEFAULT_HANDSHAKE_TIMEOUT,
     )?;
 
+    let mirror_target = matches!(template, SessionTemplate::Mirror).then_some(scene_texture_id(0));
+    if let Some(asset_id) = mirror_target {
+        use renderide_shared::shared::{RendererCommand, SetRenderTextureFormat};
+        let format = SetRenderTextureFormat {
+            asset_id,
+            size: glam::IVec2::new(cfg.width as i32, cfg.height as i32),
+            depth: 24,
+            ..Default::default()
+        };
+        if !session
+            .queues
+            .send_background(RendererCommand::SetRenderTextureFormat(format))
+        {
+            return Err(HarnessError::QueueOptions(
+                "send mirror render texture".into(),
+            ));
+        }
+    }
     let setup = build_scene_setup(template);
     let _uploaded_meshes = upload_scene_meshes(
         &mut session.queues,
@@ -139,7 +159,13 @@ pub(super) fn run_session(
         &setup,
     )?;
 
-    let scene = build_scene_state(&prefix, &backing_dir, &setup.scene, &mut lockstep)?;
+    let scene = build_scene_state(
+        &prefix,
+        &backing_dir,
+        &setup.scene,
+        mirror_target,
+        &mut lockstep,
+    )?;
 
     let scene_submit_index =
         ensure_scene_submitted(&mut session.queues, &mut lockstep, cfg.timeout)?;
@@ -197,6 +223,7 @@ struct MaterialBinding {
     shader_asset_id: i32,
     shader_name: &'static str,
     shader_variant_bits: Option<u32>,
+    reflection_target: Option<i32>,
     textures: Vec<TextureBinding>,
     floats: Vec<FloatBinding>,
     float4s: Vec<Float4Binding>,
@@ -240,6 +267,7 @@ struct UnlitTexturedMaterialParams {
 
 fn template_label(template: &SessionTemplate) -> &'static str {
     match template {
+        SessionTemplate::Mirror => "Mirror",
         SessionTemplate::Sphere => "Sphere",
         SessionTemplate::Torus { .. } => "Torus",
         SessionTemplate::MultiPrimitiveUnlitGrid { .. } => "MultiPrimitiveUnlitGrid",
@@ -251,6 +279,7 @@ fn template_label(template: &SessionTemplate) -> &'static str {
 
 fn build_scene_setup(template: SessionTemplate) -> SceneSetup {
     match template {
+        SessionTemplate::Mirror => mirror_setup(),
         SessionTemplate::Sphere => sphere_setup(),
         SessionTemplate::Torus {
             texture_rgba,
@@ -636,6 +665,7 @@ fn pbs_material_for_scene(
         property_request_id: scene_property_request_id(index as i32),
         update_base_buffer_id: scene_material_update_buffer_id(index as i32),
         binding: Some(MaterialBinding {
+            reflection_target: None,
             shader_asset_id: scene_shader_id(index as i32),
             shader_name: "PBSMetallic.shader",
             shader_variant_bits: None,
@@ -665,6 +695,7 @@ fn unlit_color_material_for_scene(index: i32, color: [f32; 4]) -> MaterialAsset 
         property_request_id: scene_property_request_id(index),
         update_base_buffer_id: scene_material_update_buffer_id(index),
         binding: Some(MaterialBinding {
+            reflection_target: None,
             shader_asset_id: scene_shader_id(index),
             shader_name: "Unlit.shader",
             shader_variant_bits: Some(shader_variants::UNLIT_COLOR),
@@ -708,6 +739,7 @@ fn unlit_textured_material(params: UnlitTexturedMaterialParams) -> MaterialAsset
         property_request_id: params.property_request_id,
         update_base_buffer_id: params.update_base_buffer_id,
         binding: Some(MaterialBinding {
+            reflection_target: None,
             shader_asset_id: params.shader_asset_id,
             shader_name: "Unlit.shader",
             shader_variant_bits: Some(params.variant_bits),
@@ -808,6 +840,14 @@ fn apply_material_binding(
     });
 
     let mut cursor = 0usize;
+    if let Some(id) = binding.reflection_target {
+        // Host IdPacker<TextureAssetType> stores RenderTexture (3) in the top three bits.
+        ops.push(MaterialUpdateOp::SetTexture {
+            property_id: property_ids[cursor],
+            packed_handle: (3 << 29) | id,
+        });
+        cursor += 1;
+    }
     for tex in &binding.textures {
         let tex_property_id = property_ids[cursor];
         let tex_st_property_id = property_ids[cursor + 1];
@@ -856,6 +896,9 @@ fn material_property_names(binding: &MaterialBinding) -> Vec<&'static str> {
     let mut names = Vec::with_capacity(
         binding.textures.len() * 2 + binding.floats.len() + binding.float4s.len(),
     );
+    if binding.reflection_target.is_some() {
+        names.push("_ReflectionTex");
+    }
     for texture in &binding.textures {
         names.push(texture.property_name);
         names.push(texture.st_property_name);
@@ -983,5 +1026,87 @@ mod tests {
             setup.scene.renderables[3].material_asset_id,
             scene_material_id(3)
         );
+    }
+}
+
+fn mirror_setup() -> SceneSetup {
+    let mut mirror = unlit_color_material_for_scene(0, [1.0; 4]);
+    if let Some(binding) = &mut mirror.binding {
+        binding.shader_name = "Reflection.shader";
+        binding.shader_variant_bits = None;
+        binding.reflection_target = Some(scene_texture_id(0));
+    }
+    let cube = generate_cube();
+    let bounds = bounds_for_mesh(&cube);
+    let quad = generate_quad();
+    SceneSetup {
+        meshes: vec![
+            mesh_asset(0, quad, centered_bounds(Vec3::new(0.55, 0.55, 0.05))),
+            mesh_asset(1, cube, bounds),
+        ],
+        materials: vec![
+            mirror,
+            unlit_color_material_for_scene(1, [1.0, 0.0, 0.0, 1.0]),
+        ],
+        scene: SceneSubmission {
+            camera_world_pose: default_camera_world_pose(),
+            lights: Vec::new(),
+            renderables: vec![
+                SceneRenderable {
+                    transform_id: 0,
+                    pose: transform(Vec3::ZERO, Vec3::new(4.0, 4.0, 1.0), Quat::IDENTITY),
+                    mesh_asset_id: scene_mesh_id(0),
+                    material_asset_id: scene_material_id(0),
+                    sorting_order: 0,
+                },
+                // Camera at Z=-3 looks toward +Z. Only its reflection sees this block.
+                SceneRenderable {
+                    transform_id: 1,
+                    pose: transform(Vec3::new(0.0, 1.3, -4.5), Vec3::ONE, Quat::IDENTITY),
+                    mesh_asset_id: scene_mesh_id(1),
+                    material_asset_id: scene_material_id(1),
+                    sorting_order: 0,
+                },
+            ],
+        },
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a built renderer, GPU and host IPC"]
+    fn mono_mirror_orientation() -> Result<(), Box<dyn std::error::Error>> {
+        let renderer_path = crate::scene_dsl::runner::renderer_next_to_current_exe()
+            .ok_or("build renderide-renderer first")?;
+        let mut harness = crate::host::HostHarness::start(crate::host::HostHarnessConfig {
+            renderer_path,
+            forced_output_path: None,
+            width: 256,
+            height: 256,
+            interval_ms: 250,
+            timeout: Duration::from_secs(60),
+            verbose_renderer: true,
+            template: SessionTemplate::Mirror,
+        })?;
+        let outcome = harness.run()?;
+        let mut image = image::open(outcome.png_path)?.into_rgb8();
+        // Headless readback copies raw offscreen rows. Apply the desktop
+        // presentation flip so the upper half corresponds to world +Y.
+        image::imageops::flip_vertical_in_place(&mut image);
+        let mut red = [0usize; 2];
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let [r, g, b] = pixel.0;
+            if (80..176).contains(&x) && r > 100 && g.max(b) < r / 2 {
+                red[usize::from(y >= 128)] += 1;
+            }
+        }
+        assert!(
+            red[0] > 64 && red[0] > 4 * red[1],
+            "reflected red pixels by half: {red:?}"
+        );
+        Ok(())
     }
 }
