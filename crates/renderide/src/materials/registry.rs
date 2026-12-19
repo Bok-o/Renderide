@@ -96,13 +96,25 @@ impl MaterialRegistry {
             } else {
                 "skipping batch"
             };
-            logger::warn!(
-                "Material pipeline {kind:?} (shader_asset_id={shader_asset_id:?}, \
-                 generation={}, format={:?}, samples={}): {action} because {reason}",
-                source.generation,
-                desc.surface_format,
-                desc.sample_count,
-            );
+            // Interactive builds are asynchronous, so a pending pipeline is routine at
+            // startup; only empty or failed pipeline sets indicate a defect.
+            if matches!(lookup, MaterialPipelineLookup::Pending) {
+                logger::debug!(
+                    "Material pipeline {kind:?} (shader_asset_id={shader_asset_id:?}, \
+                     generation={}, format={:?}, samples={}): {action} because {reason}",
+                    source.generation,
+                    desc.surface_format,
+                    desc.sample_count,
+                );
+            } else {
+                logger::warn!(
+                    "Material pipeline {kind:?} (shader_asset_id={shader_asset_id:?}, \
+                     generation={}, format={:?}, samples={}): {action} because {reason}",
+                    source.generation,
+                    desc.surface_format,
+                    desc.sample_count,
+                );
+            }
         }
         fallback
     }
