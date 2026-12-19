@@ -222,6 +222,8 @@ Renderide reads its settings from a TOML file discovered (or created) at startup
 
 The in-renderer ImGui config HUD edits the shared in-memory settings and persists them back to the same TOML file. Manual file edits are not watched or hot-reloaded while the process is running. Some settings, including GPU validation layers, graphics API, adapter power preference, and watchdog settings, are startup-only and require a renderer restart after changing. Explicit desktop graphics API choices are used for screen and headless startup; OpenXR startup logs a warning for non-Vulkan choices and uses its Vulkan path.
 
+On Linux, choose **Renderer config → Rendering → Presentation → Window backend** or set `window_backend` under `[rendering]` in `config.toml`, then restart. The default `"auto"` lets winit choose, except that OpenGL prefers X11 when `DISPLAY` is available. Use `"x11"` (including XWayland) for file drag-and-drop, which the current winit version lacks on Wayland. Explicit `"wayland"` also applies to OpenGL. If the requested display environment is missing, Renderide warns and uses Auto. For a single launch, run `RENDERIDE_WINDOW_BACKEND=x11 ./renderide -Screen`. The override accepts all three values.
+
 The full schema lives next to the loader in [`crates/renderide/src/config`](crates/renderide/src/config).
 
 ### Realtime shadows

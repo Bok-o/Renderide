@@ -14,6 +14,7 @@ use winit::event_loop::EventLoop;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::EventLoopBuilderExtX11;
 
+use crate::config::{GraphicsApiSetting, WindowBackendSetting};
 use crate::ipc::get_headless_params;
 use crate::run_error::RunError;
 use crate::{app::exit::ExitState, connection::try_claim_renderer_singleton};
@@ -59,7 +60,10 @@ pub fn run() -> Result<RunExit, RunError> {
         return result;
     }
 
-    let event_loop = create_window_event_loop(app_config.gpu.graphics_api)?;
+    let event_loop = create_window_event_loop(
+        app_config.gpu.graphics_api,
+        app_config.load.settings.rendering.window_backend,
+    )?;
     let display_handle = event_loop.owned_display_handle();
 
     let exit_state = Rc::new(RefCell::new(ExitState::default()));
@@ -84,52 +88,123 @@ pub fn run() -> Result<RunExit, RunError> {
     Ok(exit_state.borrow().run_exit())
 }
 
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LinuxWindowBackendPreference {
-    Default,
-    ForceX11ForOpenGl,
+fn window_backend_setting(
+    configured: WindowBackendSetting,
+    env: Option<&str>,
+) -> (WindowBackendSetting, &'static str) {
+    match env.and_then(WindowBackendSetting::parse_persist) {
+        Some(setting) => (setting, "env"),
+        None => (configured, "config"),
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn linux_window_backend_preference(
-    graphics_api: crate::config::GraphicsApiSetting,
-    display_env: Option<&str>,
-) -> LinuxWindowBackendPreference {
-    if graphics_api == crate::config::GraphicsApiSetting::Gl
-        && display_env.is_some_and(|value| !value.is_empty())
-    {
-        LinuxWindowBackendPreference::ForceX11ForOpenGl
+    setting: WindowBackendSetting,
+    graphics_api: GraphicsApiSetting,
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    wayland_socket: Option<&str>,
+) -> (WindowBackendSetting, bool) {
+    let present = |value: &str| !value.is_empty();
+    let x11 = display.is_some_and(present);
+    let wayland = wayland_display.is_some_and(present) || wayland_socket.is_some_and(present);
+    let unavailable = match setting {
+        WindowBackendSetting::Auto => false,
+        WindowBackendSetting::X11 => !x11,
+        WindowBackendSetting::Wayland => !wayland,
+    };
+    // Preserve the OpenGL preference only for Auto (including fallback).
+    let preference = if setting != WindowBackendSetting::Auto && !unavailable {
+        setting
+    } else if graphics_api == GraphicsApiSetting::Gl && x11 {
+        WindowBackendSetting::X11
     } else {
-        LinuxWindowBackendPreference::Default
-    }
+        WindowBackendSetting::Auto
+    };
+    (preference, unavailable)
 }
 
-#[cfg(target_os = "linux")]
 fn create_window_event_loop(
-    graphics_api: crate::config::GraphicsApiSetting,
+    graphics_api: GraphicsApiSetting,
+    configured: WindowBackendSetting,
 ) -> Result<EventLoop, RunError> {
-    let display_env = std::env::var("DISPLAY").ok();
-    let preference = linux_window_backend_preference(graphics_api, display_env.as_deref());
-    let mut builder = EventLoop::builder();
-    if preference == LinuxWindowBackendPreference::ForceX11ForOpenGl {
-        builder.with_x11();
-    }
+    let env = std::env::var("RENDERIDE_WINDOW_BACKEND").ok();
+    let (setting, source) = window_backend_setting(configured, env.as_deref());
+    #[cfg(target_os = "linux")]
+    let (event_loop, backend, x11_for_opengl) = {
+        use winit::platform::wayland::{EventLoopBuilderExtWayland, EventLoopExtWayland};
+        use winit::platform::x11::EventLoopExtX11;
 
-    let event_loop = builder.build().map_err(map_event_loop_create_error)?;
-    log_linux_window_backend(&event_loop, graphics_api, preference);
-    Ok(event_loop)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn create_window_event_loop(
-    graphics_api: crate::config::GraphicsApiSetting,
-) -> Result<EventLoop, RunError> {
-    let event_loop = EventLoop::new().map_err(map_event_loop_create_error)?;
+        if env.is_some() && source == "config" {
+            logger::warn!(
+                "Invalid RENDERIDE_WINDOW_BACKEND (expected auto, x11 or wayland), using config"
+            );
+        }
+        let (preference, unavailable) = linux_window_backend_preference(
+            setting,
+            graphics_api,
+            std::env::var("DISPLAY").ok().as_deref(),
+            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+            std::env::var("WAYLAND_SOCKET").ok().as_deref(),
+        );
+        if unavailable {
+            let missing = if setting == WindowBackendSetting::X11 {
+                "DISPLAY"
+            } else {
+                "WAYLAND_DISPLAY or WAYLAND_SOCKET"
+            };
+            logger::warn!(
+                "window_backend={} requires {missing}, falling back to auto",
+                setting.persist_str()
+            );
+        }
+        let mut builder = EventLoop::builder();
+        match preference {
+            WindowBackendSetting::Auto => {}
+            WindowBackendSetting::X11 => {
+                builder.with_x11();
+            }
+            WindowBackendSetting::Wayland => {
+                builder.with_wayland();
+            }
+        }
+        let event_loop = builder.build().map_err(map_event_loop_create_error)?;
+        let backend = if event_loop.is_x11() {
+            "x11"
+        } else if event_loop.is_wayland() {
+            "wayland"
+        } else {
+            "unknown"
+        };
+        (
+            event_loop,
+            backend,
+            preference == WindowBackendSetting::X11 && setting != WindowBackendSetting::X11,
+        )
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (event_loop, backend, x11_for_opengl) = {
+        logger::debug!(
+            "Ignoring Linux-only window_backend={} source={source}",
+            setting.persist_str()
+        );
+        (
+            EventLoop::new().map_err(map_event_loop_create_error)?,
+            "platform-default",
+            false,
+        )
+    };
     logger::info!(
-        "Window backend selected: backend=platform-default graphics_api={} display_handle=event-loop-owned",
-        graphics_api.as_persist_str()
+        "Window backend selected: backend={backend} graphics_api={} window_backend={} source={source} x11_for_opengl={x11_for_opengl} display_handle=event-loop-owned",
+        graphics_api.as_persist_str(),
+        setting.persist_str(),
     );
+    if backend == "wayland" {
+        logger::info!(
+            "File drag-and-drop is unavailable on Wayland. Restart with [rendering] window_backend = \"x11\" or RENDERIDE_WINDOW_BACKEND=x11."
+        );
+    }
     Ok(event_loop)
 }
 
@@ -138,64 +213,53 @@ fn map_event_loop_create_error(error: winit::error::EventLoopError) -> RunError 
     RunError::event_loop_create(error)
 }
 
-#[cfg(target_os = "linux")]
-fn log_linux_window_backend(
-    event_loop: &EventLoop,
-    graphics_api: crate::config::GraphicsApiSetting,
-    preference: LinuxWindowBackendPreference,
-) {
-    use winit::platform::wayland::EventLoopExtWayland;
-    use winit::platform::x11::EventLoopExtX11;
-
-    let backend = if event_loop.is_x11() {
-        "x11"
-    } else if event_loop.is_wayland() {
-        "wayland"
-    } else {
-        "unknown"
-    };
-    logger::info!(
-        "Window backend selected: backend={} graphics_api={} x11_for_opengl={} display_handle=event-loop-owned",
-        backend,
-        graphics_api.as_persist_str(),
-        preference == LinuxWindowBackendPreference::ForceX11ForOpenGl,
-    );
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GraphicsApiSetting;
+    use WindowBackendSetting::{Auto, Wayland, X11};
 
     #[test]
-    fn opengl_with_display_env_forces_x11() {
-        assert_eq!(
-            linux_window_backend_preference(GraphicsApiSetting::Gl, Some(":0")),
-            LinuxWindowBackendPreference::ForceX11ForOpenGl
-        );
-    }
-
-    #[test]
-    fn opengl_without_display_env_keeps_default_backend() {
-        assert_eq!(
-            linux_window_backend_preference(GraphicsApiSetting::Gl, None),
-            LinuxWindowBackendPreference::Default
-        );
-        assert_eq!(
-            linux_window_backend_preference(GraphicsApiSetting::Gl, Some("")),
-            LinuxWindowBackendPreference::Default
-        );
-    }
-
-    #[test]
-    fn non_opengl_api_keeps_default_backend() {
-        assert_eq!(
-            linux_window_backend_preference(GraphicsApiSetting::Auto, Some(":0")),
-            LinuxWindowBackendPreference::Default
-        );
-        assert_eq!(
-            linux_window_backend_preference(GraphicsApiSetting::Vulkan, Some(":0")),
-            LinuxWindowBackendPreference::Default
-        );
+    fn window_backend_decision_table() {
+        for &configured in WindowBackendSetting::ALL {
+            for (env, expected, source) in [
+                (None, configured, "config"),
+                (Some("invalid"), configured, "config"),
+                (Some("auto"), Auto, "env"),
+                (Some("x11"), X11, "env"),
+                (Some("wayland"), Wayland, "env"),
+            ] {
+                let (setting, actual_source) = window_backend_setting(configured, env);
+                assert_eq!((setting, actual_source), (expected, source));
+                for &api in GraphicsApiSetting::ALL {
+                    for display in [None, Some(""), Some(":0")] {
+                        let x11 = display == Some(":0");
+                        let default = if x11 && api == GraphicsApiSetting::Gl {
+                            X11
+                        } else {
+                            Auto
+                        };
+                        for (wd, socket, wayland) in [
+                            (None, None, false),
+                            (Some(""), Some(""), false),
+                            (Some("wayland-0"), None, true),
+                            (None, Some("3"), true),
+                            (Some(""), Some("3"), true),
+                        ] {
+                            let decision = match expected {
+                                Auto => (default, false),
+                                X11 if x11 => (X11, false),
+                                Wayland if wayland => (Wayland, false),
+                                _ => (default, true),
+                            };
+                            assert_eq!(
+                                linux_window_backend_preference(setting, api, display, wd, socket),
+                                decision,
+                                "{configured:?} {env:?} {api:?} {display:?} {wd:?} {socket:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
