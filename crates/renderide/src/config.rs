@@ -71,7 +71,7 @@ pub use types::{
     GTAO_MAX_SLICE_COUNT, GTAO_MAX_STEPS_PER_SLICE, GraphicsApiSetting, GtaoSettings,
     MotionBlurSettings, MsaaSampleCount, PostProcessingSettings, PowerPreferenceSetting,
     PresentationModeSetting, RenderGraphValidationMode, RendererSettings, SceneColorFormat,
-    TonemapMode, WatchdogAction, WatchdogSettings,
+    ShadowSettings, TonemapMode, WatchdogAction, WatchdogSettings,
 };
 #[cfg(test)]
 pub(crate) use types::{DebugSettings, TonemapSettings};

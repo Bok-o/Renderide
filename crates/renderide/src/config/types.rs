@@ -1,4 +1,4 @@
-//! Serde/TOML schema for renderer settings (`[display]`, `[rendering]`, `[debug]`, `[post_processing]`, `[experimental]`).
+//! Serde/TOML schema for renderer settings (`[display]`, `[rendering]`, `[shadows]`, `[debug]`, `[post_processing]`, `[experimental]`).
 //!
 //! `RendererSettings` is the top-level aggregator; per-domain submodules own each section's structs
 //! and serde plumbing so each TOML table maps to a focused file.
@@ -10,6 +10,7 @@ mod display;
 mod experimental;
 mod post_processing;
 mod rendering;
+mod shadows;
 mod watchdog;
 
 pub use debug::{
@@ -31,6 +32,7 @@ pub use rendering::{
     GraphicsApiSetting, MsaaSampleCount, PresentationModeSetting, RenderingSettings,
     SceneColorFormat,
 };
+pub use shadows::ShadowSettings;
 pub use watchdog::{WatchdogAction, WatchdogSettings};
 
 /// Runtime settings for the renderer process: defaults, merged from file, and edited via the debug UI.
@@ -44,6 +46,8 @@ pub struct RendererSettings {
     pub display: DisplaySettings,
     /// Rendering options such as presentation mode and MSAA.
     pub rendering: RenderingSettings,
+    /// Realtime shadow controls.
+    pub shadows: ShadowSettings,
     /// Debug-only flags.
     pub debug: DebugSettings,
     /// Post-processing stack toggles and per-effect parameters.
@@ -70,6 +74,7 @@ impl Default for RendererSettings {
             config_version: current_config_version(),
             display: DisplaySettings::default(),
             rendering: RenderingSettings::default(),
+            shadows: ShadowSettings::default(),
             debug: DebugSettings::default(),
             post_processing: PostProcessingSettings::default(),
             experimental: ExperimentalSettings::default(),

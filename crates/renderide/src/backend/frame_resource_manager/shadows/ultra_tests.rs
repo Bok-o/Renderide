@@ -154,6 +154,14 @@ fn ultra_shadow_planning_caps_quality_resolution_by_light_type() {
     assert_eq!(plan.metadata[0].params[1], 1.0 / 4096.0);
     assert_eq!(plan.metadata[4].params[1], 1.0 / 2048.0);
     assert_eq!(plan.metadata[5].params[1], 1.0 / 1024.0);
+
+    let depth_bias = plan.metadata[0].light_params[3];
+    assert!(depth_bias > 0.0);
+    manager.apply_shadow_atlas_resolution(2048);
+    assert_eq!(
+        manager.shadow_frame_plan().metadata[0].light_params[3],
+        depth_bias * 2.0
+    );
 }
 
 #[test]

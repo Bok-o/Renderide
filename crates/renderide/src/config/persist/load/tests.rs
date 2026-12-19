@@ -56,6 +56,33 @@ fn document_config_version(document: &DocumentMut) -> &str {
 }
 
 #[test]
+fn shadow_settings_default_and_round_trip() {
+    let _guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
+    let mut settings = load_settings_from_toml_str("[display]\n").expect("legacy config");
+    assert!(settings.shadows.enabled);
+    assert_eq!(settings.shadows.directional_distance, 0);
+    assert_eq!(settings.shadows.max_local_lights, 32);
+
+    assert_eq!(settings.shadows.resolution_percent, 150);
+    let partial =
+        load_settings_from_toml_str("[shadows]\nmax_local_lights = 4\n").expect("existing shadows");
+    assert_eq!(partial.shadows.resolution_percent, 150);
+    assert_eq!(partial.shadows.max_local_lights, 4);
+
+    settings.shadows.resolution_percent = 100;
+    settings.shadows.enabled = false;
+    settings.shadows.directional_distance = 75;
+    settings.shadows.max_local_lights = 3;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("config.toml");
+    crate::config::save_renderer_settings(&path, &settings).expect("save");
+    let saved = std::fs::read_to_string(path).expect("read");
+    assert!(saved.contains("[shadows]"));
+    let loaded = load_settings_from_toml_str(&saved).expect("reload");
+    assert_eq!(loaded.shadows, settings.shadows);
+}
+
+#[test]
 fn apply_renderide_gpu_validation_env_overrides_flag() {
     let _guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
     let mut s = RendererSettings::from_defaults();

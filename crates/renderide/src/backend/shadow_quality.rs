@@ -1,13 +1,12 @@
 //! Host-owned realtime shadow quality state.
 
+use crate::config::ShadowSettings;
 use crate::shared::{LightType, QualityConfig, ShadowCascadeMode, ShadowResolutionMode};
 
 /// Default Froox/Renderite local-light shadow cap.
 const DEFAULT_PER_PIXEL_LIGHTS: u32 = 12;
 /// Default Froox/Renderite directional shadow distance.
 const DEFAULT_SHADOW_DISTANCE: f32 = 175.0;
-/// Maximum local shadowed lights Renderide assigns per view from host quality.
-const MAX_LOCAL_SHADOWED_LIGHTS: u32 = 32;
 /// Minimum sane finite shadow distance.
 const MIN_SHADOW_DISTANCE: f32 = 0.001;
 /// Maximum quality-derived directional shadow resolution.
@@ -26,6 +25,8 @@ pub(crate) struct HostShadowQuality {
     pub(crate) cascade_count: u32,
     /// Requested shadow tile edge in pixels.
     pub(crate) tile_resolution: u32,
+    /// Renderer scale applied after host quality caps, before GPU limits.
+    pub(crate) resolution_percent: u32,
     /// Maximum directional shadow distance.
     pub(crate) shadow_distance: f32,
 }
@@ -37,17 +38,34 @@ impl HostShadowQuality {
             per_pixel_lights: sanitize_per_pixel_lights(cfg.per_pixel_lights),
             cascade_count: cascade_count(cfg.shadow_cascades),
             tile_resolution: tile_resolution(cfg.shadow_resolution),
+            resolution_percent: 100,
             shadow_distance: sanitize_shadow_distance(cfg.shadow_distance),
         }
     }
 
+    /// Applies live renderer controls to a copy so resetting a control restores host quality.
+    pub(crate) fn with_settings(mut self, settings: ShadowSettings) -> Option<Self> {
+        if !settings.enabled {
+            return None;
+        }
+        self.resolution_percent = settings.resolution_percent.clamp(50, 200);
+        self.per_pixel_lights = self.per_pixel_lights.min(settings.max_local_lights);
+        if settings.directional_distance > 0 {
+            self.shadow_distance = settings
+                .directional_distance
+                .min(ShadowSettings::MAX_DISTANCE) as f32;
+        }
+        Some(self)
+    }
+
     /// Returns the quality-derived shadow tile edge for `light_type`.
     pub(crate) fn tile_resolution_for_light_type(self, light_type: LightType) -> u32 {
-        match light_type {
+        let base = match light_type {
             LightType::Directional => self.tile_resolution.min(MAX_DIRECTIONAL_SHADOW_RESOLUTION),
             LightType::Spot => self.tile_resolution.min(MAX_SPOT_SHADOW_RESOLUTION),
             LightType::Point => self.tile_resolution.min(MAX_POINT_SHADOW_RESOLUTION),
-        }
+        };
+        (base * self.resolution_percent / 100).min(MAX_DIRECTIONAL_SHADOW_RESOLUTION)
     }
 }
 
@@ -57,6 +75,7 @@ impl Default for HostShadowQuality {
             per_pixel_lights: DEFAULT_PER_PIXEL_LIGHTS,
             cascade_count: 4,
             tile_resolution: 2048,
+            resolution_percent: 100,
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
         }
     }
@@ -66,7 +85,7 @@ fn sanitize_per_pixel_lights(raw: i32) -> u32 {
     if raw <= 0 {
         return DEFAULT_PER_PIXEL_LIGHTS;
     }
-    (raw as u32).min(MAX_LOCAL_SHADOWED_LIGHTS)
+    (raw as u32).min(ShadowSettings::MAX_LOCAL_LIGHTS)
 }
 
 fn cascade_count(mode: ShadowCascadeMode) -> u32 {
@@ -99,6 +118,63 @@ mod tests {
     use crate::shared::{LightType, QualityConfig, ShadowCascadeMode, ShadowResolutionMode};
 
     use super::HostShadowQuality;
+
+    #[test]
+    fn default_resolution_scales_host_tiles_without_exceeding_ultra() {
+        let settings = super::ShadowSettings::default();
+        let quality = HostShadowQuality::default()
+            .with_settings(settings)
+            .expect("enabled");
+        assert_eq!(
+            quality.tile_resolution_for_light_type(LightType::Directional),
+            3072
+        );
+        assert_eq!(
+            quality.tile_resolution_for_light_type(LightType::Spot),
+            3072
+        );
+        assert_eq!(
+            quality.tile_resolution_for_light_type(LightType::Point),
+            1536
+        );
+        let ultra = HostShadowQuality::from_quality_config(&QualityConfig {
+            shadow_resolution: ShadowResolutionMode::Ultra,
+            ..Default::default()
+        })
+        .with_settings(settings)
+        .expect("enabled");
+        assert_eq!(
+            ultra.tile_resolution_for_light_type(LightType::Directional),
+            4096
+        );
+    }
+
+    #[test]
+    fn local_shadow_controls_preserve_host_defaults_and_limit_overrides() {
+        let host = HostShadowQuality {
+            shadow_distance: 42.5,
+            per_pixel_lights: 6,
+            ..HostShadowQuality::default()
+        };
+        let mut settings = super::ShadowSettings {
+            resolution_percent: 100,
+            ..Default::default()
+        };
+        assert_eq!(host.with_settings(settings), Some(host));
+        settings.enabled = false;
+        assert_eq!(host.with_settings(settings), None);
+        settings.enabled = true;
+        settings.directional_distance = 80;
+        settings.max_local_lights = 0;
+        let quality = host.with_settings(settings).expect("enabled");
+        assert_eq!(quality.shadow_distance, 80.0);
+        assert_eq!(quality.per_pixel_lights, 0);
+        settings.directional_distance = u32::MAX;
+        settings.max_local_lights = u32::MAX;
+        let quality = host.with_settings(settings).expect("enabled");
+        assert_eq!(quality.shadow_distance, 1000.0);
+        assert_eq!(quality.per_pixel_lights, 6);
+    }
 
     #[test]
     fn maps_host_shadow_quality() {

@@ -2,7 +2,7 @@
 
 use crate::config::{
     GraphicsApiSetting, MsaaSampleCount, PresentationModeSetting, RendererSettings,
-    SceneColorFormat,
+    SceneColorFormat, ShadowSettings,
 };
 
 use super::controls::drag_u32_slider_setting;
@@ -16,6 +16,8 @@ pub(super) fn rendering_section(ui: &imgui::Ui, g: &mut RendererSettings, dirty:
     rendering_presentation_section(ui, g, dirty);
     ui.separator();
     rendering_graph_section(ui, g, dirty);
+    ui.separator();
+    rendering_shadow_section(ui, &mut g.shadows, dirty);
     ui.separator();
     rendering_asset_section(ui, g, dirty);
     ui.unindent();
@@ -86,6 +88,45 @@ fn rendering_graph_section(ui: &imgui::Ui, g: &mut RendererSettings, dirty: &mut
             *dirty = true;
         }
     }
+    ui.unindent();
+}
+
+/// Edits realtime shadow settings used on the next frame.
+fn rendering_shadow_section(ui: &imgui::Ui, shadows: &mut ShadowSettings, dirty: &mut bool) {
+    ui.text("Shadows");
+    ui.indent();
+    *dirty |= ui.checkbox("Realtime shadows", &mut shadows.enabled);
+    // Discrete choices avoid resizing the atlas on each step of a drag.
+    ui.text(format!(
+        "Resolution ({}% of host)",
+        shadows.resolution_percent
+    ));
+    for percent in [50, 100, 125, 150, 200] {
+        if percent != 50 {
+            ui.same_line();
+        }
+        *dirty |= ui.radio_button(
+            format!("{percent}%"),
+            &mut shadows.resolution_percent,
+            percent,
+        );
+    }
+    *dirty |= drag_u32_slider_setting(
+        ui,
+        "Directional distance (m)",
+        &mut shadows.directional_distance,
+        0,
+        ShadowSettings::MAX_DISTANCE,
+    );
+    ui.text_disabled("Set distance to 0 to follow Resonite.");
+    *dirty |= drag_u32_slider_setting(
+        ui,
+        "Max local shadowed lights",
+        &mut shadows.max_local_lights,
+        0,
+        ShadowSettings::MAX_LOCAL_LIGHTS,
+    );
+    ui.text_disabled("Limits point and spot shadows per view within Resonite's budget.");
     ui.unindent();
 }
 
