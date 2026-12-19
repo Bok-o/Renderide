@@ -58,6 +58,10 @@ fn compose_pipelines() -> &'static SceneColorComposePipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    compose_pipelines().clear_bind_groups();
+}
+
 fn scene_color_compose_input(
     resources: SceneColorComposeGraphResources,
     post_processing: ViewPostProcessing,

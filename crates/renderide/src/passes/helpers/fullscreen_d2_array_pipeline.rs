@@ -69,6 +69,10 @@ pub(in crate::passes) struct FullscreenD2ArraySampledPipelineCache {
 }
 
 impl FullscreenD2ArraySampledPipelineCache {
+    pub(in crate::passes) fn clear_bind_groups(&self) {
+        self.bind_groups.clear();
+    }
+
     /// Builds an empty cache wired to `shaders` and labeled with `labels`.
     ///
     /// `max_cached_bind_groups` bounds the `(texture, multiview)` map so repeated transient-pool
@@ -202,6 +206,10 @@ macro_rules! define_fullscreen_d2_array_pipeline_cache {
         }
 
         impl $name {
+            $vis fn clear_bind_groups(&self) {
+                self.0.clear_bind_groups();
+            }
+
             /// Returns or builds a render pipeline for `output_format` and multiview stereo.
             $vis fn pipeline(
                 &self,

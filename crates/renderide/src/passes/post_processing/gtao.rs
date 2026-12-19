@@ -257,6 +257,10 @@ fn gtao_pipelines() -> &'static GtaoPipelines {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    gtao_pipelines().clear_bind_groups();
+}
+
 fn stereo_array_layer_count(multiview_stereo: bool) -> u32 {
     if multiview_stereo { 2 } else { 1 }
 }

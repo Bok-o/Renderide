@@ -162,6 +162,11 @@ impl Default for BloomPipelineCache {
 }
 
 impl BloomPipelineCache {
+    pub(super) fn clear_bind_groups(&self) {
+        self.group0_bind_groups.clear();
+        self.group1_bind_groups.clear();
+    }
+
     /// Linear clamp sampler shared across every bloom stage.
     pub(super) fn sampler(&self, device: &wgpu::Device) -> &wgpu::Sampler {
         self.sampler

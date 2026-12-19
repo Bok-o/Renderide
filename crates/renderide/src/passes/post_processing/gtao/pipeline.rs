@@ -757,3 +757,11 @@ pub(super) struct GtaoPipelines {
     pub(super) apply: GtaoApplyPipelineCache,
     pub(super) params: GtaoParamsBuffers,
 }
+
+impl GtaoPipelines {
+    pub(super) fn clear_bind_groups(&self) {
+        self.main.bind_groups.clear();
+        self.denoise.bind_groups.clear();
+        self.apply.bind_groups.clear();
+    }
+}

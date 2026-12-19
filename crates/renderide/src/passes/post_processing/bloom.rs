@@ -168,6 +168,10 @@ fn bloom_pipelines() -> &'static BloomPipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    bloom_pipelines().clear_bind_groups();
+}
+
 /// Bloom pyramid mip count: `max(2, log2(max_mip_dim)) - 1`.
 /// Returns at least 1 so the first downsample always has somewhere to write.
 fn bloom_mip_count(max_mip_dim: u32) -> u32 {

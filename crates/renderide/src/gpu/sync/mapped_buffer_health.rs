@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub(crate) struct GpuMappedBufferHealth {
     generation: AtomicU64,
+    oom_generation: AtomicU64,
 }
 
 impl GpuMappedBufferHealth {
@@ -34,6 +35,16 @@ impl GpuMappedBufferHealth {
             );
         }
         generation
+    }
+
+    /// OOM can also leave unmapped textures and their dependent bind groups invalid.
+    pub(crate) fn mark_out_of_memory(&self) {
+        self.mark_invalid("wgpu out of memory");
+        self.oom_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn oom_generation(&self) -> u64 {
+        self.oom_generation.load(Ordering::Acquire)
     }
 
     /// Current invalidation generation.

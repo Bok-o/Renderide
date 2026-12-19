@@ -138,6 +138,7 @@ struct Entry<P: PoolKind> {
 #[derive(Debug, PartialEq, Eq)]
 enum SlotState {
     Leased,
+    DiscardOnRelease,
     Free,
     Vacant,
 }
@@ -206,11 +207,30 @@ impl<P: PoolKind> Pool<P> {
 
     /// Returns `id` to the matching-key free list.
     fn release(&mut self, id: usize) {
-        if let Some(entry) = self.entries.get_mut(id)
-            && entry.state == SlotState::Leased
-        {
-            entry.state = SlotState::Free;
-            self.free.entry(entry.key).or_default().push(id);
+        let Some(entry) = self.entries.get_mut(id) else {
+            return;
+        };
+        match entry.state {
+            SlotState::Leased => {
+                entry.state = SlotState::Free;
+                self.free.entry(entry.key).or_default().push(id);
+            }
+            SlotState::DiscardOnRelease => {
+                entry.state = SlotState::Free;
+                self.retire(id);
+            }
+            SlotState::Free | SlotState::Vacant => {}
+        }
+    }
+
+    fn invalidate_after_oom(&mut self) {
+        self.free.clear();
+        for id in 0..self.entries.len() {
+            if self.entries[id].state == SlotState::Leased {
+                self.entries[id].state = SlotState::DiscardOnRelease;
+            } else {
+                self.retire(id);
+            }
         }
     }
 
@@ -223,10 +243,10 @@ impl<P: PoolKind> Pool<P> {
     }
 
     /// Retires only returned slots. Prune the free lists after the eviction batch.
-    fn retire(&mut self, id: usize, clear_value: impl FnOnce(&mut P::Value)) {
+    fn retire(&mut self, id: usize) {
         let entry = &mut self.entries[id];
         if entry.state == SlotState::Free {
-            clear_value(&mut entry.value);
+            P::clear(&mut entry.value);
             entry.state = SlotState::Vacant;
             self.vacant.push(id);
             self.counters.note_eviction();
@@ -267,6 +287,12 @@ impl TransientPool {
     /// Creates an empty pool.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Never recycle a possibly invalid allocation, even if its submit is still pending.
+    pub(crate) fn invalidate_after_oom(&mut self) {
+        self.textures.invalidate_after_oom();
+        self.buffers.invalidate_after_oom();
     }
 
     /// Marks a new frame/generation.
@@ -369,7 +395,7 @@ impl TransientPool {
         for id in 0..self.buffers.entries.len() {
             let entry = &self.buffers.entries[id];
             if self.lru_gen.saturating_sub(entry.last_used_generation) > max_age {
-                self.buffers.retire(id, BufferSlotValue::clear);
+                self.buffers.retire(id);
             }
         }
         self.buffers.prune_free_lists();
@@ -390,7 +416,7 @@ impl TransientPool {
                         .requested_extents
                         .contains(&texture_key_dims(entry.key)))
             {
-                self.textures.retire(id, TextureSlotValue::clear);
+                self.textures.retire(id);
                 continue;
             }
             let bytes = entry.value.estimated_bytes;
@@ -405,7 +431,7 @@ impl TransientPool {
                 if bytes <= remaining {
                     remaining -= bytes;
                 } else {
-                    self.textures.retire(id, TextureSlotValue::clear);
+                    self.textures.retire(id);
                 }
             }
         }
@@ -418,7 +444,7 @@ impl TransientPool {
         for id in 0..self.textures.entries.len() {
             let entry = &self.textures.entries[id];
             if entry.state == SlotState::Free && pred(&entry.key) {
-                self.textures.retire(id, TextureSlotValue::clear);
+                self.textures.retire(id);
             }
         }
         self.textures.prune_free_lists();

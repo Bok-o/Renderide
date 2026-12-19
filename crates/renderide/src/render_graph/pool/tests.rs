@@ -401,3 +401,25 @@ fn texture_validation_rejects_unsupported_sample_count() {
         Err(TransientPoolError::TextureUnsupportedSampleCount { .. })
     ));
 }
+
+#[test]
+fn oom_discards_free_slots_and_retires_pending_slots_only_on_release() {
+    let mut pool = TransientPool::new();
+    let key = tex_key(wgpu::TextureUsages::RENDER_ATTACHMENT, 32, 32);
+    let pending = pool.acquire_texture(key);
+    let free = pool.acquire_texture(key);
+    let buffer = pool.acquire_buffer(buf_key(wgpu::BufferUsages::STORAGE));
+    pool.release_texture(free);
+    pool.invalidate_after_oom();
+    pool.invalidate_after_oom();
+    assert_eq!(pool.textures.entries[free].state, SlotState::Vacant);
+    assert_eq!(pool.acquire_texture(key), free);
+    assert_ne!(pool.textures.entries[pending].value.estimated_bytes, 0);
+    pool.release_texture(pending);
+    pool.release_buffer(buffer);
+    assert_eq!(pool.textures.entries[pending].state, SlotState::Vacant);
+    assert_eq!(pool.textures.entries[pending].value.estimated_bytes, 0);
+    assert_eq!(pool.buffers.entries[buffer].state, SlotState::Vacant);
+    pool.release_texture(free);
+    assert_eq!(pool.acquire_texture(key), free);
+}

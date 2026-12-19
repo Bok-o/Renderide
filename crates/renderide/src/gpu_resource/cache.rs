@@ -79,7 +79,6 @@ where
         value
     }
 
-    #[cfg(test)]
     fn clear(&self) {
         self.entries.lock().clear();
     }
@@ -113,6 +112,11 @@ where
         Self {
             inner: GpuCache::with_max_entries(max_entries),
         }
+    }
+
+    /// Release cached groups and the resources owned by their keys.
+    pub(crate) fn clear(&self) {
+        self.inner.clear();
     }
 
     /// Returns a cached bind group or builds one outside the map lock.

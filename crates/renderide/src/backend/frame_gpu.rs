@@ -443,6 +443,13 @@ impl FrameGpuResources {
         }
     }
 
+    /// Replace the shared fallback snapshots too, including inactive layout variants.
+    pub(super) fn reset_scene_snapshots(&mut self, device: &wgpu::Device) {
+        let depth = crate::gpu::main_forward_depth_stencil_format(device.features());
+        self.scene_snapshots = SceneSnapshotSet::new(device, depth, DEFAULT_SCENE_COLOR_FORMAT);
+        self.rebuild_bind_group(device);
+    }
+
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
         let Some(refs) = self.cluster_cache.current_refs() else {
             logger::warn!("FrameGpu: cluster buffers missing; skipping bind group rebuild");

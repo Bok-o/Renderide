@@ -92,6 +92,11 @@ impl Default for MsaaResolveHdrPipelineCache {
 }
 
 impl MsaaResolveHdrPipelineCache {
+    pub(super) fn clear_bind_groups(&self) {
+        self.bind_groups_mono.clear();
+        self.bind_groups_multiview.clear();
+    }
+
     /// Returns the per-frame `ResolveParams` UBO, lazily creating it on first call.
     pub(super) fn params_ubo(&self, device: &wgpu::Device) -> &wgpu::Buffer {
         self.params_ubo.get_or_create(|| {

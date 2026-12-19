@@ -308,6 +308,10 @@ fn auto_exposure_pipelines() -> &'static AutoExposurePipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    auto_exposure_pipelines().clear_bind_groups();
+}
+
 fn auto_exposure_layer_count(texture_layers: u32, multiview_stereo: bool) -> u32 {
     if multiview_stereo {
         texture_layers.clamp(1, 2)

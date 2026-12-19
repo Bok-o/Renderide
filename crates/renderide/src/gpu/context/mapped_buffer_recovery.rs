@@ -18,6 +18,8 @@ pub(crate) struct MappedBufferRecoveryFrame {
     pub(crate) generation: u64,
     /// Whether a new invalidation generation was observed at this frame boundary.
     pub(crate) invalidated: bool,
+    /// Latest unhandled OOM, coalescing multiple failed allocations in one tick.
+    pub(crate) oom_generation: Option<u64>,
     /// Whether this frame must avoid CPU-mapped staging/readback buffers.
     pub(crate) avoid_mapped_buffers: bool,
 }
@@ -29,6 +31,7 @@ pub(crate) struct GpuMappedBufferRecovery {
     health: Arc<GpuMappedBufferHealth>,
     /// Last mapped-buffer invalidation generation handled by frame setup.
     seen_generation: u64,
+    seen_oom_generation: u64,
     /// Number of upcoming frames that must avoid CPU-mapped staging/readback buffers.
     frames_remaining: u8,
     /// Whether the current frame must avoid CPU-mapped staging/readback buffers.
@@ -41,6 +44,7 @@ impl GpuMappedBufferRecovery {
         Self {
             health,
             seen_generation: 0,
+            seen_oom_generation: 0,
             frames_remaining: 0,
             avoid_this_frame: false,
         }
@@ -58,6 +62,9 @@ impl GpuMappedBufferRecovery {
 
     /// Begins mapped-buffer recovery bookkeeping for a render frame.
     pub(crate) fn begin_mapped_buffer_recovery_frame(&mut self) -> MappedBufferRecoveryFrame {
+        let oom = self.health.oom_generation();
+        let oom_generation = (oom != self.seen_oom_generation).then_some(oom);
+        self.seen_oom_generation = oom;
         let generation = self.health.generation();
         let invalidated = self.observe_generation(generation);
 
@@ -68,6 +75,7 @@ impl GpuMappedBufferRecovery {
 
         MappedBufferRecoveryFrame {
             generation,
+            oom_generation,
             invalidated,
             avoid_mapped_buffers: self.avoid_this_frame,
         }
@@ -100,5 +108,36 @@ impl GpuMappedBufferRecovery {
         self.seen_generation = generation;
         self.frames_remaining = MAPPED_BUFFER_RECOVERY_FRAMES;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oom_recovery_is_independent_and_coalesced_at_frame_start() {
+        let health = Arc::new(GpuMappedBufferHealth::new());
+        let mut recovery = GpuMappedBufferRecovery::new(Arc::clone(&health));
+        health.mark_invalid("surface");
+        assert_eq!(
+            recovery.begin_mapped_buffer_recovery_frame().oom_generation,
+            None
+        );
+        health.mark_out_of_memory();
+        health.mark_out_of_memory();
+        assert!(recovery.observe_mapped_buffer_invalidation_during_frame());
+        assert_eq!(
+            recovery.begin_mapped_buffer_recovery_frame().oom_generation,
+            Some(2)
+        );
+        assert_eq!(
+            recovery.begin_mapped_buffer_recovery_frame().oom_generation,
+            None
+        );
+        health.mark_out_of_memory();
+        let retry = recovery.begin_mapped_buffer_recovery_frame();
+        assert_eq!(retry.oom_generation, Some(3));
+        assert!(retry.invalidated);
     }
 }

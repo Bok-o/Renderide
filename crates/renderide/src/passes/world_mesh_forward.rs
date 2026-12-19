@@ -953,6 +953,11 @@ impl EncoderPass for WorldMeshForwardDepthResolvePass {
     }
 }
 
+/// Release transient texture references without discarding compiled pipelines.
+pub(super) fn clear_texture_bind_groups() {
+    color_resolve::clear_texture_bind_groups();
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

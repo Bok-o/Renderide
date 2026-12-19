@@ -582,3 +582,32 @@ fn prepare_lights_for_views_can_disable_shadow_metadata_per_view() {
     assert_eq!(off[0].shadow_bias, 0.0);
     assert_eq!(off[0].shadow_normal_bias, 0.0);
 }
+
+#[test]
+fn oom_recreates_same_layout_snapshots_and_both_frame_groups() {
+    let (device, queue) = wgpu::Device::noop(&Default::default());
+    let limits = crate::gpu::GpuLimits::synthetic_for_tests(
+        device.limits(),
+        device.features(),
+        Default::default(),
+    );
+    let mut mgr = FrameResourceManager::new();
+    mgr.attach(&device, &queue, std::sync::Arc::new(limits))
+        .unwrap();
+    let layout = pre_record_layout(32, 32, false, true, true);
+    let view = mgr
+        .per_view_frame_or_create(ViewId::Main, &device, layout)
+        .unwrap();
+    let old_depth = view.scene_snapshots.views().scene_depth_2d.clone();
+    let old_default = view.frame_bind_group.clone();
+    let old_named = view.named_scene_color_frame_bind_group.clone();
+
+    mgr.invalidate_after_oom(&device);
+    assert!(mgr.per_view_frame(ViewId::Main).is_none());
+    let view = mgr
+        .per_view_frame_or_create(ViewId::Main, &device, layout)
+        .unwrap();
+    assert_ne!(&old_depth, view.scene_snapshots.views().scene_depth_2d);
+    assert_ne!(old_default, view.frame_bind_group);
+    assert_ne!(old_named, view.named_scene_color_frame_bind_group);
+}

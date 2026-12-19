@@ -21,6 +21,8 @@ pub trait PoolKind: 'static {
     type Key: Eq + Hash + Copy + std::fmt::Debug;
     /// Cached value held by each pool entry; typically a tuple of GPU handles.
     type Value: std::fmt::Debug + Default;
+    /// Discard GPU handles while preserving slot generation bookkeeping.
+    fn clear(value: &mut Self::Value);
 }
 
 /// Per-texture-slot value: the GPU texture and its default full-resource view, when attached.
@@ -149,6 +151,9 @@ pub(super) struct TextureKind;
 impl PoolKind for TextureKind {
     type Key = TextureKey;
     type Value = TextureSlotValue;
+    fn clear(value: &mut Self::Value) {
+        value.clear();
+    }
 }
 
 /// Marker type for buffer pools.
@@ -158,6 +163,9 @@ pub(super) struct BufferKind;
 impl PoolKind for BufferKind {
     type Key = BufferKey;
     type Value = BufferSlotValue;
+    fn clear(value: &mut Self::Value) {
+        value.clear();
+    }
 }
 
 /// Resolves the (width, height, layers) triple for `key.extent`. Backbuffer-relative extents

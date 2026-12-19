@@ -76,7 +76,7 @@ pub(crate) fn install_uncaptured_error_handler(
     device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| match err {
         wgpu::Error::OutOfMemory { source } => {
             logger::error!("wgpu out-of-memory error: {source}");
-            mapped_buffer_health.mark_invalid("wgpu out of memory");
+            mapped_buffer_health.mark_out_of_memory();
         }
         wgpu::Error::Validation {
             description,

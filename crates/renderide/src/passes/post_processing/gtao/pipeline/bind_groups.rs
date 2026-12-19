@@ -42,6 +42,10 @@ impl<K: BindGroupKey> Default for BindGroups<K> {
 }
 
 impl<K: BindGroupKey> BindGroups<K> {
+    pub(super) fn clear(&self) {
+        self.entries.lock().clear();
+    }
+
     pub(super) fn get_or_create(
         &self,
         key: K,

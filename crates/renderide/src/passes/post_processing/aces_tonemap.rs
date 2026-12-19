@@ -60,6 +60,10 @@ fn aces_tonemap_pipelines() -> &'static AcesTonemapPipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    aces_tonemap_pipelines().clear_bind_groups();
+}
+
 impl RasterPass for AcesTonemapPass {
     fn name(&self) -> &str {
         "AcesTonemap"

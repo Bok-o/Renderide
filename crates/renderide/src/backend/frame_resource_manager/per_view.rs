@@ -85,6 +85,15 @@ impl FrameGlobalResourceVersions {
 }
 
 impl FrameResourceManager {
+    /// Both frame groups and all snapshot layouts belong to the view entry. Dropping it
+    /// forces fresh allocations on first use even if the layout and versions are unchanged.
+    pub(crate) fn invalidate_after_oom(&mut self, device: &wgpu::Device) {
+        self.per_view_frame = Default::default();
+        if let Some(frame) = &mut self.frame_gpu {
+            frame.reset_scene_snapshots(device);
+        }
+    }
+
     /// Clears per-tick frame-resource flags. Call once per winit frame from
     /// [`crate::runtime::RendererRuntime::tick_frame_wall_clock_begin`].
     ///

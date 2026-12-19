@@ -173,6 +173,11 @@ impl Default for AutoExposurePipelineCache {
 }
 
 impl AutoExposurePipelineCache {
+    pub(super) fn clear_bind_groups(&self) {
+        self.compute_bind_groups.clear();
+        self.apply_bind_groups.clear();
+    }
+
     fn compute_bind_group_layout(&self, device: &wgpu::Device) -> &wgpu::BindGroupLayout {
         self.compute_bind_group_layout.get_or_create(|| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

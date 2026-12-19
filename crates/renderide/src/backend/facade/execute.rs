@@ -13,6 +13,16 @@ use crate::scene::SceneCoordinator;
 use super::RenderBackend;
 
 impl RenderBackend {
+    /// Drop cache references only. Queued submits retain their own resources.
+    pub(crate) fn recover_from_oom(&mut self, device: &wgpu::Device, generation: u64) {
+        logger::warn!(
+            "GPU OOM recovery: generation={generation} resetting scene snapshots, frame and pass bind groups, and transient resources"
+        );
+        crate::passes::clear_texture_bind_groups();
+        self.transient_pool_mut().invalidate_after_oom();
+        self.frame_resources_mut().invalidate_after_oom(device);
+    }
+
     /// Clears mapped-buffer owners after wgpu reports that mapped staging/readback buffers are invalid.
     pub(crate) fn reset_mapped_buffer_recovery_state(&mut self, generation: u64, source: &str) {
         logger::warn!(
@@ -46,6 +56,9 @@ impl RenderBackend {
         profiling::scope!("backend::execute_multi_view_frame");
         if !skip_hi_z_begin_readback {
             let mapped_buffer_recovery = gpu.begin_mapped_buffer_recovery_frame();
+            if let Some(generation) = mapped_buffer_recovery.oom_generation {
+                self.recover_from_oom(gpu.device(), generation);
+            }
             if mapped_buffer_recovery.invalidated {
                 self.reset_mapped_buffer_recovery_state(
                     mapped_buffer_recovery.generation,

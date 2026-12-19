@@ -37,3 +37,12 @@ pub(crate) fn view_post_processing_enabled(
 ) -> bool {
     view.post_processing.is_enabled()
 }
+
+/// Release transient texture references without discarding compiled pipelines.
+pub(super) fn clear_texture_bind_groups() {
+    aces_tonemap::clear_texture_bind_groups();
+    agx_tonemap::clear_texture_bind_groups();
+    auto_exposure::clear_texture_bind_groups();
+    bloom::clear_texture_bind_groups();
+    gtao::clear_texture_bind_groups();
+}

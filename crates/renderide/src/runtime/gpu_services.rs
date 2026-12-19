@@ -62,6 +62,9 @@ impl RendererRuntime {
     pub fn drain_hi_z_readback(&mut self, gpu: &mut GpuContext) {
         profiling::scope!("tick::drain_hi_z_readback");
         let mapped_buffer_recovery = gpu.begin_mapped_buffer_recovery_frame();
+        if let Some(generation) = mapped_buffer_recovery.oom_generation {
+            self.backend.recover_from_oom(gpu.device(), generation);
+        }
         if mapped_buffer_recovery.invalidated {
             self.backend.reset_mapped_buffer_recovery_state(
                 mapped_buffer_recovery.generation,

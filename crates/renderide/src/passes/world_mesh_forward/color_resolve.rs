@@ -65,6 +65,10 @@ fn pipeline_cache() -> &'static MsaaResolveHdrPipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    pipeline_cache().clear_bind_groups();
+}
+
 /// Encodes an HDR-aware MSAA color resolve into `scene_color_hdr` using a caller-owned encoder.
 pub(in crate::passes::world_mesh_forward) fn encode_world_mesh_forward_msaa_color_resolve(
     ctx: WorldMeshForwardColorResolveEncodeContext<'_, '_, '_, '_>,

@@ -59,6 +59,10 @@ fn agx_tonemap_pipelines() -> &'static AgxTonemapPipelineCache {
     &CACHE
 }
 
+pub(super) fn clear_texture_bind_groups() {
+    agx_tonemap_pipelines().clear_bind_groups();
+}
+
 impl RasterPass for AgxTonemapPass {
     fn name(&self) -> &str {
         "AgxTonemap"

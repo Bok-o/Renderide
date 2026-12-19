@@ -39,3 +39,10 @@ pub(crate) use world_mesh_forward::{
     depth_prepass_pipeline_key_for_draw, draw_shadow_depth_subset, normal_pipeline_key_for_draw,
     pre_warm_depth_prepass_pipeline, pre_warm_normal_pipeline, prepare_world_mesh_forward_frame,
 };
+
+/// Release transient texture references without discarding compiled pipelines.
+pub(crate) fn clear_texture_bind_groups() {
+    scene_color_compose::clear_texture_bind_groups();
+    post_processing::clear_texture_bind_groups();
+    world_mesh_forward::clear_texture_bind_groups();
+}
