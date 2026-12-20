@@ -86,7 +86,11 @@ impl PendingPng {
             }
         }
         let tight = {
-            let view = self.buffer.slice(..).get_mapped_range();
+            let view = self
+                .buffer
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|err| HeadlessReadbackError::Map(err.to_string()))?;
             copy_padded_rows_to_tight(&view, &self.layout)
         };
         self.buffer.unmap();

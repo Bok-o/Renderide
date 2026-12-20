@@ -22,14 +22,14 @@
 //! `VkQueue`. Renderide binds OpenXR to the same Vulkan queue that backs [`wgpu::Queue`], so the
 //! gate is also held around `xrBeginFrame`, `xrAcquireSwapchainImage`,
 //! `xrReleaseSwapchainImage`, and `xrEndFrame`. Vulkan surface presentation also reaches the
-//! queue via `vkQueuePresentKHR`, so [`wgpu::SurfaceTexture::present`] is serialized through the
+//! queue via `vkQueuePresentKHR`, so [`wgpu::Queue::present`] is serialized through the
 //! same gate.
 //!
 //! # Scope
 //!
 //! The gate is held around `Queue::write_texture` call sites in the asset texture upload
 //! path, decoded video texture callbacks, the driver thread's `Queue::submit`,
-//! `SurfaceTexture::present`, and the narrow OpenXR calls listed above. Long waits such as `xrWaitFrame`,
+//! `Queue::present`, and the narrow OpenXR calls listed above. Long waits such as `xrWaitFrame`,
 //! `xrWaitSwapchainImage`, view location, and input sync stay outside the gate so
 //! compositor stalls do not block unrelated GPU submissions.
 

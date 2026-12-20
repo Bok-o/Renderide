@@ -1,7 +1,7 @@
 //! Driver thread loop: drains [`super::ring::BoundedRing`] and runs one GPU frame per message.
 //!
 //! The loop is the only place in the renderer that calls [`wgpu::Queue::submit`] or
-//! [`wgpu::SurfaceTexture::present`] for the main render-graph path. Errors are captured
+//! [`wgpu::Queue::present`] for the main render-graph path. Errors are captured
 //! into [`super::DriverErrorState`] and surfaced to the main thread at the next
 //! [`super::DriverThread::take_pending_error`] call.
 
@@ -258,7 +258,7 @@ fn present_surface_if_present(
             let _gate = ctx.gpu_queue_access_gate.lock();
             {
                 profiling::scope!("driver::present::surface_present");
-                // `SurfaceTexture::present` is infallible in the current wgpu API; if that
+                // `Queue::present` is infallible in the current wgpu API; if that
                 // changes, route the error into `errors` with `DriverErrorKind::Present`.
                 #[cfg(target_os = "linux")]
                 let start = std::time::Instant::now();
@@ -267,10 +267,12 @@ fn present_surface_if_present(
                         .surface_counters
                         .record_linux_extent(tex.texture.width(), tex.texture.height());
                 }
-                tex.present();
+                ctx.queue.present(tex);
                 #[cfg(target_os = "linux")]
                 {
                     let wait = start.elapsed();
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| logger::info!("First wgpu 30 Queue::present completed in {wait:?} (surface color space Auto)"));
                     if wait >= std::time::Duration::from_millis(100) {
                         static SLOW: std::sync::Once = std::sync::Once::new();
                         SLOW.call_once(|| logger::warn!("Slow surface present: {wait:?}"));

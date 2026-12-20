@@ -90,7 +90,7 @@ impl VrMirrorBlitResources {
         );
 
         // Hand the surface texture to the driver thread along with the command buffer so the
-        // real `Queue::submit` runs **before** `SurfaceTexture::present`. Calling `present()` on
+        // real `Queue::submit` runs **before** `Queue::present`. Calling `present()` on
         // the main thread immediately after `submit_tracked_frame_commands` (which only enqueues
         // on the driver) destroys the surface texture, after which the driver's deferred
         // `Queue::submit` rejects the command buffer with: "Texture with '<Surface Texture>'

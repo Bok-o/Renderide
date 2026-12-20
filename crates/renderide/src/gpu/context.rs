@@ -46,7 +46,7 @@ pub use submission::FrameSubmitKind;
 /// GPU stack for presentation and future render passes.
 pub struct GpuContext {
     /// Submission, frame timing, and GPU profiling state. All main-frame `Queue::submit` and
-    /// `SurfaceTexture::present` calls flow through this bundle; the main tick only records
+    /// `Queue::present` calls flow through this bundle; the main tick only records
     /// command buffers and hands a [`super::driver_thread::SubmitBatch`] to the driver.
     ///
     /// Declared **first** so it drops before `queue`, `surface`, and `device`. On drop the
@@ -222,7 +222,7 @@ impl GpuContext {
     ///
     /// wgpu's Vulkan backend validates that every swapchain semaphore has been released when
     /// `Surface::drop` unconfigures the swapchain. If the device is already lost,
-    /// `SurfaceTexture::present` can fail before wgpu clears the acquired texture record, leaving
+    /// `Queue::present` can fail before wgpu clears the acquired texture record, leaving
     /// the surface impossible to tear down cleanly inside wgpu. The process is exiting on this
     /// path, so leaking the surface is preferable to a secondary panic that hides the device loss.
     pub(crate) fn abandon_surface_after_gpu_failure(&mut self) {

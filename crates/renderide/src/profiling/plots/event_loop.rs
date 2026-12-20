@@ -64,7 +64,7 @@ pub fn plot_driver_submit_backlog(count: u64) {
 /// presented.
 ///
 /// A non-zero value means the next surface acquire must wait for the driver thread to call
-/// [`wgpu::SurfaceTexture::present`] before wgpu will allow another
+/// [`wgpu::Queue::present`] before wgpu will allow another
 /// [`wgpu::SurfaceTexture`] to be acquired. This is the visible-frame backpressure signal for
 /// the offscreen desktop path, where the final blit owns the only surface texture.
 pub fn plot_surface_in_flight_count(count: u64) {

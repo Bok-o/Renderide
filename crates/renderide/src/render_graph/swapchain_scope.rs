@@ -3,7 +3,7 @@
 //! ## Safety contract
 //!
 //! wgpu's Vulkan backend ties a per-frame acquire semaphore to the [`wgpu::SurfaceTexture`].
-//! The texture **must** be presented -- via [`wgpu::SurfaceTexture::present`] -- regardless of
+//! The texture **must** be presented -- via [`wgpu::Queue::present`] -- regardless of
 //! whether the frame completes successfully, returns an error, or panics, so the semaphore and
 //! image return to the swapchain pool. Failing to present causes a secondary panic
 //! (`SwapchainAcquireSemaphore` still in use) that masks the original failure.

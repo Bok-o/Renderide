@@ -19,7 +19,7 @@ pub enum DriverErrorKind {
     #[cfg(test)]
     #[error("submit failed: {0}")]
     Submit(String),
-    /// `SurfaceTexture::present` reported an error (reserved for future wgpu versions).
+    /// `Queue::present` reported an error (reserved for future wgpu versions).
     #[cfg(test)]
     #[error("present failed: {0}")]
     Present(String),

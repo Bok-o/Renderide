@@ -264,12 +264,13 @@ fn validate_group_against_limits(
 
 /// Validates a built vertex layout against device caps. Counts every attribute across all buffers.
 pub fn validate_vertex_layout_against_limits(
-    buffers: &[wgpu::VertexBufferLayout<'_>],
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     limits: &crate::gpu::GpuLimits,
 ) -> Result<(), ReflectError> {
     let buffer_count = buffers.len() as u32;
     let attribute_count: u32 = buffers
         .iter()
+        .flatten()
         .map(|b| b.attributes.len() as u32)
         .sum::<u32>();
     let max_buffers = limits.max_vertex_buffers();

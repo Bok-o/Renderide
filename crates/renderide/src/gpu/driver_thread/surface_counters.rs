@@ -1,7 +1,7 @@
 //! Producer/consumer counters for surface-texture pipelining.
 //!
 //! The renderer relies on wgpu's invariant that only one [`wgpu::SurfaceTexture`] may be
-//! outstanding at a time: the previous frame's [`wgpu::SurfaceTexture::present`] must run
+//! outstanding at a time: the previous frame's [`wgpu::Queue::present`] must run
 //! before the next [`wgpu::Surface::get_current_texture`]. Phase 2 moved `present()` to
 //! the driver thread, so the main thread needs a fine-grained wait -- not a full FIFO flush --
 //! to block only on the specific event "previous surface texture has been presented".
@@ -26,7 +26,7 @@ pub(super) enum PresentWaitError {
 /// `frames_submitted` is incremented by [`SurfaceCounters::note_submitted`] on the main
 /// thread when a surface-carrying batch is pushed to the driver ring.
 /// `frames_presented` is incremented by [`SurfaceCounters::note_presented`] on the driver
-/// thread after [`wgpu::SurfaceTexture::present`] returns.
+/// thread after [`wgpu::Queue::present`] returns.
 ///
 /// The gap `frames_submitted - frames_presented` equals the number of surface-carrying
 /// batches currently in-flight on the driver (queued or being processed).

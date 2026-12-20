@@ -149,6 +149,7 @@ fn window_config(
     .or_else(|| caps.alpha_modes.first().copied())
     .ok_or(GpuError::SurfaceUnsupported)?;
     Ok(wgpu::SurfaceConfiguration {
+        color_space: wgpu::SurfaceColorSpace::Auto,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
         width,
@@ -495,6 +496,7 @@ mod tests {
             .expect("compatible surface")
         };
         let changed = config_for(&caps);
+        assert_eq!(changed.color_space, wgpu::SurfaceColorSpace::Auto);
         assert_eq!(changed.format, TextureFormat::Rgba8Unorm);
         assert_eq!(changed.present_mode, PresentMode::Mailbox);
         assert_eq!(changed.alpha_mode, CompositeAlphaMode::Inherit);

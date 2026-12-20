@@ -136,7 +136,9 @@ fn drain_primary_slot(state: &mut HiZGpuState, slot: usize, shape: ScratchShape)
             let Some(pending) = state.readback.take_primary_pending(slot) else {
                 return;
             };
-            let raw = read_mapped_buffer(pending.buffer());
+            let Some(raw) = read_mapped_buffer(pending.buffer()) else {
+                return;
+            };
             apply_primary_bytes(state, slot, shape, raw);
         }
         Ok(Err(_)) => {
@@ -177,7 +179,9 @@ fn drain_secondary_slot(state: &mut HiZGpuState, slot: usize) {
             let Some(pending) = state.readback.take_secondary_pending(slot) else {
                 return;
             };
-            let raw = read_mapped_buffer(pending.buffer());
+            let Some(raw) = read_mapped_buffer(pending.buffer()) else {
+                return;
+            };
             state.stereo_stash.set_right(slot, raw);
         }
         Ok(Err(_)) => {
@@ -210,9 +214,13 @@ fn combine_paired_stereo(state: &mut HiZGpuState, shape: ScratchShape) {
 }
 
 /// Reads and unmaps a completed staging buffer into CPU-owned bytes.
-fn read_mapped_buffer(buf: &wgpu::Buffer) -> Vec<u8> {
+fn read_mapped_buffer(buf: &wgpu::Buffer) -> Option<Vec<u8>> {
     profiling::scope!("hi_z::read_mapped_buffer");
-    let range = buf.slice(..).get_mapped_range().to_vec();
+    let range = buf
+        .slice(..)
+        .get_mapped_range()
+        .ok()
+        .map(|view| view.to_vec());
     buf.unmap();
     range
 }

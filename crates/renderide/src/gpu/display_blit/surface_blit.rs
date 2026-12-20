@@ -155,7 +155,7 @@ impl DisplayBlitResources {
         }
 
         // Hand the surface texture to the driver thread alongside the command buffer so the real
-        // `Queue::submit` runs **before** `SurfaceTexture::present`. Same constraint as the VR
+        // `Queue::submit` runs **before** `Queue::present`. Same constraint as the VR
         // mirror blit path -- presenting before submit destroys the texture and drops our work.
         let command_buffer = {
             profiling::scope!("CommandEncoder::finish::display_blit_surface");

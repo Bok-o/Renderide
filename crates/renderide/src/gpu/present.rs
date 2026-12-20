@@ -32,7 +32,7 @@ pub enum SurfaceFrameOutcome {
     Skip,
     /// Validation error: swapchain was reconfigured; skip this frame.
     Reconfigured,
-    /// Ready to record; caller must submit and [`wgpu::SurfaceTexture::present`].
+    /// Ready to record; caller must submit and [`wgpu::Queue::present`].
     Acquired(wgpu::SurfaceTexture),
 }
 
@@ -423,7 +423,7 @@ where
         prof.resolve_queries(&mut encoder);
     }
     // Hand submit + present to the driver thread so `Queue::submit` runs before
-    // `SurfaceTexture::present`. Calling `present()` on the main thread immediately after
+    // `Queue::present`. Calling `present()` on the main thread immediately after
     // `submit_tracked_frame_commands` (which only enqueues on the driver) destroys the surface
     // texture, which makes the driver's deferred `Queue::submit` reject the command buffer:
     // "Texture with '<Surface Texture>' label has been destroyed".

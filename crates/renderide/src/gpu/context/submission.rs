@@ -1,6 +1,6 @@
 //! Submission facade methods on [`GpuContext`].
 //!
-//! All `Queue::submit` and `SurfaceTexture::present` calls flow through the dedicated
+//! All `Queue::submit` and `Queue::present` calls flow through the dedicated
 //! [`crate::gpu::driver_thread::DriverThread`]; these methods build
 //! [`crate::gpu::driver_thread::SubmitBatch`] instances and hand them off. Primary render submits
 //! attach frame-timing state here so the driver thread can update CPU/GPU intervals asynchronously.
@@ -72,7 +72,7 @@ impl GpuContext {
     /// Hands a command-buffer batch off to the driver thread for submit + optional present.
     ///
     /// The surface texture is optional: pass `Some` for the main swapchain frame (the
-    /// driver calls [`wgpu::SurfaceTexture::present`] after submit), `None` for batches
+    /// driver calls [`wgpu::Queue::present`] after submit), `None` for batches
     /// that render to an offscreen target only. `kind` decides whether this batch contributes to
     /// compact primary frame timing. `wait` is an opaque oneshot used by
     /// synchronous callers (headless tests) that need to block until the driver has
@@ -342,7 +342,7 @@ impl GpuContext {
     }
 
     /// Blocks only until the most recently submitted surface-carrying batch has reached
-    /// [`wgpu::SurfaceTexture::present`] on the driver thread.
+    /// [`wgpu::Queue::present`] on the driver thread.
     ///
     /// Call this right before [`wgpu::Surface::get_current_texture`] to honour wgpu's
     /// "only one outstanding surface texture" rule without flushing the whole ring.

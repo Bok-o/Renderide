@@ -108,7 +108,7 @@ pub(crate) struct MeshForwardSharedPipelineBuild<'a> {
     /// Shared pipeline layout from reflection.
     pub layout: &'a wgpu::PipelineLayout,
     /// Vertex buffer layouts selected for this shader.
-    pub vertex_buffers: &'a [wgpu::VertexBufferLayout<'a>],
+    pub vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     /// Front-face winding for this pipeline variant.
     pub front_face: RasterFrontFace,
     /// Primitive topology baked into [`wgpu::PrimitiveState::topology`] for this variant.
@@ -283,40 +283,40 @@ fn mesh_forward_vertex_buffers_for_streams<'a>(
     include_uv_vertex_buffer: bool,
     include_color_vertex_buffer: bool,
     include_uv1_vertex_buffer: bool,
-) -> Vec<wgpu::VertexBufferLayout<'a>> {
+) -> Vec<Option<wgpu::VertexBufferLayout<'a>>> {
     let mut vertex_buffers = vec![
-        mesh_forward_vertex_buffer_layout(0),
-        mesh_forward_vertex_buffer_layout(1),
+        Some(mesh_forward_vertex_buffer_layout(0)),
+        Some(mesh_forward_vertex_buffer_layout(1)),
     ];
     let uses_wide_low_uvs = !wide_low_uv_attributes.is_empty();
     if uses_wide_low_uvs {
-        vertex_buffers.push(mesh_forward_wide_uv_page_vertex_buffer_layout(
+        vertex_buffers.push(Some(mesh_forward_wide_uv_page_vertex_buffer_layout(
             wide_low_uv_attributes,
-        ));
+        )));
     }
     if !wide_high_uv_attributes.is_empty() {
-        vertex_buffers.push(mesh_forward_wide_uv_page_vertex_buffer_layout(
+        vertex_buffers.push(Some(mesh_forward_wide_uv_page_vertex_buffer_layout(
             wide_high_uv_attributes,
-        ));
+        )));
     }
     if !uses_wide_low_uvs && include_uv_vertex_buffer && streams.uv(0) {
-        vertex_buffers.push(mesh_forward_vertex_buffer_layout(2));
+        vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(2)));
     }
     if include_color_vertex_buffer && streams.color {
-        vertex_buffers.push(mesh_forward_vertex_buffer_layout(3));
+        vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(3)));
     }
     if streams.tangent {
-        vertex_buffers.push(mesh_forward_vertex_buffer_layout(4));
+        vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(4)));
     }
     if !uses_wide_low_uvs {
         if include_uv1_vertex_buffer && streams.uv(1) {
-            vertex_buffers.push(mesh_forward_vertex_buffer_layout(5));
+            vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(5)));
         }
         if streams.uv(2) {
-            vertex_buffers.push(mesh_forward_vertex_buffer_layout(6));
+            vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(6)));
         }
         if streams.uv(3) {
-            vertex_buffers.push(mesh_forward_vertex_buffer_layout(7));
+            vertex_buffers.push(Some(mesh_forward_vertex_buffer_layout(7)));
         }
     }
     vertex_buffers
@@ -575,9 +575,10 @@ pub(crate) fn create_reflective_raster_mesh_forward_pipelines(
 mod tests {
     use super::*;
 
-    fn shader_locations(layouts: &[wgpu::VertexBufferLayout<'_>]) -> Vec<u32> {
+    fn shader_locations(layouts: &[Option<wgpu::VertexBufferLayout<'_>>]) -> Vec<u32> {
         layouts
             .iter()
+            .flatten()
             .flat_map(|layout| layout.attributes.iter().map(|attr| attr.shader_location))
             .collect()
     }
@@ -697,7 +698,10 @@ mod tests {
         assert!(wide_high_uv_attributes.is_empty());
 
         assert_eq!(shader_locations(&layouts), vec![0, 1, 2, 7, 3, 4]);
-        assert_eq!(layouts[2].array_stride, 64);
+        assert_eq!(
+            layouts[2].as_ref().map(|layout| layout.array_stride),
+            Some(64)
+        );
     }
 
     #[test]
@@ -735,7 +739,10 @@ mod tests {
         );
 
         assert_eq!(shader_locations(&layouts), vec![0, 1, 8, 11, 2, 5]);
-        assert_eq!(layouts[2].array_stride, 64);
+        assert_eq!(
+            layouts[2].as_ref().map(|layout| layout.array_stride),
+            Some(64)
+        );
     }
 
     #[test]
@@ -780,7 +787,13 @@ mod tests {
         );
 
         assert_eq!(shader_locations(&layouts), vec![0, 1, 2, 8, 11, 3, 4]);
-        assert_eq!(layouts[2].array_stride, 64);
-        assert_eq!(layouts[3].array_stride, 64);
+        assert_eq!(
+            layouts[2].as_ref().map(|layout| layout.array_stride),
+            Some(64)
+        );
+        assert_eq!(
+            layouts[3].as_ref().map(|layout| layout.array_stride),
+            Some(64)
+        );
     }
 }

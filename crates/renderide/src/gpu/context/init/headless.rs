@@ -177,6 +177,7 @@ fn headless_surface_config(
     format: wgpu::TextureFormat,
 ) -> wgpu::SurfaceConfiguration {
     wgpu::SurfaceConfiguration {
+        color_space: wgpu::SurfaceColorSpace::Auto,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         format,
         width: width.max(1),

@@ -434,7 +434,14 @@ fn fill_staging_buffer(
     payload_bytes: &[u8],
 ) {
     profiling::scope!("mesh_upload::copy_to_staging");
-    let mut mapped = buffer.slice(..).get_mapped_range_mut();
+    #[expect(
+        clippy::expect_used,
+        reason = "fresh mapped-at-creation buffer must be writable"
+    )]
+    let mut mapped = buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .expect("fresh staging buffer must be mapped");
     for (write, plan) in writes.iter().zip(plans.iter()) {
         let WritePlan::Stage {
             staging_offset,

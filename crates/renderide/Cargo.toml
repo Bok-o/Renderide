@@ -11,8 +11,8 @@ path = "src/lib.rs"
 gltf = "1.4"
 hashbrown = "0.17"
 jobserver = "0.1"
-naga = { version = "29.0", features = ["wgsl-in", "wgsl-out", "termcolor"] }
-naga_oil = { version = "0.22", default-features = false }
+naga = { version = "30.0", features = ["wgsl-in", "wgsl-out", "termcolor"] }
+naga_oil = { version = "0.23", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
 toml = "1.1"
@@ -93,16 +93,17 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 texture2ddecoder = "0.1"
 notify-debouncer-mini = "0.7"
 notify = "8.2"
-naga = { version = "29.0", features = ["wgsl-in", "wgsl-out", "termcolor"] }
+naga = { version = "30.0", features = ["wgsl-in", "wgsl-out", "termcolor"] }
 unity-asset = "0.2"
 unity-asset-binary = "0.2"
-wgpu = "29.0"
+wgpu = "30.0"
 half = "2.7"
 winit = "0.31.0-beta.5"
 ash = "0.38"
 openxr = { version = "0.21", default-features = false, features = ["loaded"] }
 imgui = { version = "0.12", features = ["tables-api"] }
-imgui-wgpu = "0.28"
+# No crates.io release supports wgpu 30 yet; upstream main does.
+imgui-wgpu = { git = "https://github.com/Yatekii/imgui-wgpu-rs", rev = "2a636c9531377c8d959f9109008841f2f1c000f2" }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 crash-handler = "0.7"
 ## Cross-platform stack frame capture and symbol resolution, used by the fatal crash handler to
@@ -112,7 +113,7 @@ backtrace = "0.3"
 bevy_mikktspace = "1.0"
 ## GPU timestamp query scopes; bridges per-phase GPU timing to Tracy when the `tracy` feature is on.
 ## Only compiled when the `tracy` workspace feature is enabled.
-wgpu-profiler = { version = "0.27", optional = true }
+wgpu-profiler = { version = "0.28", optional = true }
 ## Tracy client. `enable` activates the native client library; `ondemand` keeps runtime cost
 ## near-zero by only streaming data while a profiler GUI is attached. Only compiled when the
 ## `tracy` feature is enabled.
@@ -131,14 +132,14 @@ mimalloc = "0.1"
 url = "2.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wgpu = { version = "29.0", features = ["vulkan-portability"] }
+wgpu = { version = "30.0", features = ["vulkan-portability"] }
 
 [dev-dependencies]
 jobserver = "0.1"
 logger = { path = "../logger" }
-naga_oil = { version = "0.22", default-features = false }
+naga_oil = { version = "0.23", default-features = false }
 tempfile = "3.27"
-wgpu = { version = "29.0", features = ["noop"] }
+wgpu = { version = "30.0", features = ["noop"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

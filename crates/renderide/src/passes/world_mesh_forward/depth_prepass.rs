@@ -461,12 +461,12 @@ pub(super) fn shadow_pipelines() -> &'static WorldMeshForwardShadowPipelineCache
     &CACHE
 }
 
-fn depth_prepass_vertex_buffer_layouts() -> [wgpu::VertexBufferLayout<'static>; 1] {
-    [wgpu::VertexBufferLayout {
+fn depth_prepass_vertex_buffer_layouts() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
+    [Some(wgpu::VertexBufferLayout {
         array_stride: 16,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &POSITION_ATTRIBUTES,
-    }]
+    })]
 }
 
 fn depth_prepass_per_draw_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {

@@ -2,7 +2,7 @@
 //!
 //! The main tick records command buffers, assembles a [`SubmitBatch`], and hands it to
 //! [`DriverThread::submit`]. The driver thread drains a bounded FIFO ring
-//! ([`ring::BoundedRing`]) and runs `Queue::submit` + `SurfaceTexture::present` off the
+//! ([`ring::BoundedRing`]) and runs `Queue::submit` + `Queue::present` off the
 //! main thread. The ring's fixed capacity enforces a small amount of visible-frame pipelining
 //! (backpressure when the driver falls behind).
 //!
@@ -244,7 +244,7 @@ impl DriverThread {
     }
 
     /// Blocks until every previously-submitted surface-carrying batch has reached
-    /// [`wgpu::SurfaceTexture::present`] on the driver thread.
+    /// [`wgpu::Queue::present`] on the driver thread.
     ///
     /// Use this right before [`wgpu::Surface::get_current_texture`] to uphold wgpu's
     /// single-outstanding-surface-texture invariant without draining the full driver ring.

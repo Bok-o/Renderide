@@ -14,7 +14,7 @@ pub(super) struct DepthLikePipelineSpec<'a> {
     /// Bind group layouts used by this pipeline.
     pub(super) bind_group_layouts: &'a [&'a wgpu::BindGroupLayout],
     /// Vertex buffer layouts required by this pass.
-    pub(super) vertex_buffers: &'a [wgpu::VertexBufferLayout<'static>],
+    pub(super) vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'static>>],
     /// Fragment entry point, or `None` for depth-only passes.
     pub(super) fragment_entry_point: Option<&'a str>,
     /// Color targets used by the fragment entry point.

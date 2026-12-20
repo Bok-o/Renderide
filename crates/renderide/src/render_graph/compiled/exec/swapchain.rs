@@ -13,7 +13,7 @@ impl CompiledRenderGraph {
     /// The scope holds the [`wgpu::SurfaceTexture`] for the entire frame. After all encoders
     /// are finished, the texture is taken out of the scope via
     /// [`crate::render_graph::swapchain_scope::SwapchainScope::take_surface_texture`] and handed
-    /// to the driver thread for `Queue::submit` + `SurfaceTexture::present`. On any early return
+    /// to the driver thread for `Queue::submit` + `Queue::present`. On any early return
     /// before the handoff, the scope still presents on drop so the wgpu Vulkan acquire semaphore
     /// is returned to the pool.
     pub(in crate::render_graph::compiled::exec) fn late_acquire_swapchain_for_prepared_views(

@@ -49,7 +49,7 @@ impl SkyboxFamily {
     /// Vertex buffer layouts required by the skybox family.
     pub(super) const fn vertex_buffer_layouts(
         self,
-    ) -> &'static [wgpu::VertexBufferLayout<'static>] {
+    ) -> &'static [Option<wgpu::VertexBufferLayout<'static>>] {
         match self {
             Self::Procedural => &PROCEDURAL_SKYBOX_VERTEX_BUFFER_LAYOUTS,
             Self::Projection360 | Self::Gradient => &[],
@@ -132,7 +132,7 @@ pub(super) struct SkyboxPipelineBuildDesc<'a> {
     /// Pipeline layout matching the active skybox family.
     pub(super) layout: &'a wgpu::PipelineLayout,
     /// Vertex buffer layouts required by the skybox family.
-    pub(super) vertex_buffer_layouts: &'static [wgpu::VertexBufferLayout<'static>],
+    pub(super) vertex_buffer_layouts: &'static [Option<wgpu::VertexBufferLayout<'static>>],
     /// Render target state required by wgpu pipeline/pass compatibility.
     pub(super) target: SkyboxPipelineTarget,
     /// Depth state used for the skybox draw.
@@ -212,8 +212,8 @@ pub(super) fn create_skybox_pipeline(
     pipeline
 }
 
-const PROCEDURAL_SKYBOX_VERTEX_BUFFER_LAYOUTS: [wgpu::VertexBufferLayout<'static>; 1] =
-    [wgpu::VertexBufferLayout {
+const PROCEDURAL_SKYBOX_VERTEX_BUFFER_LAYOUTS: [Option<wgpu::VertexBufferLayout<'static>>; 1] =
+    [Some(wgpu::VertexBufferLayout {
         array_stride: 12,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &[wgpu::VertexAttribute {
@@ -221,7 +221,7 @@ const PROCEDURAL_SKYBOX_VERTEX_BUFFER_LAYOUTS: [wgpu::VertexBufferLayout<'static
             shader_location: 0,
             format: wgpu::VertexFormat::Float32x3,
         }],
-    }];
+    })];
 
 #[cfg(test)]
 mod tests {
