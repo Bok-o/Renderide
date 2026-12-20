@@ -64,9 +64,9 @@ mod linux {
         }
         // SAFETY: validated open above, ownership transferred by the caller.
         let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-        SOCKET
-            .set(Mutex::new(Some(socket)))
-            .map_err(|_| io::Error::other("socket already reserved"))?;
+        if SOCKET.set(Mutex::new(Some(socket))).is_err() {
+            return Err(io::Error::other("socket already reserved"));
+        }
         Ok(true)
     }
 
@@ -76,20 +76,16 @@ mod linux {
         };
         let mut socket = slot
             .lock()
-            .map_err(|_| io::Error::other("socket lock poisoned"))?;
+            .map_err(|error| io::Error::other(format!("socket lock poisoned: {error}")))?;
         let named = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        match launch(socket.is_some(), named) {
-            Launch::Unavailable => {
-                let message = "Cannot restart renderer: WAYLAND_SOCKET was consumed and WAYLAND_DISPLAY is unset. Relaunch with a named Wayland display or window_backend=x11 and DISPLAY without WAYLAND_SOCKET.";
-                logger::error!("{message}");
-                Err(io::Error::other(message))
-            }
-            Launch::Named => {
+        let inherited = socket.as_ref().map(AsRawFd::as_raw_fd);
+        match (inherited, launch(inherited.is_some(), named)) {
+            (_, Launch::Named) => {
+                drop(socket);
                 logger::info!("Replacement renderer using named display without WAYLAND_SOCKET");
                 cmd.env_remove("WAYLAND_SOCKET").spawn()
             }
-            Launch::Inherit => {
-                let fd = socket.as_ref().unwrap().as_raw_fd();
+            (Some(fd), Launch::Inherit) => {
                 cmd.env("WAYLAND_SOCKET", fd.to_string());
                 // SAFETY: only async-signal-safe fcntl runs after fork. The
                 // guard holds the descriptor open through this one spawn.
@@ -103,7 +99,14 @@ mod linux {
                 }
                 let child = cmd.spawn()?;
                 drop(socket.take());
+                drop(socket);
                 Ok(child)
+            }
+            _ => {
+                drop(socket);
+                let message = "Cannot restart renderer: WAYLAND_SOCKET was consumed and WAYLAND_DISPLAY is unset. Relaunch with a named Wayland display or window_backend=x11 and DISPLAY without WAYLAND_SOCKET.";
+                logger::error!("{message}");
+                Err(io::Error::other(message))
             }
         }
     }
