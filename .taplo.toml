@@ -1,3 +1,4 @@
 # Source manifests only: `target/` is Cargo output (often restored in CI) and may
 # contain generated or local config TOML that should not gate formatting.
-exclude = ["target/**"]
+# `vendor/` holds patched upstream crates kept byte-for-byte close to their release.
+exclude = ["target/**", "vendor/**"]
