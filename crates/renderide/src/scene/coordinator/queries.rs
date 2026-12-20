@@ -68,6 +68,37 @@ impl SceneCoordinator {
         Some(overlay_space_root_matrix(space, head_output_transform) * local)
     }
 
+    /// Compose local rotations without scale, even when scaled ancestors
+    /// introduce shear into the renderer's world matrix.
+    pub(crate) fn world_rotation_for_render_context(
+        &self,
+        id: RenderSpaceId,
+        mut node: usize,
+        context: RenderingContext,
+        head_output_transform: Mat4,
+    ) -> Option<glam::Quat> {
+        let space = self.spaces.get(&id)?;
+        let mut rotation = glam::Quat::IDENTITY;
+        for _ in 0..space.nodes.len() {
+            space.nodes.get(node)?;
+            let local = local_transform_for_context(space, node, context).0;
+            if local.rotation.length_squared() > 1e-16 {
+                rotation = local.rotation * rotation;
+            }
+            let parent = space.node_parents.get(node).copied().unwrap_or(-1);
+            if parent < 0 {
+                if space.is_overlay {
+                    rotation = head_output_transform.to_scale_rotation_translation().1
+                        * space.root_transform.rotation
+                        * rotation;
+                }
+                return Some(rotation.normalize());
+            }
+            node = parent as usize;
+        }
+        None
+    }
+
     /// Hierarchy matrix for an overlay-layer draw relative to its nearest overlay-layer ancestor.
     ///
     /// Screen-space overlay meshes inherit [`LayerType::Overlay`] from a parent slot such as the

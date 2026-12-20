@@ -185,6 +185,8 @@ pub(in crate::runtime) struct FrameViewPlan<'a> {
     pub(in crate::runtime) layer_policy: ViewLayerPolicy,
     /// Whether this view should include shadow metadata in its light pack.
     pub(in crate::runtime) render_shadows: bool,
+    /// Include point and spot lights in this view.
+    pub(in crate::runtime) punctual_lights: bool,
     /// Stable logical identity for view-scoped resources and temporal state.
     pub(in crate::runtime) view_id: ViewId,
     /// Per-view winding policy before draw-local transform parity is applied.
@@ -241,6 +243,7 @@ impl<'a> FrameViewPlan<'a> {
             render_space_scope: ViewRenderSpaceScope::AllActive,
             layer_policy: ViewLayerPolicy::MainView,
             render_shadows: true,
+            punctual_lights: true,
             view_id,
             view_winding: ViewWinding::normal(),
             viewport_px,
@@ -342,6 +345,7 @@ impl<'a> FrameViewPlan<'a> {
                 .is_some_and(CameraTransformDrawFilter::has_selective_roots),
             head_output_transform: self.host_camera.head_output_transform,
             render_shadows: self.render_shadows,
+            punctual_lights: self.punctual_lights,
             cull: None,
         }
     }

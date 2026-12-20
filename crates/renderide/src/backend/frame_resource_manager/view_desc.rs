@@ -32,6 +32,8 @@ pub(crate) struct FrameLightViewDesc {
     pub head_output_transform: Mat4,
     /// Whether this view should pack shadow metadata for contributing lights.
     pub render_shadows: bool,
+    /// Include point and spot lights in this view.
+    pub punctual_lights: bool,
     /// Optional frustum inputs for light influence-volume culling.
     pub cull: Option<FrameLightCullDesc>,
 }

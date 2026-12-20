@@ -343,6 +343,7 @@ fn prepare_lights_for_camera_views_follows_render_space_visibility_policy() {
                 layer_policy: ViewLayerPolicy::camera(false),
                 head_output_transform: Mat4::IDENTITY,
                 render_shadows: true,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
@@ -353,6 +354,7 @@ fn prepare_lights_for_camera_views_follows_render_space_visibility_policy() {
                 layer_policy: ViewLayerPolicy::camera(true),
                 head_output_transform: Mat4::IDENTITY,
                 render_shadows: true,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
@@ -422,6 +424,7 @@ fn prepare_lights_for_views_culls_light_volumes_before_packing() {
         has_selective_roots: false,
         head_output_transform: Mat4::IDENTITY,
         render_shadows: true,
+        punctual_lights: true,
         cull: Some(identity_light_cull_desc()),
     };
     let mut overlay_desc = desc;
@@ -458,6 +461,13 @@ fn prepare_lights_for_views_culls_light_volumes_before_packing() {
                 .all(|light| (light.color[0] - 0.5).abs() >= 1e-5)
         );
     }
+
+    overlay_desc.punctual_lights = false;
+    mgr.prepare_lights_for_views(&scene, [desc, overlay_desc], None);
+    assert_eq!(mgr.frame_lights_for_view(main).len(), 2);
+    let directional = mgr.frame_lights_for_view(overlay);
+    assert_eq!(directional.len(), 1);
+    assert_eq!(directional[0].light_type, 1);
 }
 
 #[test]
@@ -496,6 +506,7 @@ fn prepare_lights_for_views_keeps_secondary_light_positions_view_local() {
                 layer_policy: ViewLayerPolicy::MainView,
                 head_output_transform: Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)),
                 render_shadows: true,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
@@ -506,6 +517,7 @@ fn prepare_lights_for_views_keeps_secondary_light_positions_view_local() {
                 layer_policy: ViewLayerPolicy::MainView,
                 head_output_transform: Mat4::from_translation(Vec3::new(30.0, 0.0, 0.0)),
                 render_shadows: true,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
@@ -551,6 +563,7 @@ fn prepare_lights_for_views_can_disable_shadow_metadata_per_view() {
                 layer_policy: ViewLayerPolicy::MainView,
                 head_output_transform: Mat4::IDENTITY,
                 render_shadows: true,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
@@ -561,6 +574,7 @@ fn prepare_lights_for_views_can_disable_shadow_metadata_per_view() {
                 layer_policy: ViewLayerPolicy::MainView,
                 head_output_transform: Mat4::IDENTITY,
                 render_shadows: false,
+                punctual_lights: true,
                 has_selective_roots: false,
                 cull: None,
             },
