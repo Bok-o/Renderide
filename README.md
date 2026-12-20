@@ -222,7 +222,13 @@ Renderide reads its settings from a TOML file discovered (or created) at startup
 
 The in-renderer ImGui config HUD edits the shared in-memory settings and persists them back to the same TOML file. Manual file edits are not watched or hot-reloaded while the process is running. Some settings, including GPU validation layers, graphics API, adapter power preference, and watchdog settings, are startup-only and require a renderer restart after changing. Explicit desktop graphics API choices are used for screen and headless startup; OpenXR startup logs a warning for non-Vulkan choices and uses its Vulkan path.
 
+### Linux / Wayland notes
+
 On Linux, choose **Renderer config → Rendering → Presentation → Window backend** or set `window_backend` under `[rendering]` in `config.toml`, then restart. The default `"auto"` lets winit choose, except that OpenGL prefers X11 when `DISPLAY` is available. Both native Wayland and `"x11"` (including XWayland) support file drag-and-drop. Explicit `"wayland"` also applies to OpenGL. If the requested display environment is missing, Renderide warns and uses Auto. For a single launch, run `RENDERIDE_WINDOW_BACKEND=x11 ./renderide -Screen`. The override accepts all three values.
+
+- Native Wayland file drops use winit 0.31.0-beta.5. On native Wayland the renderer serves the clipboard; otherwise X11/XWayland.
+- Input assumes one seat. Touchscreens send individual contacts. On Wayland, pen hover moves the cursor and tip contact holds the left button.
+- If the compositor restarts, relaunch Resonite after the desktop returns.
 
 The full schema lives next to the loader in [`crates/renderide/src/config`](crates/renderide/src/config).
 

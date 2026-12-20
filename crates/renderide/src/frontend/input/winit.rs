@@ -13,7 +13,7 @@ use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
     ButtonSource, DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, PointerKind,
-    PointerSource, WindowEvent,
+    PointerSource, TabletToolButton, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 use winit::window::Window;
@@ -44,17 +44,12 @@ pub fn apply_window_event(
             profiling::scope!("frontend::window_event", "scale_factor");
             acc.sync_window_resolution_logical(window);
         }
-        WindowEvent::PointerMoved { .. } => {
-            profiling::scope!("frontend::window_event", "cursor_moved");
-            let _ = apply_mouse_pointer_move(acc, window.scale_factor(), event);
-        }
-        WindowEvent::PointerEntered { .. } => {
-            profiling::scope!("frontend::window_event", "cursor_entered");
-            let _ = apply_mouse_pointer_enter(acc, window.scale_factor(), event);
-        }
-        WindowEvent::PointerLeft { .. } => {
-            profiling::scope!("frontend::window_event", "cursor_left");
-            let _ = apply_mouse_pointer_left(acc, window.scale_factor(), event);
+        WindowEvent::PointerMoved { .. }
+        | WindowEvent::PointerEntered { .. }
+        | WindowEvent::PointerLeft { .. }
+        | WindowEvent::PointerButton { .. } => {
+            profiling::scope!("frontend::window_event", "pointer");
+            apply_pointer(acc, window.scale_factor(), event, cfg!(target_os = "linux"));
         }
         WindowEvent::Focused(focused) => {
             profiling::scope!("frontend::window_event", "focus");
@@ -63,14 +58,6 @@ pub fn apply_window_event(
         WindowEvent::ModifiersChanged(modifiers) => {
             profiling::scope!("frontend::window_event", "modifiers");
             acc.set_keyboard_modifiers(modifiers.state());
-        }
-        WindowEvent::PointerButton {
-            state,
-            button: ButtonSource::Mouse(mouse_button),
-            ..
-        } => {
-            profiling::scope!("frontend::window_event", "mouse_button");
-            apply_mouse_button(acc, window.scale_factor(), event, *state, *mouse_button);
         }
         WindowEvent::MouseWheel { delta, source, .. } => {
             profiling::scope!("frontend::window_event", "scroll");
@@ -97,6 +84,98 @@ pub fn apply_window_event(
             acc.push_ime_commit(s.as_str());
         }
         _ => apply_file_drag(acc, event_loop, window, event),
+    }
+}
+
+// XI2 filters emulated clicks and Wayland delivers separate sources.
+// Preserve Win32 mouse promotion and AppKit's existing mouse-only path.
+fn apply_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &WindowEvent, native: bool) {
+    let handled = match event {
+        WindowEvent::PointerMoved { .. } => apply_mouse_pointer_move(acc, scale, event),
+        WindowEvent::PointerEntered { .. } => apply_mouse_pointer_enter(acc, scale, event),
+        WindowEvent::PointerLeft { .. } => apply_mouse_pointer_left(acc, scale, event),
+        WindowEvent::PointerButton {
+            state,
+            button: ButtonSource::Mouse(button),
+            ..
+        } => {
+            apply_mouse_button(acc, scale, event, *state, *button);
+            true
+        }
+        _ => false,
+    };
+    if native && !handled {
+        apply_native_pointer(acc, scale, event);
+    }
+}
+
+fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &WindowEvent) {
+    match event {
+        WindowEvent::PointerButton {
+            button: ButtonSource::Touch { finger_id, force },
+            state,
+            position,
+            ..
+        } => acc
+            .contacts
+            .update(*finger_id, Some(*state), Some(*position), scale, *force),
+        WindowEvent::PointerMoved {
+            source: PointerSource::Touch { finger_id, force },
+            position,
+            ..
+        } => acc
+            .contacts
+            .update(*finger_id, None, Some(*position), scale, *force),
+        WindowEvent::PointerLeft {
+            kind: PointerKind::Touch(id),
+            position,
+            ..
+        } => acc
+            .contacts
+            .update(*id, Some(ElementState::Released), *position, scale, None),
+        WindowEvent::PointerMoved {
+            source: PointerSource::TabletTool { .. },
+            position,
+            ..
+        }
+        | WindowEvent::PointerEntered {
+            kind: PointerKind::TabletTool(_),
+            position,
+            ..
+        } => {
+            acc.set_cursor_from_physical(*position, scale);
+            acc.pen_hover = true;
+        }
+        WindowEvent::PointerButton {
+            button:
+                ButtonSource::TabletTool {
+                    button: TabletToolButton::Contact,
+                    ..
+                },
+            state,
+            position,
+            ..
+        } => {
+            acc.set_cursor_from_physical(*position, scale);
+            acc.pen_hover = true;
+            acc.pen_contact = state.is_pressed();
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                logger::info!(
+                    "Input source=tablet contact={} synthetic_left={}",
+                    acc.pen_contact,
+                    acc.pen_contact
+                );
+            });
+        }
+        WindowEvent::PointerLeft {
+            kind: PointerKind::TabletTool(_),
+            ..
+        } => {
+            acc.pen_hover = false;
+            acc.pen_contact = false;
+        }
+        _ => {}
     }
 }
 
@@ -415,6 +494,137 @@ mod tests {
         }
     }
 
+    fn native_button(acc: &mut WindowInputAccumulator, state: ElementState, source: ButtonSource) {
+        let mut event = pointer_button(state, MouseButton::Left);
+        if let WindowEvent::PointerButton {
+            button, primary, ..
+        } = &mut event
+        {
+            *primary = !matches!(&source, ButtonSource::Touch { finger_id, .. } if *finger_id == FingerId::from_raw(2));
+            *button = source;
+        }
+        super::apply_pointer(acc, 2.0, &event, true);
+    }
+
+    #[test]
+    fn multitouch_cancel_reuse_and_focus_loss_survive_unsent_snapshot() {
+        use crate::frontend::input::UnsentInput;
+        use winit::event::{ElementState::*, Force};
+        let mut acc = WindowInputAccumulator::default();
+        acc.set_window_focused(true);
+        let finger_id = FingerId::from_raw(1);
+        let touch = |id| ButtonSource::Touch {
+            finger_id: FingerId::from_raw(id),
+            force: None,
+        };
+        native_button(&mut acc, Pressed, touch(1));
+        native_button(&mut acc, Pressed, touch(2));
+        let first = acc.take_input_state();
+        assert_eq!(first.touches.len(), 2);
+        assert!(!first.mouse.unwrap().left_button_state);
+        let id = first.touches[0].touch_id;
+        assert_ne!(id, first.touches[1].touch_id);
+        let motion = pointer_moved(PointerSource::Touch {
+            finger_id,
+            force: Some(Force::Normalized(0.25)),
+        });
+        super::apply_pointer(&mut acc, 2., &motion, true);
+        let moved = acc.take_input_state();
+        let t = &moved.touches[0];
+        assert_eq!(t.touch_id, id);
+        assert_eq!(t.position, Vec2::new(10., 5.));
+        assert_eq!(t.pressure, 0.25);
+        assert!(t.is_pressing);
+        round_trip_touch(t.clone());
+        let cancel = WindowEvent::PointerLeft {
+            device_id: None,
+            primary: true,
+            position: None,
+            kind: PointerKind::Touch(finger_id),
+        };
+        super::apply_pointer(&mut acc, 2., &cancel, true);
+        let unsent = UnsentInput::capture(&acc.take_input_state());
+        native_button(&mut acc, Pressed, touch(1));
+        native_button(&mut acc, Released, touch(2));
+        acc.requeue_unsent(unsent);
+        let retry = acc.take_input_state().touches;
+        assert_eq!(retry.len(), 3);
+        assert_eq!(retry[0].touch_id, id);
+        assert_eq!(retry[1].touch_id, first.touches[1].touch_id);
+        assert!(
+            retry[..2]
+                .iter()
+                .all(|t| !t.is_pressing && t.pressure == 0.)
+        );
+        assert!(retry[2].is_pressing);
+        assert_ne!(retry[2].touch_id, id);
+        acc.set_window_focused(false);
+        super::apply_pointer(&mut acc, 2., &motion, true);
+        let lost = acc.take_input_state().touches;
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].touch_id, retry[2].touch_id);
+        assert!(!lost[0].is_pressing);
+        assert!(acc.take_input_state().touches.is_empty());
+    }
+
+    fn round_trip_touch(mut touch: crate::shared::TouchState) {
+        use crate::shared::packing::{
+            default_entity_pool::DefaultEntityPool, memory_packable::MemoryPackable,
+            memory_packer::MemoryPacker, memory_unpacker::MemoryUnpacker,
+        };
+        let mut bytes = [0; 64];
+        touch.pack(&mut MemoryPacker::new(&mut bytes));
+        let mut decoded = crate::shared::TouchState::default();
+        decoded
+            .unpack(&mut MemoryUnpacker::new(&bytes, &mut DefaultEntityPool))
+            .unwrap();
+        assert_eq!(decoded.touch_id, touch.touch_id);
+        assert_eq!(decoded.position, touch.position);
+        assert_eq!(decoded.pressure, touch.pressure);
+        assert_eq!(decoded.is_pressing, touch.is_pressing);
+    }
+
+    #[test]
+    fn pen_hover_contact_and_mouse_are_independent() {
+        use winit::event::{ElementState::*, TabletToolButton};
+        let mut acc = WindowInputAccumulator::default();
+        acc.set_window_focused(true);
+        let kind = TabletToolKind::Pen;
+        let hover = pointer_moved(PointerSource::TabletTool {
+            kind,
+            data: Default::default(),
+        });
+        super::apply_pointer(&mut acc, 2., &hover, true);
+        let mouse = acc.take_input_state().mouse.unwrap();
+        assert!(mouse.is_active && !mouse.left_button_state);
+        assert_eq!(mouse.window_position, Vec2::new(10., 5.));
+        let pen = || ButtonSource::TabletTool {
+            kind,
+            data: Default::default(),
+            button: TabletToolButton::Contact,
+        };
+        let left = ButtonSource::Mouse(MouseButton::Left);
+        native_button(&mut acc, Pressed, pen());
+        assert!(acc.take_input_state().mouse.unwrap().left_button_state);
+        native_button(&mut acc, Pressed, left.clone());
+        native_button(&mut acc, Released, pen());
+        assert!(acc.left_pressed());
+        native_button(&mut acc, Pressed, pen());
+        native_button(&mut acc, Released, left);
+        assert!(acc.left_pressed());
+        let leave = WindowEvent::PointerLeft {
+            device_id: None,
+            primary: true,
+            position: None,
+            kind: PointerKind::TabletTool(kind),
+        };
+        super::apply_pointer(&mut acc, 2., &leave, true);
+        assert!(!acc.left_pressed());
+        native_button(&mut acc, Pressed, pen());
+        acc.set_window_focused(false);
+        assert!(!acc.left_pressed());
+    }
+
     #[test]
     fn mouse_pointer_move_updates_cursor_position_and_activates_mouse() {
         let mut acc = WindowInputAccumulator::default();
@@ -426,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn non_mouse_pointer_move_does_not_update_cursor_position_or_activate_mouse() {
+    fn mouse_handler_leaves_native_sources_to_their_own_handler() {
         for source in [
             PointerSource::Touch {
                 finger_id: FingerId::from_raw(1),

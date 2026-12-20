@@ -5,7 +5,9 @@
 
 use glam::{IVec2, Vec2};
 
-use crate::shared::{DragAndDropEvent, InputState, KeyboardState, MouseState, WindowState};
+use crate::shared::{
+    DragAndDropEvent, InputState, KeyboardState, MouseState, TouchState, WindowState,
+};
 
 use super::WindowInputAccumulator;
 
@@ -22,8 +24,9 @@ impl WindowInputAccumulator {
         let mouse = MouseState {
             is_active: self.dragging()
                 || self.scroll_delta != Vec2::ZERO
-                || (self.window_focused && (self.mouse_active || self.cursor_captured)),
-            left_button_state: self.left_held,
+                || (self.window_focused
+                    && (self.mouse_active || self.pen_hover || self.cursor_captured)),
+            left_button_state: self.left_pressed(),
             right_button_state: self.right_held,
             middle_button_state: self.middle_held,
             button4_state: self.button4_held,
@@ -57,18 +60,19 @@ impl WindowInputAccumulator {
             window: Some(window),
             vr: None,
             gamepads: Vec::new(),
-            touches: Vec::new(),
+            touches: self.contacts.snapshot(),
             displays: Vec::new(),
         }
     }
 
     /// Puts one-shot input from a snapshot that never reached the host back into the queue.
     ///
-    /// [`Self::take_input_state`] drains deltas, typed text and dropped files. When the
+    /// [`Self::take_input_state`] drains releases, deltas, typed text and dropped files. When the
     /// begin-frame send is then skipped (lock-step gate closed, IPC queue full), those would
     /// otherwise be lost; held-button and held-key state is re-sent every frame and needs no
     /// requeue. Requeued data goes in front of anything that arrived since the take.
     pub fn requeue_unsent(&mut self, unsent: UnsentInput) {
+        self.contacts.restore(unsent.releases);
         self.mouse_delta += unsent.mouse_delta;
         self.scroll_delta += unsent.scroll_delta;
         if let Some(text) = unsent.type_delta {
@@ -83,6 +87,7 @@ impl WindowInputAccumulator {
 /// One-shot parts of an [`InputState`] that must not be lost if its frame-start is never sent.
 #[derive(Debug, Default)]
 pub struct UnsentInput {
+    releases: Vec<TouchState>,
     mouse_delta: Vec2,
     scroll_delta: Vec2,
     type_delta: Option<String>,
@@ -94,6 +99,12 @@ impl UnsentInput {
     pub fn capture(input: &InputState) -> Self {
         let mouse = input.mouse.as_ref();
         Self {
+            releases: input
+                .touches
+                .iter()
+                .filter(|t| !t.is_pressing)
+                .cloned()
+                .collect(),
             mouse_delta: mouse.map_or(Vec2::ZERO, |m| m.direct_delta),
             scroll_delta: mouse.map_or(Vec2::ZERO, |m| m.scroll_wheel_delta),
             type_delta: input.keyboard.as_ref().and_then(|k| k.type_delta.clone()),
