@@ -83,6 +83,7 @@ pub(crate) fn scroll_deltas(delta: &MouseScrollDelta, scale: f64) -> (Vec2, Vec2
             let pixels = Vec2::new(logical.x, logical.y);
             (pixels, pixels / PIXELS_PER_IMGUI_WHEEL_UNIT)
         }
+        _ => (Vec2::ZERO, Vec2::ZERO),
     }
 }
 

@@ -9,7 +9,7 @@ labeled_enum! {
 
         /// Let winit choose, preferring X11 for OpenGL when DISPLAY is available.
         Auto => { persist: "auto", label: "Auto", },
-        /// Use X11 (including XWayland) for file drag-and-drop.
+        /// Use X11 (including XWayland).
         X11 => { persist: "x11", label: "X11", },
         /// Request native Wayland even for OpenGL.
         Wayland => { persist: "wayland", label: "Wayland", },

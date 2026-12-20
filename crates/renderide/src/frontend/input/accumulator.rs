@@ -66,6 +66,9 @@ pub struct WindowInputAccumulator {
     hud_text_buffer: String,
     /// Paths from [`WindowEvent::DragDropped`](winit::event::WindowEvent::DragDropped) coalesced until take.
     pending_drop_paths: Vec<String>,
+    pub(super) pending_drop_point: Option<IVec2>,
+    pub(super) drags:
+        std::collections::HashMap<winit::data_transfer::DataTransferId, super::winit::FileDrag>,
     /// Last cursor position in physical pixels (for drop-point reporting).
     last_cursor_pixel: IVec2,
     keyboard_modifiers: ModifiersState,
@@ -99,6 +102,8 @@ impl Default for WindowInputAccumulator {
             text_typing_buffer: String::new(),
             hud_text_buffer: String::new(),
             pending_drop_paths: Vec::new(),
+            pending_drop_point: None,
+            drags: Default::default(),
             last_cursor_pixel: IVec2::ZERO,
             keyboard_modifiers: ModifiersState::empty(),
             fullscreen: false,

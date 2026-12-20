@@ -79,6 +79,7 @@ impl WindowInputAccumulator {
             self.ime_commit_buffer.insert_str(0, &text);
         }
         if let Some(drop) = unsent.drag_and_drop_event {
+            self.pending_drop_point.get_or_insert(drop.drop_point);
             let mut paths: Vec<String> = drop.paths.into_iter().flatten().collect();
             paths.append(&mut self.pending_drop_paths);
             self.pending_drop_paths = paths;
@@ -95,7 +96,10 @@ impl WindowInputAccumulator {
             .collect();
         Some(DragAndDropEvent {
             paths,
-            drop_point: self.last_cursor_pixel,
+            drop_point: self
+                .pending_drop_point
+                .take()
+                .unwrap_or(self.last_cursor_pixel),
         })
     }
 }

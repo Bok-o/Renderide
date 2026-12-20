@@ -256,7 +256,7 @@ impl AppDriver {
             return;
         }
 
-        apply_window_event(&mut self.input, window.as_ref(), &event);
+        apply_window_event(&mut self.input, event_loop, window.as_ref(), &event);
         if cfg!(target_os = "linux")
             && matches!(event, WindowEvent::Focused(true))
             && let Some(target) = self.target.as_mut()

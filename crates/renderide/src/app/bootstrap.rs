@@ -83,7 +83,7 @@ pub fn run() -> Result<RunExit, RunError> {
         exit_state.clone(),
     );
 
-    let _ = event_loop.run_app(app);
+    let _ = event_loop.run_app(Box::new(app));
     drop(watchdog);
     Ok(exit_state.borrow().run_exit())
 }
@@ -201,9 +201,7 @@ fn create_window_event_loop(
         setting.persist_str(),
     );
     if backend == "wayland" {
-        logger::info!(
-            "File drag-and-drop is unavailable on Wayland. Restart with [rendering] window_backend = \"x11\" or RENDERIDE_WINDOW_BACKEND=x11."
-        );
+        logger::info!("Wayland file drops enabled (text/uri-list, copy)");
     }
     Ok(event_loop)
 }

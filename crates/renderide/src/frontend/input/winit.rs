@@ -9,11 +9,13 @@ mod key_map;
 
 use std::path::{Path, PathBuf};
 
+use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
     ButtonSource, DeviceEvent, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta,
     PointerKind, PointerSource, WindowEvent,
 };
+use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 use winit::window::Window;
 
 use self::event_transition::{
@@ -28,6 +30,7 @@ use super::accumulator::WindowInputAccumulator;
 /// **logical** pixel space as [`WindowInputAccumulator::window_position`].
 pub fn apply_window_event(
     acc: &mut WindowInputAccumulator,
+    event_loop: &dyn ActiveEventLoop,
     window: &dyn Window,
     event: &WindowEvent,
 ) {
@@ -69,8 +72,10 @@ pub fn apply_window_event(
             profiling::scope!("frontend::window_event", "mouse_button");
             apply_mouse_button(acc, window.scale_factor(), event, *state, *mouse_button);
         }
-        WindowEvent::MouseWheel { delta, .. } => {
+        WindowEvent::MouseWheel { delta, source, .. } => {
             profiling::scope!("frontend::window_event", "scroll");
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| logger::info!("Scroll source={source:?} delta={delta:?}"));
             apply_mouse_wheel(acc, delta, window.scale_factor());
         }
         WindowEvent::KeyboardInput {
@@ -92,10 +97,80 @@ pub fn apply_window_event(
             profiling::scope!("frontend::window_event", "ime");
             acc.push_ime_commit(s.as_str());
         }
-        WindowEvent::DragDropped { paths, position } => {
-            profiling::scope!("frontend::window_event", "dropped_file");
-            logger::info!("Files dropped on window: {} path(s)", paths.len());
-            apply_drag_dropped_paths(acc, window.scale_factor(), paths, *position);
+        _ => apply_file_drag(acc, event_loop, window, event),
+    }
+}
+
+fn apply_file_drag(
+    acc: &mut WindowInputAccumulator,
+    event_loop: &dyn ActiveEventLoop,
+    window: &dyn Window,
+    event: &WindowEvent,
+) {
+    match event {
+        WindowEvent::DragEntered { id, position } => {
+            // winit rejects offers by default. Never ask the source to move/delete files.
+            if event_loop
+                .data_transfer(*id)
+                .is_ok_and(|data| data.has_type(&TypeHint::UriList))
+            {
+                if let Err(error) = event_loop.set_valid_dnd_actions(*id, &[DndAction::Copy]) {
+                    static FAILED: std::sync::Once = std::sync::Once::new();
+                    FAILED.call_once(|| logger::warn!("Cannot accept file drag: {error}"));
+                    return;
+                }
+                acc.drags.insert(*id, FileDrag::Hover(*position));
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| logger::info!("File drag offered, requested copy"));
+            }
+        }
+        WindowEvent::DragPosition { id, position, .. } => {
+            if let Some(FileDrag::Hover(point)) = acc.drags.get_mut(id) {
+                *point = Some(*position);
+            }
+        }
+        WindowEvent::DragLeft { id } => {
+            acc.drags.remove(id);
+        }
+        WindowEvent::DragDropped { id, .. } => {
+            let Some(FileDrag::Hover(position)) = acc.drags.remove(id) else {
+                return;
+            };
+            match event_loop.fetch_data_transfer(*id, &TypeHint::UriList) {
+                Ok(serial) => {
+                    if let Some(point) = position {
+                        acc.set_cursor_from_physical(point, window.scale_factor());
+                    }
+                    acc.drags.insert(*id, FileDrag::Fetching(serial, position));
+                }
+                Err(error) => {
+                    static FAILED: std::sync::Once = std::sync::Once::new();
+                    FAILED.call_once(|| logger::warn!("Cannot request file drop: {error}"));
+                }
+            }
+        }
+        WindowEvent::DataTransferReceived { id, serial, value } => {
+            let Some(&FileDrag::Fetching(expected, position)) = acc.drags.get(id) else {
+                return;
+            };
+            if *serial != expected {
+                return;
+            }
+            acc.drags.remove(id);
+            let paths: Vec<_> = value
+                .try_as_uris()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|uri| file_path(uri))
+                .collect();
+            if paths.is_empty() {
+                static FAILED: std::sync::Once = std::sync::Once::new();
+                FAILED.call_once(|| logger::warn!("File drop contained no readable file URIs"));
+                return;
+            }
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| logger::info!("Files dropped on window: {} path(s)", paths.len()));
+            apply_drag_dropped_paths(acc, &paths, position);
         }
         _ => {}
     }
@@ -169,13 +244,26 @@ fn apply_mouse_pointer_left(
     }
 }
 
+pub(super) enum FileDrag {
+    Hover(Option<PhysicalPosition<f64>>),
+    Fetching(AsyncRequestSerial, Option<PhysicalPosition<f64>>),
+}
+
+fn file_path(uri: &str) -> Option<PathBuf> {
+    let url = url::Url::parse(uri).ok()?;
+    (url.scheme() == "file")
+        .then(|| url.to_file_path().ok())
+        .flatten()
+}
+
 fn apply_drag_dropped_paths(
     acc: &mut WindowInputAccumulator,
-    scale_factor: f64,
     paths: &[PathBuf],
-    position: PhysicalPosition<f64>,
+    position: Option<PhysicalPosition<f64>>,
 ) {
-    acc.set_cursor_from_physical(position, scale_factor);
+    // A delayed transfer must not move the pointer back to the drop site.
+    acc.pending_drop_point =
+        position.map(|p| glam::IVec2::new(p.x.round() as i32, p.y.round() as i32));
     for path in paths {
         acc.push_dropped_file_path(path_to_string_lossy(path));
     }
@@ -321,6 +409,7 @@ mod tests {
             state,
             position: PhysicalPosition::new(28.0, 14.0),
             primary: true,
+            is_macos_activation_click: false,
             button: ButtonSource::Mouse(button),
         }
     }
@@ -446,11 +535,27 @@ mod tests {
     }
 
     #[test]
+    fn file_drop_decodes_file_uris_only() {
+        let uri = if cfg!(windows) {
+            "file:///C:/a%20b%23.txt"
+        } else {
+            "file:///tmp/a%20b%23.txt"
+        };
+        assert_eq!(
+            super::file_path(uri).unwrap().file_name().unwrap(),
+            "a b#.txt"
+        );
+        assert!(super::file_path("https://example.org/a").is_none());
+        assert!(super::file_path("relative.txt").is_none());
+    }
+
+    #[test]
     fn drag_dropped_records_all_paths_and_event_position() {
         let mut acc = WindowInputAccumulator::default();
         let paths = vec![PathBuf::from("first.txt"), PathBuf::from("second.txt")];
 
-        apply_drag_dropped_paths(&mut acc, 2.0, &paths, PhysicalPosition::new(21.0, 43.0));
+        acc.set_cursor_from_physical(PhysicalPosition::new(40., 60.), 2.);
+        apply_drag_dropped_paths(&mut acc, &paths, Some(PhysicalPosition::new(21.0, 43.0)));
 
         let input = acc.take_input_state();
         let drag = input
@@ -467,7 +572,7 @@ mod tests {
         assert_eq!(drag.drop_point, IVec2::new(21, 43));
         assert_eq!(
             input.mouse.expect("mouse state").window_position,
-            Vec2::new(10.5, 21.5)
+            Vec2::new(20., 30.)
         );
     }
 }
