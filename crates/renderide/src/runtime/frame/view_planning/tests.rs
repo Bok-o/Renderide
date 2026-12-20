@@ -114,6 +114,32 @@ fn secondary_cameras_use_camera_render_context() {
 }
 
 #[test]
+fn camera_portal_accepts_any_drawable_material_after_overrides() {
+    for (ids, replacement, expected) in [
+        (&[-1, 42][..], None, Some(1)),
+        (&[42, -1], None, Some(0)),
+        (&[-1], None, None),
+        (&[], None, None),
+        (&[7], None, None),
+        (&[-1], Some(42), Some(0)),
+        (&[42], Some(-1), None),
+    ] {
+        let slots: Vec<_> = ids
+            .iter()
+            .map(|&material_asset_id| crate::scene::MeshMaterialSlot {
+                material_asset_id,
+                property_block_id: None,
+            })
+            .collect();
+        assert_eq!(
+            camera_portal_drawable_slot(&slots, |_| replacement, |id| id == 42),
+            expected,
+            "materials {ids:?}, override {replacement:?}"
+        );
+    }
+}
+
+#[test]
 fn camera_portals_use_mode_specific_render_contexts() {
     assert_eq!(
         camera_portal_render_context(CameraPortalMode::Mirror),

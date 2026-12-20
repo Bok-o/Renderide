@@ -6,6 +6,19 @@ use crate::camera::{
 use crate::scene::RenderSpaceId;
 use crate::shared::{CameraPortalState, RenderingContext};
 
+/// Unity fills empty slots with NullMaterial. A later slot can draw the mirror
+/// even when slot zero has no shader. Resolve overrides before checking empties.
+pub(super) fn camera_portal_drawable_slot(
+    slots: &[crate::scene::MeshMaterialSlot],
+    override_for: impl Fn(usize) -> Option<i32>,
+    has_shader: impl Fn(i32) -> bool,
+) -> Option<usize> {
+    slots.iter().enumerate().find_map(|(index, slot)| {
+        let material = override_for(index).unwrap_or(slot.material_asset_id);
+        (material >= 0 && has_shader(material)).then_some(index)
+    })
+}
+
 /// One resolved source eye and target rect for a camera-portal render.
 #[derive(Clone, Copy)]
 pub(super) struct CameraPortalSourceViewPlan {

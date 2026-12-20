@@ -39,7 +39,10 @@ use super::view_plan::{
 };
 #[cfg(test)]
 use portal_plan::camera_portal_stereo_render_rects;
-use portal_plan::{CameraPortalSourceViewPlan, CameraPortalSourceViewPlans, CameraPortalViewTask};
+use portal_plan::{
+    CameraPortalSourceViewPlan, CameraPortalSourceViewPlans, CameraPortalViewTask,
+    camera_portal_drawable_slot,
+};
 
 /// Once-only diagnostic gate for secondary render textures without a depth texture.
 static SECONDARY_RT_MISSING_DEPTH_LOG: LazyLock<KeyedLogOnce<i32>> =
@@ -610,9 +613,8 @@ impl RendererRuntime {
         let render_context = camera_portal_render_context(mode);
         // Unity detaches the portal when its renderer is unlinked. The
         // portal component's own transform is not a drawable substitute.
-        let renderer = space
-            .static_mesh_renderers()
-            .get(usize::try_from(state.mesh_renderer_index).ok()?)?;
+        let renderer_index = usize::try_from(state.mesh_renderer_index).ok()?;
+        let renderer = space.static_mesh_renderers().get(renderer_index)?;
         let node = usize::try_from(renderer.node_id).ok()?;
         let context = self.scene.active_main_render_context();
         if !renderer.emits_visible_color_draws()
@@ -626,10 +628,23 @@ impl RendererRuntime {
         {
             return None;
         }
-        let material = renderer.primary_material_asset_id?;
-        self.backend
-            .material_property_store()
-            .shader_asset_for_material(material)?;
+        let materials = self.backend.material_property_store();
+        let slot = camera_portal_drawable_slot(
+            &renderer.material_slots,
+            |index| {
+                self.scene
+                    .overridden_material_asset_id(sid, context, false, renderer_index, index)
+            },
+            |material| materials.shader_asset_for_material(material).is_some(),
+        )?;
+        if slot > 0 {
+            static LOG: std::sync::Once = std::sync::Once::new();
+            LOG.call_once(|| {
+                logger::info!(
+                    "camera portal: material gate passed on slot {slot} after skipping slot 0"
+                );
+            });
+        }
         let mesh = self.backend.mesh_pool().get(renderer.mesh_asset_id)?;
         if mesh.submeshes.is_empty() {
             return None;
