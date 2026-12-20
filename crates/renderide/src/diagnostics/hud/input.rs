@@ -201,7 +201,7 @@ impl DebugHudInput {
             window_focused: acc.window_focused,
             mouse_active: acc.mouse_active,
             mouse_wheel_delta: acc.take_hud_scroll_delta(),
-            left: acc.left_held,
+            left: acc.left_pressed(),
             right: acc.right_held,
             middle: acc.middle_held,
             extra1: acc.button4_held,

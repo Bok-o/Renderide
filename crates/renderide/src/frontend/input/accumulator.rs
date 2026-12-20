@@ -4,6 +4,7 @@
 //! [`InputState`](crate::shared::InputState) snapshot lives in [`state_snapshot`] so the mutators
 //! and the consumption path stay textually separated.
 
+mod contacts;
 mod state_snapshot;
 
 pub use state_snapshot::UnsentInput;
@@ -37,6 +38,9 @@ pub struct WindowInputAccumulator {
     pub window_resolution: (u32, u32),
     /// Left mouse button held.
     pub left_held: bool,
+    pub(super) pen_contact: bool,
+    pub(super) pen_hover: bool,
+    pub(super) contacts: contacts::Contacts,
     /// Right mouse button held.
     pub right_held: bool,
     /// Middle mouse button held.
@@ -81,6 +85,9 @@ impl Default for WindowInputAccumulator {
             window_position: Vec2::ZERO,
             window_resolution: (0, 0),
             left_held: false,
+            pen_contact: false,
+            pen_hover: false,
+            contacts: Default::default(),
             right_held: false,
             middle_held: false,
             button4_held: false,
@@ -167,8 +174,12 @@ impl WindowInputAccumulator {
         }
     }
 
+    pub(crate) fn left_pressed(&self) -> bool {
+        self.left_held || self.pen_contact
+    }
+
     pub(crate) fn dragging(&self) -> bool {
-        self.left_held
+        self.left_pressed()
             || self.right_held
             || self.middle_held
             || self.button4_held
@@ -178,6 +189,9 @@ impl WindowInputAccumulator {
     fn end_pointer_input(&mut self) {
         self.mouse_active = false;
         self.left_held = false;
+        self.pen_contact = false;
+        self.pen_hover = false;
+        self.contacts.cancel_all();
         self.right_held = false;
         self.middle_held = false;
         self.button4_held = false;

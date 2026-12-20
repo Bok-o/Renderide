@@ -83,11 +83,23 @@ pub fn run() -> Result<RunExit, RunError> {
         exit_state.clone(),
     );
 
+    #[cfg(target_os = "linux")]
+    let wayland = {
+        use winit::platform::wayland::EventLoopExtWayland;
+        event_loop.is_wayland()
+    };
     let result = event_loop.run_app(Box::new(app));
     drop(watchdog);
     let exit = exit_state.borrow().run_exit();
     if let Err(error) = result {
         logger::error!("winit run_app failed: {error}");
+        // Dispatch failures surface as an errno or 1. Neither proves display loss.
+        #[cfg(target_os = "linux")]
+        if wayland && matches!(error, winit::error::EventLoopError::ExitFailure(_)) {
+            logger::error!(
+                "Wayland connection may have been lost. Relaunch Resonite once the compositor is available."
+            );
+        }
         return Ok(exit.on_event_loop_failure());
     }
     Ok(exit)
@@ -286,6 +298,7 @@ fn create_window_event_loop(
         setting.persist_str(),
     );
     if backend == "wayland" {
+        logger::debug!("Wayland input seat_policy=single keyboard_device_id=none");
         logger::info!("Wayland file drops enabled (text/uri-list, copy)");
     }
     Ok(event_loop)
