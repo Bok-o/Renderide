@@ -221,6 +221,10 @@ impl DriverThread {
         self.submitter.submit(batch)
     }
 
+    pub(in crate::gpu) fn last_present(&self) -> (u64, (u32, u32)) {
+        self.submitter.surface_counters.last_present()
+    }
+
     /// Nonblocking shutdown probe. The app owns the cooperative shutdown deadline.
     pub(in crate::gpu) fn present_pending(&self) -> bool {
         self.submitter.surface_counters.in_flight_count() != 0
@@ -249,6 +253,11 @@ impl DriverThread {
     /// Both a temporary stall and a permanent failure forbid another acquire.
     pub fn wait_for_previous_present(&self) -> Result<(), DriverWaitError> {
         self.wait_for_present(DRIVER_WAIT_TIMEOUT)
+    }
+
+    /// Bound the Wayland event-loop stall independently of the acquire deadline.
+    pub(in crate::gpu) fn wait_for_dispatch_present(&self) -> Result<(), DriverWaitError> {
+        self.wait_for_present(Duration::from_millis(250))
     }
 
     fn wait_for_present(&self, timeout: Duration) -> Result<(), DriverWaitError> {

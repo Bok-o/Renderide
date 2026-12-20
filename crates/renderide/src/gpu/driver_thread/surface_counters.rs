@@ -35,6 +35,7 @@ pub(super) struct SurfaceCounters {
     frames_submitted: AtomicU64,
     /// Count of surface-carrying batches for which the driver has completed `present()`.
     frames_presented: AtomicU64,
+    linux_extent: AtomicU64,
     /// Guards both the terminal state and the check-to-wait transition.
     closed: Mutex<bool>,
     /// Signaled by the driver after each present and on exit.
@@ -46,6 +47,7 @@ impl Default for SurfaceCounters {
         Self {
             frames_submitted: AtomicU64::new(0),
             frames_presented: AtomicU64::new(0),
+            linux_extent: AtomicU64::new(0),
             closed: Mutex::new(false),
             present_cvar: Condvar::new(),
         }
@@ -56,6 +58,21 @@ impl SurfaceCounters {
     /// Records that a surface-carrying batch has been pushed to the driver ring.
     pub(super) fn note_submitted(&self) {
         self.frames_submitted.fetch_add(1, Ordering::Release);
+    }
+
+    // Published by note_presented's release increment. Read after catchup,
+    // before the app can submit another surface texture.
+    pub(super) fn record_linux_extent(&self, width: u32, height: u32) {
+        self.linux_extent.store(
+            (u64::from(width) << 32) | u64::from(height),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(super) fn last_present(&self) -> (u64, (u32, u32)) {
+        let count = self.frames_presented.load(Ordering::Acquire);
+        let size = self.linux_extent.load(Ordering::Relaxed);
+        (count, ((size >> 32) as u32, size as u32))
     }
 
     /// Records that the driver thread has completed `present()` on a surface texture.

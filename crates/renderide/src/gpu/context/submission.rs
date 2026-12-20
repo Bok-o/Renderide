@@ -328,6 +328,14 @@ impl GpuContext {
         self.submission.driver_thread.flush()
     }
 
+    pub(crate) fn last_present(&self) -> (u64, (u32, u32)) {
+        self.submission.driver_thread.last_present()
+    }
+
+    pub(crate) fn wait_for_dispatch_present(&self) -> Result<(), DriverWaitError> {
+        self.submission.driver_thread.wait_for_dispatch_present()
+    }
+
     /// Polls the present barrier without sleeping inside the app's shutdown loop.
     pub(crate) fn present_pending(&self) -> bool {
         self.submission.driver_thread.present_pending()

@@ -1,5 +1,7 @@
 //! Window, GPU, and OpenXR target creation for the winit driver.
 
+mod dispatch;
+
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,6 +36,7 @@ const GPU_SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) struct RenderTarget {
     window: Arc<dyn Window>,
     wayland: bool,
+    barrier: Option<dispatch::Barrier>,
     pending_fullscreen: Option<FullscreenRequest>,
     pending_size: Option<PhysicalSize<u32>>,
     monitor_refresh: MonitorRefresh,
@@ -226,6 +229,13 @@ fn wayland_waits_for_windowed_mode_then_accepts_rounded_extents() {
     );
 }
 
+impl Drop for RenderTarget {
+    fn drop(&mut self) {
+        // Also cover exits that bypass winit's last about_to_wait.
+        self.finish_dispatch();
+    }
+}
+
 impl RenderTarget {
     /// Creates the window, selects desktop vs OpenXR mode, and attaches the GPU to the runtime.
     pub(super) fn create(
@@ -266,6 +276,7 @@ impl RenderTarget {
         Ok(Self {
             window,
             wayland,
+            barrier: dispatch::Barrier::for_backend(wayland),
             pending_fullscreen: None,
             pending_size: None,
             monitor_refresh: MonitorRefresh::default(),
@@ -273,6 +284,18 @@ impl RenderTarget {
             output_device,
             mode,
         })
+    }
+
+    pub(super) fn finish_dispatch(&mut self) {
+        if let Some(barrier) = &mut self.barrier {
+            barrier.finish(&self.gpu);
+        }
+    }
+
+    pub(super) fn scale_changed(&mut self, scale: f64) {
+        if let Some(barrier) = &mut self.barrier {
+            barrier.scale_changed(scale, &self.gpu);
+        }
     }
 
     /// Main winit window.

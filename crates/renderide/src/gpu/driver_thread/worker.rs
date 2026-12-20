@@ -262,6 +262,11 @@ fn present_surface_if_present(
                 // changes, route the error into `errors` with `DriverErrorKind::Present`.
                 #[cfg(target_os = "linux")]
                 let start = std::time::Instant::now();
+                if cfg!(target_os = "linux") {
+                    ctx.driver
+                        .surface_counters
+                        .record_linux_extent(tex.texture.width(), tex.texture.height());
+                }
                 tex.present();
                 #[cfg(target_os = "linux")]
                 {

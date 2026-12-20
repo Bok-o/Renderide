@@ -146,6 +146,17 @@ impl ApplicationHandler for AppDriver {
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         self.begin_about_to_wait_span();
         profiling::scope!("app::about_to_wait_body");
+        self.schedule_redraw(event_loop);
+        // Last action before winit can dispatch another buffer-scale change.
+        // Includes early exits and the suspended-window timer tick.
+        if let Some(target) = self.target.as_mut() {
+            target.finish_dispatch();
+        }
+    }
+}
+
+impl AppDriver {
+    fn schedule_redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
         let window_has_keyboard_focus = self
             .target
             .as_ref()
@@ -310,11 +321,12 @@ impl AppDriver {
                     target.reconcile_fullscreen(std::time::Instant::now(), true);
                 }
             }
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 profiling::scope!("app::window_event_scale_factor");
                 if !self.exit_is_requested()
                     && let Some(target) = self.target.as_mut()
                 {
+                    target.scale_changed(scale_factor);
                     target.monitor_may_have_changed();
                     target.gpu_mut().request_surface_resize(None);
                 }

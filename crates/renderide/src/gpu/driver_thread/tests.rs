@@ -405,3 +405,50 @@ fn submit_wait_signal_tolerates_dropped_receiver() {
     drop(rx);
     wait.signal(); // must not panic
 }
+
+#[test]
+fn dispatch_waits_for_delayed_present_before_scale_dispatch() {
+    let driver = driver_without_gpu();
+    let worker = driver.submitter();
+    worker.surface_counters.note_submitted();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        worker.surface_counters.record_linux_extent(801, 603);
+        worker.note_presented();
+    });
+    assert_eq!(driver.wait_for_dispatch_present(), Ok(()));
+    assert!(!driver.present_pending());
+    assert_eq!(driver.last_present(), (1, (801, 603)));
+    handle.join().unwrap();
+}
+
+#[test]
+fn dispatch_does_not_claim_a_failed_workers_present() {
+    let driver = driver_without_gpu();
+    driver.submitter.surface_counters.note_submitted();
+    driver.submitter.fail("test worker exited");
+    assert_eq!(
+        driver.wait_for_dispatch_present(),
+        Err(DriverWaitError::Failed)
+    );
+    assert!(driver.present_pending());
+    assert_eq!(driver.last_present().0, 0);
+}
+
+#[test]
+fn dispatch_orders_surface_batches_without_flushing_unrelated_work() {
+    let driver = driver_without_gpu();
+    for (count, width) in [(1, 801), (2, 1602), (3, 801)] {
+        driver.submitter.surface_counters.note_submitted();
+        driver
+            .submitter
+            .surface_counters
+            .record_linux_extent(width, 600);
+        driver.submitter.note_presented();
+        let (wait, _rx) = SubmitWait::new();
+        driver.submit(SubmitBatch::flush(wait)).unwrap();
+        assert_eq!(driver.wait_for_dispatch_present(), Ok(()));
+        assert_eq!(driver.last_present(), (count, (width, 600)));
+        assert_eq!(driver.submit_counter_snapshot(), (count, 0));
+    }
+}

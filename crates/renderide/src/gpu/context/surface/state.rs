@@ -179,6 +179,43 @@ mod tests {
     const NEW: (u32, u32) = (1920, 1080);
 
     #[test]
+    fn scale_round_trip_coalesces_resizes_and_blocks_stale_acquires() {
+        let now = Instant::now();
+        let one = (801, 603);
+        let two = (1602, 1206);
+        let mut state = SurfaceState::new(one);
+        state.request_resize(None);
+        assert!(!state.can_acquire(one));
+        state.request_resize(Some(two));
+        assert_eq!(
+            state.update(now, one, false, false, || ACTIVE),
+            Some((SurfaceUpdate::Configure, two))
+        );
+        assert!(!state.can_acquire(one));
+        state.configured();
+        assert!(state.can_acquire(two));
+
+        state.request_resize(None);
+        state.request_resize(Some((0, 0)));
+        assert_eq!(state.update(now, two, false, false, || ACTIVE), None);
+        assert!(!state.can_acquire(two));
+        state.request_resize(Some(one));
+        assert_eq!(
+            state.update(now, two, false, false, || ACTIVE),
+            Some((SurfaceUpdate::Configure, one))
+        );
+        state.configured();
+        assert!(state.can_acquire(one));
+
+        for extent in [two, one] {
+            state.request_resize(None);
+            state.request_resize(Some(extent));
+        }
+        assert_eq!(state.update(now, one, false, false, || ACTIVE), None);
+        assert!(state.can_acquire(one));
+    }
+
+    #[test]
     fn repeated_probes_back_off_until_resize_or_resume() {
         let mut state = SurfaceState::new(ACTIVE);
         let mut now = Instant::now();
