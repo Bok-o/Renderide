@@ -359,6 +359,11 @@ impl RenderBackend {
         self.asset_transfers.render_texture_pool()
     }
 
+    /// Updates view-local portal bindings before extraction.
+    pub(crate) fn render_texture_pool_mut(&mut self) -> &mut RenderTexturePool {
+        self.asset_transfers.render_texture_pool_mut()
+    }
+
     /// Returns a reusable scratch target for a partial secondary camera viewport.
     pub(crate) fn secondary_render_rect_scratch(
         &mut self,

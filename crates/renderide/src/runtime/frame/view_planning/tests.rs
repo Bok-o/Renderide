@@ -675,7 +675,11 @@ fn mirror_without_a_renderer_index_is_detached() {
     };
     runtime.scene.test_push_camera_portal(sid, 0, 0, state);
     // Unity removes the component from the old surface when the index is lost.
-    assert!(runtime.camera_portal_view_task(sid, 0).is_none());
+    assert!(
+        runtime
+            .camera_portal_view_task(sid, 0, runtime.scene.active_main_render_context())
+            .is_none()
+    );
 }
 
 #[test]
@@ -738,4 +742,53 @@ fn mirror_rotation_ignores_stretched_parent() {
         .world_rotation_for_render_context(sid, 1, RenderingContext::UserView, glam::Mat4::IDENTITY)
         .unwrap();
     assert!(rotation.abs_diff_eq(parent.rotation * child.rotation, 1e-6));
+}
+
+#[test]
+fn secondary_portal_setting_roundtrips_and_legacy_plans_are_unchanged() {
+    let mut settings: RendererSettings = toml::from_str("[rendering]").unwrap();
+    assert!(!settings.rendering.secondary_camera_portals);
+    let sid = RenderSpaceId(2);
+    let make = |id, n, context| {
+        ordering_test_view(
+            id,
+            n,
+            context,
+            RenderPathProfile::secondary_camera(ViewPostProcessing::disabled()),
+        )
+    };
+    let portal = || make(ViewId::camera_portal(sid, 0), 1, RenderingContext::Mirror);
+    let camera = || {
+        make(
+            ViewId::secondary_camera(sid, 7),
+            2,
+            RenderingContext::Camera,
+        )
+    };
+    let plans = secondary_portals::order(
+        settings.rendering.secondary_camera_portals,
+        vec![portal()],
+        vec![camera()],
+        vec![],
+    );
+    assert_eq!(plans.len(), 2);
+    for (actual, expected) in plans.iter().zip([portal(), camera()]) {
+        assert_eq!(actual.view_id, expected.view_id);
+        assert_eq!(
+            actual.host_camera.frame_index,
+            expected.host_camera.frame_index
+        );
+        assert_eq!(actual.render_context, expected.render_context);
+        assert_eq!(actual.viewport_px, expected.viewport_px);
+        assert_eq!(actual.write_target(), expected.write_target());
+        assert_eq!(actual.clear, expected.clear);
+    }
+    settings.rendering.secondary_camera_portals = true;
+    let saved = toml::to_string(&settings).unwrap();
+    assert!(
+        toml::from_str::<RendererSettings>(&saved)
+            .unwrap()
+            .rendering
+            .secondary_camera_portals
+    );
 }

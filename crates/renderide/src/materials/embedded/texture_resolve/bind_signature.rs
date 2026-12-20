@@ -131,7 +131,10 @@ pub(crate) fn hash_texture_entry_signature_contribution(
         ResolvedTextureBinding::RenderTexture { asset_id } => {
             if offscreen_write_target.suppresses_render_texture_sampling(asset_id) {
                 false.hash(hasher);
-            } else if let Some(t) = pools.render_texture.get(asset_id) {
+            } else if let Some(t) = pools
+                .render_texture
+                .sample_for(offscreen_write_target, asset_id)
+            {
                 t.is_sampleable().hash(hasher);
                 t.color_view_generation.hash(hasher);
                 hash_sampler_state(&t.sampler, hasher);

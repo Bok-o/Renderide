@@ -54,6 +54,7 @@ pub use view::{
     view_matrix_for_world_mesh_render_space, view_matrix_from_render_transform,
     world_to_view_pair_for_skybox,
 };
+pub(crate) use view_id::SecondaryCameraId;
 pub use view_id::ViewId;
 
 #[cfg(test)]

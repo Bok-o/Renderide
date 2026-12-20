@@ -23,6 +23,8 @@ pub enum OffscreenWriteTarget {
         asset_id: i32,
         /// Material sampling policy for this render texture while it is being written.
         self_sampling: RenderTextureSelfSampling,
+        /// Camera whose private portal textures may be sampled by this view.
+        portal_owner: Option<crate::camera::SecondaryCameraId>,
     },
 }
 
@@ -52,6 +54,7 @@ impl OffscreenWriteTarget {
         Self::HostRenderTexture {
             asset_id,
             self_sampling,
+            portal_owner: None,
         }
     }
 

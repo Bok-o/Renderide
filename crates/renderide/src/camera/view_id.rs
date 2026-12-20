@@ -34,6 +34,8 @@ pub struct CameraPortalId {
     pub render_space_id: RenderSpaceId,
     /// Dense host camera-portal renderable index within the render space.
     pub renderable_index: i32,
+    /// Secondary camera owning this reflection, if any.
+    pub owner: Option<SecondaryCameraId>,
     /// Eye index for split stereo portal renders; mono portal renders use zero.
     pub eye_index: u8,
 }
@@ -55,6 +57,7 @@ impl CameraPortalId {
         Self {
             render_space_id,
             renderable_index,
+            owner: None,
             eye_index,
         }
     }

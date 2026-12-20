@@ -6,6 +6,8 @@
 //! the per-view extraction pipeline in [`super::extract`].
 
 mod portal_plan;
+mod secondary_portals;
+pub(in crate::runtime) use secondary_portals::SecondaryPortals;
 
 use std::sync::{Arc, LazyLock};
 
@@ -506,18 +508,6 @@ impl RendererRuntime {
         result
     }
 
-    /// Collects camera portals followed by secondary cameras into the offscreen view prefix.
-    fn collect_offscreen_scene_views<'a>(
-        &mut self,
-        gpu: &GpuContext,
-        main_extent_px: (u32, u32),
-    ) -> Vec<FrameViewPlan<'a>> {
-        let mut portal_views = self.collect_camera_portal_views(gpu, main_extent_px);
-        let mut secondary_views = self.collect_secondary_rt_views(gpu);
-        portal_views.append(&mut secondary_views);
-        portal_views
-    }
-
     /// Collects active camera portals that render into resident host render textures.
     fn collect_camera_portal_views<'a>(
         &mut self,
@@ -561,7 +551,9 @@ impl RendererRuntime {
         portal_idx: usize,
         views: &mut Vec<FrameViewPlan<'a>>,
     ) {
-        let Some(task) = self.camera_portal_view_task(sid, portal_idx) else {
+        let Some(task) =
+            self.camera_portal_view_task(sid, portal_idx, self.scene.active_main_render_context())
+        else {
             return;
         };
         let Some(rt) = self.resident_camera_portal_render_texture(
@@ -590,7 +582,7 @@ impl RendererRuntime {
         }
         for source_plan in source_plans.iter() {
             if let Some(plan) =
-                self.camera_portal_frame_view_plan(gpu, &task, rt.clone(), source_plan)
+                self.camera_portal_frame_view_plan(gpu, &task, rt.clone(), source_plan, None)
             {
                 views.push(plan);
             }
@@ -601,6 +593,7 @@ impl RendererRuntime {
         &self,
         sid: RenderSpaceId,
         portal_idx: usize,
+        context: RenderingContext,
     ) -> Option<CameraPortalViewTask> {
         let space = self.scene.space(sid)?;
         let entry = space.camera_portals().get(portal_idx)?;
@@ -616,7 +609,6 @@ impl RendererRuntime {
         let renderer_index = usize::try_from(state.mesh_renderer_index).ok()?;
         let renderer = space.static_mesh_renderers().get(renderer_index)?;
         let node = usize::try_from(renderer.node_id).ok()?;
-        let context = self.scene.active_main_render_context();
         if !renderer.emits_visible_color_draws()
             || matches!(
                 self.scene.transform_special_layer(sid, node),
@@ -683,9 +675,10 @@ impl RendererRuntime {
         task: &CameraPortalViewTask,
         rt: ResidentSecondaryRenderTexture,
         source_plan: CameraPortalSourceViewPlan,
+        consumer: Option<&FrameViewPlan<'_>>,
     ) -> Option<FrameViewPlan<'a>> {
         let Some(hc) = host_camera_frame_for_camera_portal(
-            &self.host_camera,
+            consumer.map_or(&self.host_camera, |c| &c.host_camera),
             &task.state,
             source_plan.source,
             task.surface,
@@ -717,7 +710,7 @@ impl RendererRuntime {
             );
             return None;
         };
-        let view_id = if source_plan.eye_index == 0 {
+        let mut view_id = if source_plan.eye_index == 0 {
             camera_portal_view_id(
                 task.render_space_id,
                 task.renderable_index,
@@ -731,6 +724,12 @@ impl RendererRuntime {
                 source_plan.eye_index,
             )
         };
+        if let Some(c) = consumer
+            && let ViewId::SecondaryCamera(owner) = c.view_id
+            && let ViewId::CameraPortal(ref mut id) = view_id
+        {
+            id.owner = Some(owner);
+        }
         let mut plan = FrameViewPlan::new(
             &hc,
             FrameViewPlanParams {
@@ -739,7 +738,7 @@ impl RendererRuntime {
                 view_id,
                 viewport_px: source_plan.render_rect.extent_px,
                 clear: camera_portal_clear(
-                    main_view_clear(),
+                    consumer.map_or_else(main_view_clear, |c| c.clear),
                     task.state.flags,
                     task.state.override_clear_flag_value,
                 ),
