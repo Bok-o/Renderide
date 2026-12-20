@@ -27,6 +27,10 @@ mod dialog;
 /// Exits with status `0` without spawning the Host when the user cancels the
 /// desktop vs VR dialog.
 fn main() {
+    // SAFETY: first operation in the single-threaded launcher. The compositor
+    // transfers ownership of the inherited socket to this process.
+    #[cfg(target_os = "linux")]
+    let reservation = unsafe { bootstrapper::reserve_wayland_socket() };
     let parsed_args = bootstrapper::cli::parse_args();
     let log_level = parsed_args.log_level;
     let resonite_dir = parsed_args.resonite_dir.clone();
@@ -52,6 +56,16 @@ fn main() {
     };
     bootstrapper::panic_hook::install(log_path.clone());
 
+    #[cfg(target_os = "linux")]
+    match reservation {
+        Err(error) => {
+            logger::error!("Cannot reserve inherited WAYLAND_SOCKET: {error}");
+            logger::flush();
+            std::process::exit(1);
+        }
+        Ok(true) => logger::info!("Reserved WAYLAND_SOCKET for first renderer only (CLOEXEC)"),
+        Ok(false) => {}
+    }
     bootstrapper::vr_prompt::sanitize_linux_display_env();
 
     if parsed_args.rollback_update || bootstrapper::updater::rollback_requested_from_env() {

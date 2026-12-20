@@ -130,6 +130,86 @@ fn linux_window_backend_preference(
     (preference, unavailable)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq)]
+enum AutoFallback {
+    None,
+    RetryX11,
+    ProbeAndRetryX11,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn auto_fallback(
+    setting: WindowBackendSetting,
+    preference: WindowBackendSetting,
+    x11: bool,
+    named: bool,
+    inherited: bool,
+) -> AutoFallback {
+    // With only DISPLAY, winit already attempts X11 and cannot create it twice.
+    if setting != WindowBackendSetting::Auto || preference != WindowBackendSetting::Auto || !x11 {
+        AutoFallback::None
+    } else if inherited {
+        AutoFallback::RetryX11
+    } else if named {
+        AutoFallback::ProbeAndRetryX11
+    } else {
+        AutoFallback::None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_wayland(name: &str) -> std::io::Result<()> {
+    use std::path::PathBuf;
+    let mut path = PathBuf::from(name);
+    if !path.is_absolute() {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| std::io::Error::other("missing or relative XDG_RUNTIME_DIR"))?;
+        path = runtime.join(path);
+    }
+    std::os::unix::net::UnixStream::connect(path).map(drop)
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_loop(
+    preference: WindowBackendSetting,
+    fallback: AutoFallback,
+    named: &str,
+) -> Result<EventLoop, RunError> {
+    use winit::platform::wayland::EventLoopBuilderExtWayland;
+    let mut builder = EventLoop::builder();
+    let mut retry = fallback != AutoFallback::None;
+    match preference {
+        WindowBackendSetting::Auto if fallback == AutoFallback::ProbeAndRetryX11 => {
+            match probe_wayland(named) {
+                Ok(()) => logger::info!("Auto Wayland display probe succeeded"),
+                Err(error) => {
+                    logger::warn!("Auto Wayland display probe failed ({error}), using X11");
+                    retry = false;
+                    builder.with_x11();
+                }
+            }
+        }
+        WindowBackendSetting::Auto => {}
+        WindowBackendSetting::X11 => {
+            builder.with_x11();
+        }
+        WindowBackendSetting::Wayland => {
+            builder.with_wayland();
+        }
+    }
+    match builder.build() {
+        Err(error) if retry => {
+            logger::warn!("Auto Wayland initialization failed ({error}), retrying once with X11");
+            EventLoop::builder().with_x11().build()
+        }
+        result => result,
+    }
+    .map_err(map_event_loop_create_error)
+}
+
 fn create_window_event_loop(
     graphics_api: GraphicsApiSetting,
     configured: WindowBackendSetting,
@@ -138,7 +218,7 @@ fn create_window_event_loop(
     let (setting, source) = window_backend_setting(configured, env.as_deref());
     #[cfg(target_os = "linux")]
     let (event_loop, backend, x11_for_opengl) = {
-        use winit::platform::wayland::{EventLoopBuilderExtWayland, EventLoopExtWayland};
+        use winit::platform::wayland::EventLoopExtWayland;
         use winit::platform::x11::EventLoopExtX11;
 
         if env.is_some() && source == "config" {
@@ -146,12 +226,22 @@ fn create_window_event_loop(
                 "Invalid RENDERIDE_WINDOW_BACKEND (expected auto, x11 or wayland), using config"
             );
         }
+        let display = std::env::var("DISPLAY").unwrap_or_default();
+        let named = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        let socket = std::env::var("WAYLAND_SOCKET").unwrap_or_default();
         let (preference, unavailable) = linux_window_backend_preference(
             setting,
             graphics_api,
-            std::env::var("DISPLAY").ok().as_deref(),
-            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-            std::env::var("WAYLAND_SOCKET").ok().as_deref(),
+            Some(&display),
+            Some(&named),
+            Some(&socket),
+        );
+        let fallback = auto_fallback(
+            setting,
+            preference,
+            !display.is_empty(),
+            !named.is_empty(),
+            !socket.is_empty(),
         );
         if unavailable {
             let missing = if setting == WindowBackendSetting::X11 {
@@ -164,17 +254,7 @@ fn create_window_event_loop(
                 setting.persist_str()
             );
         }
-        let mut builder = EventLoop::builder();
-        match preference {
-            WindowBackendSetting::Auto => {}
-            WindowBackendSetting::X11 => {
-                builder.with_x11();
-            }
-            WindowBackendSetting::Wayland => {
-                builder.with_wayland();
-            }
-        }
-        let event_loop = builder.build().map_err(map_event_loop_create_error)?;
+        let event_loop = build_linux_loop(preference, fallback, &named)?;
         let backend = if event_loop.is_x11() {
             "x11"
         } else if event_loop.is_wayland() {
@@ -220,6 +300,23 @@ fn map_event_loop_create_error(error: winit::error::EventLoopError) -> RunError 
 mod tests {
     use super::*;
     use WindowBackendSetting::{Auto, Wayland, X11};
+
+    #[test]
+    fn auto_probe_requires_named_display_without_inherited_fd() {
+        use AutoFallback::*;
+        assert_eq!(
+            auto_fallback(Auto, Auto, true, true, false),
+            ProbeAndRetryX11
+        );
+        for named in [true, false] {
+            assert_eq!(auto_fallback(Auto, Auto, true, named, true), RetryX11);
+        }
+        assert_eq!(auto_fallback(Auto, Auto, true, false, false), None);
+        assert_eq!(auto_fallback(Auto, Auto, false, true, false), None);
+        assert_eq!(auto_fallback(Auto, X11, true, true, false), None);
+        assert_eq!(auto_fallback(Wayland, Wayland, true, true, false), None);
+        assert_eq!(auto_fallback(X11, X11, true, true, false), None);
+    }
 
     #[test]
     fn window_backend_decision_table() {

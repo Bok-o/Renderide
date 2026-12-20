@@ -45,7 +45,11 @@ pub(super) fn handle_start_renderer(
         .args(&args)
         .current_dir(&config.renderite_directory);
     lifetime.prepare_command(&mut renderer_cmd);
-    let process = renderer_cmd.spawn().map_err(|e| {
+    #[cfg(target_os = "linux")]
+    let spawned = crate::wayland_socket::spawn_renderer(&mut renderer_cmd);
+    #[cfg(not(target_os = "linux"))]
+    let spawned = renderer_cmd.spawn();
+    let process = spawned.map_err(|e| {
         BootstrapError::RendererStartup(format!(
             "Could not run {} in {} ({e}). Check that the renderer is installed beside the launcher and can be executed.",
             config.renderite_executable.display(),

@@ -69,6 +69,8 @@ pub fn spawn_host(
             host_dll
         );
         let mut cmd = Command::new(&dotnet);
+        #[cfg(target_os = "linux")]
+        cmd.env_remove("WAYLAND_SOCKET");
         #[cfg(target_os = "macos")]
         {
             let bridge = config.renderite_directory.join("Renderide.MacOS.dll");

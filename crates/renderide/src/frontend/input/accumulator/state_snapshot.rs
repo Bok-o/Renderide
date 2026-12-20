@@ -17,7 +17,7 @@ impl WindowInputAccumulator {
         profiling::scope!("frontend::build_input_state");
         let type_delta =
             (!self.host_text_buffer.is_empty()).then(|| std::mem::take(&mut self.host_text_buffer));
-        let drag_and_drop_event = self.take_drag_and_drop_if_any();
+        let drag_and_drop_event = self.pending_drops.pop_front();
 
         let mouse = MouseState {
             is_active: self.dragging()
@@ -75,28 +75,8 @@ impl WindowInputAccumulator {
             self.host_text_buffer.insert_str(0, &text);
         }
         if let Some(drop) = unsent.drag_and_drop_event {
-            self.pending_drop_point.get_or_insert(drop.drop_point);
-            let mut paths: Vec<String> = drop.paths.into_iter().flatten().collect();
-            paths.append(&mut self.pending_drop_paths);
-            self.pending_drop_paths = paths;
+            self.pending_drops.push_front(drop);
         }
-    }
-
-    fn take_drag_and_drop_if_any(&mut self) -> Option<DragAndDropEvent> {
-        if self.pending_drop_paths.is_empty() {
-            return None;
-        }
-        let paths = std::mem::take(&mut self.pending_drop_paths)
-            .into_iter()
-            .map(Some)
-            .collect();
-        Some(DragAndDropEvent {
-            paths,
-            drop_point: self
-                .pending_drop_point
-                .take()
-                .unwrap_or(self.last_cursor_pixel),
-        })
     }
 }
 

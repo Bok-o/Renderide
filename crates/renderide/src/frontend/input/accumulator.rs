@@ -15,6 +15,7 @@ use winit::window::Window;
 
 use crate::shared::Key;
 
+/// Single-seat only. winit Wayland reports no keyboard device ID to separate seats.
 /// Holds window / pointer / keyboard state between winit events and host lock-step [`InputState`] snapshots.
 ///
 /// Mouse and scroll deltas accumulate until [`Self::take_input_state`] (called when sending
@@ -62,13 +63,11 @@ pub struct WindowInputAccumulator {
     host_text_buffer: String,
     /// Text committed since the last HUD input snapshot.
     hud_text_buffer: String,
-    /// Paths from [`WindowEvent::DragDropped`](winit::event::WindowEvent::DragDropped) coalesced until take.
-    pending_drop_paths: Vec<String>,
-    pub(super) pending_drop_point: Option<IVec2>,
+    pending_drops: std::collections::VecDeque<crate::shared::DragAndDropEvent>,
     pub(super) drags:
         std::collections::HashMap<winit::data_transfer::DataTransferId, super::winit::FileDrag>,
     /// Last cursor position in physical pixels (for drop-point reporting).
-    last_cursor_pixel: IVec2,
+    pub(super) last_cursor_pixel: IVec2,
     keyboard_modifiers: ModifiersState,
     fullscreen: bool,
 }
@@ -98,8 +97,7 @@ impl Default for WindowInputAccumulator {
             held_keys: Vec::new(),
             host_text_buffer: String::new(),
             hud_text_buffer: String::new(),
-            pending_drop_paths: Vec::new(),
-            pending_drop_point: None,
+            pending_drops: Default::default(),
             drags: Default::default(),
             last_cursor_pixel: IVec2::ZERO,
             keyboard_modifiers: ModifiersState::empty(),
@@ -127,9 +125,20 @@ impl WindowInputAccumulator {
         self.hud_text_buffer.push_str(text);
     }
 
-    /// Records a file dropped onto the window; paths are batched into the next [`InputState`].
-    pub fn push_dropped_file_path(&mut self, path_str: String) {
-        self.pending_drop_paths.push(path_str);
+    /// The wire format carries one complete transfer per frame.
+    pub(super) fn queue_drop(&mut self, paths: Vec<Option<String>>, point: IVec2) {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.pending_drops.is_empty() {
+            static INFO: std::sync::Once = std::sync::Once::new();
+            INFO.call_once(|| logger::info!("Multiple file drops queued for separate frames"));
+        }
+        self.pending_drops
+            .push_back(crate::shared::DragAndDropEvent {
+                paths,
+                drop_point: point,
+            });
     }
 
     /// Records the current winit keyboard modifier state.
@@ -441,7 +450,7 @@ mod tests {
     #[test]
     fn requeue_unsent_restores_drop_text_and_deltas_ahead_of_new_input() {
         let mut w = WindowInputAccumulator::default();
-        w.push_dropped_file_path("first.png".into());
+        w.queue_drop(vec![Some("first.png".into())], w.last_cursor_pixel);
         w.push_key_text("a");
         w.mouse_delta = Vec2::new(1.0, 2.0);
         w.scroll_delta = Vec2::new(0.0, 3.0);
@@ -449,7 +458,7 @@ mod tests {
         let unsent = super::UnsentInput::capture(&taken);
         assert_eq!(unsent.dropped_path_count(), 1);
 
-        w.push_dropped_file_path("second.png".into());
+        w.queue_drop(vec![Some("second.png".into())], w.last_cursor_pixel);
         w.push_ime_commit("b");
         w.requeue_unsent(unsent);
 
@@ -458,13 +467,14 @@ mod tests {
             .window
             .and_then(|window| window.drag_and_drop_event)
             .expect("drop requeued");
-        assert_eq!(
-            drop.paths,
-            vec![
-                Some("first.png".to_string()),
-                Some("second.png".to_string())
-            ]
-        );
+        assert_eq!(drop.paths, [Some("first.png".into())]);
+        let second = w
+            .take_input_state()
+            .window
+            .unwrap()
+            .drag_and_drop_event
+            .unwrap();
+        assert_eq!(second.paths, [Some("second.png".into())]);
         assert_eq!(
             next.keyboard.and_then(|k| k.type_delta).as_deref(),
             Some("ab")

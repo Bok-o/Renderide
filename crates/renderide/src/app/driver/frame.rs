@@ -269,6 +269,9 @@ impl AppDriver {
         if let Some(output_state) = self.runtime.take_pending_output_state() {
             self.apply_host_vr_haptics(&output_state);
             self.sync_cursor_output();
+        } else if self.cursor_output_tracking.retry_wayland_hint {
+            // Retry before presentation even when the host sends no new output.
+            self.sync_cursor_output();
         }
 
         if let Some(target) = self.target.as_ref()

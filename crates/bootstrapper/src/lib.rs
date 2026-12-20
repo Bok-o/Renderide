@@ -96,6 +96,10 @@ pub(crate) mod test_env {
     }
 }
 pub mod vr_prompt;
+#[cfg(any(target_os = "linux", test))]
+mod wayland_socket;
+#[cfg(target_os = "linux")]
+pub use wayland_socket::reserve_wayland_socket;
 mod wine_detect;
 
 pub use error::BootstrapError;

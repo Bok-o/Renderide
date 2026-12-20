@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use winit::data_transfer::TypeHint;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{
-    ButtonSource, DeviceEvent, ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta,
-    PointerKind, PointerSource, WindowEvent,
+    ButtonSource, DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, PointerKind,
+    PointerSource, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 use winit::window::Window;
@@ -84,10 +84,9 @@ pub fn apply_window_event(
             ..
         } => {
             profiling::scope!("frontend::window_event", "key");
-            if *is_synthetic {
-                return;
-            }
-            apply_keyboard_event(acc, event);
+            // X11 and Win32 replay held keys on focus changes. Wayland beta.5
+            // ignores wl_keyboard.enter keys, so those need a fresh press.
+            apply_keyboard_transition(acc, keyboard_event_transition(event), *is_synthetic);
         }
         WindowEvent::Ime(Ime::Preedit(text, _)) => {
             acc.preedit = (!text.is_empty()).then(|| text.clone());
@@ -141,7 +140,8 @@ fn apply_file_drag(
                     if let Some(point) = position {
                         acc.set_cursor_from_physical(point, window.scale_factor());
                     }
-                    acc.drags.insert(*id, FileDrag::Fetching(serial, position));
+                    acc.drags
+                        .insert(*id, FileDrag::Fetching(serial, acc.last_cursor_pixel));
                 }
                 Err(error) => {
                     static FAILED: std::sync::Once = std::sync::Once::new();
@@ -246,7 +246,7 @@ fn apply_mouse_pointer_left(
 
 pub(super) enum FileDrag {
     Hover(Option<PhysicalPosition<f64>>),
-    Fetching(AsyncRequestSerial, Option<PhysicalPosition<f64>>),
+    Fetching(AsyncRequestSerial, glam::IVec2),
 }
 
 fn file_path(uri: &str) -> Option<PathBuf> {
@@ -259,14 +259,16 @@ fn file_path(uri: &str) -> Option<PathBuf> {
 fn apply_drag_dropped_paths(
     acc: &mut WindowInputAccumulator,
     paths: &[PathBuf],
-    position: Option<PhysicalPosition<f64>>,
+    point: glam::IVec2,
 ) {
     // A delayed transfer must not move the pointer back to the drop site.
-    acc.pending_drop_point =
-        position.map(|p| glam::IVec2::new(p.x.round() as i32, p.y.round() as i32));
-    for path in paths {
-        acc.push_dropped_file_path(path_to_string_lossy(path));
-    }
+    acc.queue_drop(
+        paths
+            .iter()
+            .map(|p| Some(path_to_string_lossy(p)))
+            .collect(),
+        point,
+    );
 }
 
 /// Updates per-button held flags for a [`WindowEvent::PointerButton`].
@@ -309,26 +311,25 @@ fn apply_mouse_wheel(acc: &mut WindowInputAccumulator, delta: &MouseScrollDelta,
     acc.push_scroll_delta(host, hud);
 }
 
-/// Updates held-key list and queued text-input strings for a non-synthetic [`KeyEvent`].
-fn apply_keyboard_event(acc: &mut WindowInputAccumulator, event: &KeyEvent) {
-    let transition = keyboard_event_transition(event);
-    apply_keyboard_transition(acc, transition);
-}
-
 fn apply_keyboard_transition(
     acc: &mut WindowInputAccumulator,
     transition: KeyboardEventTransition,
+    synthetic: bool,
 ) {
     match transition.held_key {
         Some(HeldKeyTransition::Press(key)) if !acc.held_keys.contains(&key) => {
             acc.held_keys.push(key);
+            if synthetic {
+                static INFO: std::sync::Once = std::sync::Once::new();
+                INFO.call_once(|| logger::info!("Restored held key from synthetic focus event"));
+            }
         }
         Some(HeldKeyTransition::Release(key)) => {
             acc.held_keys.retain(|held| *held != key);
         }
         Some(HeldKeyTransition::Press(_)) | None => {}
     }
-    if let Some(text) = transition.text {
+    if !synthetic && let Some(text) = transition.text {
         acc.push_key_text(text.as_str());
     }
 }
@@ -550,12 +551,55 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_focus_replay_is_idempotent_and_silent() {
+        use super::{HeldKeyTransition, KeyboardEventTransition, apply_keyboard_transition};
+        use crate::shared::Key;
+        let mut acc = WindowInputAccumulator::default();
+        for _ in 0..2 {
+            apply_keyboard_transition(
+                &mut acc,
+                KeyboardEventTransition {
+                    held_key: Some(HeldKeyTransition::Press(Key::A)),
+                    text: Some("a".into()),
+                },
+                true,
+            );
+        }
+        assert_eq!(acc.held_keys, [Key::A]);
+        assert!(
+            acc.take_input_state()
+                .keyboard
+                .unwrap()
+                .type_delta
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn completed_transfers_keep_their_own_points() {
+        let mut acc = WindowInputAccumulator::default();
+        for x in [1, 2] {
+            apply_drag_dropped_paths(&mut acc, &[x.to_string().into()], IVec2::new(x, 0));
+        }
+        for x in [1, 2] {
+            let drop = acc
+                .take_input_state()
+                .window
+                .unwrap()
+                .drag_and_drop_event
+                .unwrap();
+            assert_eq!(drop.paths, [Some(x.to_string())]);
+            assert_eq!(drop.drop_point, IVec2::new(x, 0));
+        }
+    }
+
+    #[test]
     fn drag_dropped_records_all_paths_and_event_position() {
         let mut acc = WindowInputAccumulator::default();
         let paths = vec![PathBuf::from("first.txt"), PathBuf::from("second.txt")];
 
         acc.set_cursor_from_physical(PhysicalPosition::new(40., 60.), 2.);
-        apply_drag_dropped_paths(&mut acc, &paths, Some(PhysicalPosition::new(21.0, 43.0)));
+        apply_drag_dropped_paths(&mut acc, &paths, IVec2::new(21, 43));
 
         let input = acc.take_input_state();
         let drag = input

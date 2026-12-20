@@ -27,6 +27,7 @@ pub struct CursorOutputTracking {
     last_lock_position: Option<IVec2>,
     active_grab_mode: Option<CursorGrabMode>,
     active_grab_can_warp: bool,
+    pub(crate) retry_wayland_hint: bool,
 }
 
 trait CursorWindowOps {
@@ -292,6 +293,7 @@ fn apply_cursor_output_state(
     // compositor confirmations. Wait for pointer focus before requesting it.
     let outside = track.wayland && !acc.pointer_inside;
     if !acc.window_focused || outside {
+        track.retry_wayland_hint = false;
         if outside && state.lock_cursor {
             acc.mouse_active = false;
             static PENDING: std::sync::Once = std::sync::Once::new();
@@ -318,8 +320,10 @@ fn apply_cursor_output_state(
         && track.active_grab_mode == Some(CursorGrabMode::Confined)
         && acc.awaiting_relative;
     if !promote && !lock_state_changed(state, track) {
+        retry_position_hint(window, state, track);
         return Ok(());
     }
+    track.retry_wayland_hint = false;
 
     if state.lock_cursor {
         let target = lock_cursor_position_or_center(state.lock_cursor_position, window);
@@ -375,6 +379,7 @@ fn apply_cursor_output_state(
             // The hint is double buffered. Queue it for the next present while
             // the constraint is alive, not immediately before destroying it.
             let hint = window.warp_cursor_logical(target);
+            track.retry_wayland_hint = hint.is_err();
             static HINT: std::sync::Once = std::sync::Once::new();
             HINT.call_once(|| {
                 logger::info!("Wayland lock inferred over surface, position hint={hint:?}");
@@ -390,6 +395,21 @@ fn apply_cursor_output_state(
     }
 
     release_cursor(window, acc, state, track)
+}
+
+fn retry_position_hint(
+    window: &(impl CursorWindowOps + ?Sized),
+    state: &OutputState,
+    track: &mut CursorOutputTracking,
+) {
+    if std::mem::take(&mut track.retry_wayland_hint)
+        && track.active_grab_mode == Some(CursorGrabMode::Locked)
+    {
+        let target = lock_cursor_position_or_center(state.lock_cursor_position, window);
+        let result = window.warp_cursor_logical(target);
+        static RETRY: std::sync::Once = std::sync::Once::new();
+        RETRY.call_once(|| logger::info!("Wayland lock position hint retry={result:?}"));
+    }
 }
 
 fn release_cursor(
@@ -798,6 +818,14 @@ mod tests {
         assert_eq!(
             acc.take_input_state().mouse.unwrap().direct_delta,
             Vec2::new(1., -2.)
+        );
+        let before = window.events().len();
+        for _ in 0..3 {
+            apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();
+        }
+        assert_eq!(
+            &window.events()[before..],
+            &[FakeCursorEvent::warp(CursorGrabMode::Locked, Vec2::ONE)]
         );
         acc.pointer_inside = false;
         apply_cursor_output_state(&window, &mut acc, &state, &mut track).unwrap();

@@ -75,7 +75,7 @@ pub fn linux_graphical_session_available() -> bool {
         match display_session(
             present("DISPLAY"),
             present("WAYLAND_DISPLAY"),
-            present("WAYLAND_SOCKET"),
+            present("WAYLAND_SOCKET") || crate::wayland_socket::reserved(),
         ) {
             DisplaySession::Named => true,
             DisplaySession::Headless => false,
