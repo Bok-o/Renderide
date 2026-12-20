@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RenderingSettings {
+    /// Render camera-specific mono reflections and portals for secondary cameras.
+    pub secondary_camera_portals: bool,
     /// Swapchain presentation mode applied live without restart through
     /// [`crate::gpu::GpuContext::set_present_mode`].
     pub presentation_mode: PresentationModeSetting,
@@ -55,6 +57,7 @@ pub struct RenderingSettings {
 impl Default for RenderingSettings {
     fn default() -> Self {
         Self {
+            secondary_camera_portals: false,
             presentation_mode: PresentationModeSetting::default(),
             graphics_api: GraphicsApiSetting::default(),
             window_backend: WindowBackendSetting::default(),

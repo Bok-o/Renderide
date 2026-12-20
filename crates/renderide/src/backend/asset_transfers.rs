@@ -722,6 +722,11 @@ impl AssetTransferQueue {
         &self.pools.render_texture_pool
     }
 
+    /// Updates view-local portal bindings before extraction.
+    pub(crate) fn render_texture_pool_mut(&mut self) -> &mut RenderTexturePool {
+        &mut self.pools.render_texture_pool
+    }
+
     /// Resident video-texture pool.
     #[inline]
     pub(crate) fn video_texture_pool(&self) -> &VideoTexturePool {

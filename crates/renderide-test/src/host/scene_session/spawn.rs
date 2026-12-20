@@ -29,9 +29,17 @@ pub(super) fn spawn_renderer(
     cfg: &SceneSessionConfig,
     queue_name: &str,
     backing_dir: &Path,
+    secondary: bool,
 ) -> Result<SpawnedRenderer, HarnessError> {
     let mut cmd = Command::new(&cfg.renderer_path);
-    let args = renderer_spawn_args(cfg, queue_name);
+    let mut args = renderer_spawn_args(cfg, queue_name);
+    if secondary {
+        args.retain(|s| s != "--ignore-config");
+        let path = backing_dir.join("config.toml");
+        std::fs::write(&path, "[rendering]\nsecondary_camera_portals = true\n")
+            .map_err(|e| HarnessError::QueueOptions(e.to_string()))?;
+        cmd.env("RENDERIDE_CONFIG", path);
+    }
     cmd.args(&args);
     cmd.env("RENDERIDE_INTERPROCESS_DIR", backing_dir);
 

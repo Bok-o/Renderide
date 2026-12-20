@@ -56,6 +56,8 @@ use spawn::spawn_renderer;
 pub enum SessionTemplate {
     /// A planar mirror with a red marker behind the viewer.
     Mirror,
+    /// Offset camera reflected marker displayed on a fullscreen monitor.
+    SecondaryMirror,
     /// Original UV sphere baseline (no shader uploaded; renders on Null/checkerboard).
     Sphere,
     /// Procedural torus rendered through the embedded `unlit_default` shader with a texture.
@@ -115,7 +117,13 @@ pub(super) fn run_session(
         backing_dir.display()
     );
 
-    let mut spawned = spawn_renderer(cfg, &session.connection_params.queue_name, &backing_dir)?;
+    let secondary = matches!(template, SessionTemplate::SecondaryMirror);
+    let mut spawned = spawn_renderer(
+        cfg,
+        &session.connection_params.queue_name,
+        &backing_dir,
+        secondary,
+    )?;
 
     let mut lockstep = LockstepDriver::new(FrameSubmitScalars::default());
     run_handshake(
@@ -125,8 +133,13 @@ pub(super) fn run_session(
         DEFAULT_HANDSHAKE_TIMEOUT,
     )?;
 
-    let mirror_target = matches!(template, SessionTemplate::Mirror).then_some(scene_texture_id(0));
-    if let Some(asset_id) = mirror_target {
+    let mirror_target = matches!(
+        template,
+        SessionTemplate::Mirror | SessionTemplate::SecondaryMirror
+    )
+    .then_some(scene_texture_id(0));
+    let camera_target = secondary.then_some(scene_texture_id(1));
+    for asset_id in mirror_target.into_iter().chain(camera_target) {
         use renderide_shared::shared::{RendererCommand, SetRenderTextureFormat};
         let format = SetRenderTextureFormat {
             asset_id,
@@ -164,6 +177,7 @@ pub(super) fn run_session(
         &backing_dir,
         &setup.scene,
         mirror_target,
+        camera_target,
         &mut lockstep,
     )?;
 
@@ -268,6 +282,7 @@ struct UnlitTexturedMaterialParams {
 fn template_label(template: &SessionTemplate) -> &'static str {
     match template {
         SessionTemplate::Mirror => "Mirror",
+        SessionTemplate::SecondaryMirror => "SecondaryMirror",
         SessionTemplate::Sphere => "Sphere",
         SessionTemplate::Torus { .. } => "Torus",
         SessionTemplate::MultiPrimitiveUnlitGrid { .. } => "MultiPrimitiveUnlitGrid",
@@ -280,6 +295,26 @@ fn template_label(template: &SessionTemplate) -> &'static str {
 fn build_scene_setup(template: SessionTemplate) -> SceneSetup {
     match template {
         SessionTemplate::Mirror => mirror_setup(),
+        SessionTemplate::SecondaryMirror => {
+            let mut setup = mirror_setup();
+            // Reflection.shader samples the whole screen in projected coordinates.
+            // This monitor fills the main view and is outside the offset camera frustum.
+            let mut monitor = unlit_color_material_for_scene(2, [1.; 4]);
+            if let Some(binding) = &mut monitor.binding {
+                binding.shader_name = "Reflection.shader";
+                binding.shader_variant_bits = None;
+                binding.reflection_target = Some(scene_texture_id(1));
+            }
+            setup.materials.push(monitor);
+            setup.scene.renderables.push(SceneRenderable {
+                transform_id: 2,
+                pose: transform(Vec3::new(0., 0., -2.7), Vec3::ONE, Quat::IDENTITY),
+                mesh_asset_id: scene_mesh_id(0),
+                material_asset_id: scene_material_id(2),
+                sorting_order: 0,
+            });
+            setup
+        }
         SessionTemplate::Sphere => sphere_setup(),
         SessionTemplate::Torus {
             texture_rgba,
@@ -1079,6 +1114,39 @@ mod mirror_tests {
     #[test]
     #[ignore = "requires a built renderer, GPU and host IPC"]
     fn mono_mirror_orientation() -> Result<(), Box<dyn std::error::Error>> {
+        let mut image = render(SessionTemplate::Mirror)?;
+        check_orientation(&mut image);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a built renderer, GPU and host IPC"]
+    fn secondary_mirror_parallax() -> Result<(), Box<dyn std::error::Error>> {
+        let image = render(SessionTemplate::SecondaryMirror)?;
+        // With horizontal FOV 60, the 1.4 m offset at 7.5 m reflected
+        // distance shifts the red block ~41 pixels away from the center.
+        let mut counts = [0usize; 3];
+        for (x, _, pixel) in image.enumerate_pixels() {
+            let [r, g, b] = pixel.0;
+            if r > 100 && g.max(b) < r / 2 {
+                counts[if x < 108 {
+                    0
+                } else if x > 148 {
+                    2
+                } else {
+                    1
+                }] += 1;
+            }
+        }
+        assert!(
+            counts[0].max(counts[2]) > 64
+                && counts[0].max(counts[2]) > 4 * (counts[1] + counts[0].min(counts[2])),
+            "red marker left/center/right: {counts:?}"
+        );
+        Ok(())
+    }
+
+    fn render(template: SessionTemplate) -> Result<image::RgbImage, Box<dyn std::error::Error>> {
         let renderer_path = crate::scene_dsl::runner::renderer_next_to_current_exe()
             .ok_or("build renderide-renderer first")?;
         let mut harness = crate::host::HostHarness::start(crate::host::HostHarnessConfig {
@@ -1089,13 +1157,16 @@ mod mirror_tests {
             interval_ms: 250,
             timeout: Duration::from_secs(60),
             verbose_renderer: true,
-            template: SessionTemplate::Mirror,
+            template,
         })?;
         let outcome = harness.run()?;
-        let mut image = image::open(outcome.png_path)?.into_rgb8();
+        Ok(image::open(outcome.png_path)?.into_rgb8())
+    }
+
+    fn check_orientation(image: &mut image::RgbImage) {
         // Headless readback copies raw offscreen rows. Apply the desktop
         // presentation flip so the upper half corresponds to world +Y.
-        image::imageops::flip_vertical_in_place(&mut image);
+        image::imageops::flip_vertical_in_place(image);
         let mut red = [0usize; 2];
         for (x, y, pixel) in image.enumerate_pixels() {
             let [r, g, b] = pixel.0;
@@ -1107,6 +1178,5 @@ mod mirror_tests {
             red[0] > 64 && red[0] > 4 * red[1],
             "reflected red pixels by half: {red:?}"
         );
-        Ok(())
     }
 }

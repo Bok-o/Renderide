@@ -99,6 +99,8 @@ struct SceneSharedMemoryRegions {
     light_states_bytes: Vec<u8>,
     portal_additions: Vec<u8>,
     portal_states: Vec<u8>,
+    camera_states: Vec<u8>,
+    camera_additions: Vec<u8>,
 }
 
 impl SceneSharedMemoryRegions {
@@ -136,6 +138,8 @@ impl SceneSharedMemoryRegions {
             light_states_bytes,
             portal_additions: Vec::new(),
             portal_states: Vec::new(),
+            camera_states: Vec::new(),
+            camera_additions: Vec::new(),
         }
     }
 
@@ -148,6 +152,8 @@ impl SceneSharedMemoryRegions {
             + self.light_states_bytes.len()
             + self.portal_additions.len()
             + self.portal_states.len()
+            + self.camera_states.len()
+            + self.camera_additions.len()
     }
 }
 
@@ -161,6 +167,8 @@ struct SceneSharedMemoryLayout {
     light_states: SharedMemoryBufferDescriptor,
     portal_additions: SharedMemoryBufferDescriptor,
     portal_states: SharedMemoryBufferDescriptor,
+    camera_states: SharedMemoryBufferDescriptor,
+    camera_additions: SharedMemoryBufferDescriptor,
 }
 
 impl SceneSharedMemoryLayout {
@@ -222,6 +230,18 @@ impl SceneSharedMemoryLayout {
                 &mut offset,
                 regions.portal_states.len(),
             ),
+            camera_states: descriptor_for_region(
+                buffer_id,
+                capacity,
+                &mut offset,
+                regions.camera_states.len(),
+            ),
+            camera_additions: descriptor_for_region(
+                buffer_id,
+                capacity,
+                &mut offset,
+                regions.camera_additions.len(),
+            ),
         }
     }
 }
@@ -232,6 +252,7 @@ pub(super) fn build_scene_state(
     backing_dir: &Path,
     scene: &SceneSubmission,
     mirror_target: Option<i32>,
+    camera_target: Option<i32>,
     lockstep: &mut LockstepDriver,
 ) -> Result<SceneState, HarnessError> {
     let mut regions = SceneSharedMemoryRegions::build(scene);
@@ -254,6 +275,41 @@ pub(super) fn build_scene_state(
         state.pack(&mut MemoryPacker::new(row));
         state.renderable_index = -1;
         state.pack(&mut MemoryPacker::new(sentinel));
+    }
+    if let Some(render_texture_asset_id) = camera_target {
+        use renderide_shared::shared::{CAMERA_STATE_HOST_ROW_BYTES, CameraState, RenderRect};
+        let mut poses = pose_rows(scene);
+        let transform_id = target_transform_count(scene);
+        poses.push(TransformPoseRow {
+            transform_id,
+            pose: super::transform(Vec3::new(1.4, 0., -3.), Vec3::ONE, Quat::IDENTITY),
+        });
+        regions.pose_updates_bytes = encode_transform_pose_updates(&poses);
+        regions.camera_additions = encode_additions(&[transform_id]);
+        let mut camera = CameraState {
+            renderable_index: 0,
+            field_of_view: 60.,
+            near_clip: 0.05,
+            far_clip: 100.,
+            viewport: RenderRect {
+                x: 0.,
+                y: 0.,
+                width: 1.,
+                height: 1.,
+            },
+            render_texture_asset_id,
+            flags: 1,
+            ..Default::default()
+        };
+        regions
+            .camera_states
+            .resize(2 * CAMERA_STATE_HOST_ROW_BYTES, 0);
+        let (row, end) = regions
+            .camera_states
+            .split_at_mut(CAMERA_STATE_HOST_ROW_BYTES);
+        camera.pack(&mut MemoryPacker::new(row));
+        camera.renderable_index = -1;
+        camera.pack(&mut MemoryPacker::new(end));
     }
     let total_bytes = regions.total_bytes();
     let cfg = SharedMemoryWriterConfig {
@@ -457,6 +513,20 @@ fn write_scene_regions(
         &regions.light_states_bytes,
         "light_states",
     )?;
+    if !regions.camera_states.is_empty() {
+        write_region(
+            writer,
+            layout.camera_additions,
+            &regions.camera_additions,
+            "camera additions",
+        )?;
+        write_region(
+            writer,
+            layout.camera_states,
+            &regions.camera_states,
+            "camera states",
+        )?;
+    }
     if !regions.portal_states.is_empty() {
         write_region(
             writer,
@@ -501,7 +571,8 @@ fn build_render_space_update(
         ambient_light: RenderSH2::default(),
         overriden_view_transform: RenderTransform::default(),
         transforms_update: Some(TransformsUpdate {
-            target_transform_count: target_transform_count(scene),
+            target_transform_count: target_transform_count(scene)
+                + i32::from(layout.camera_states.length > 0),
             removals: SharedMemoryBufferDescriptor::default(),
             parent_updates: SharedMemoryBufferDescriptor::default(),
             pose_updates: layout.pose_updates,
@@ -518,7 +589,13 @@ fn build_render_space_update(
             removals: SharedMemoryBufferDescriptor::default(),
             additions: layout.light_additions,
         }),
-        cameras_update: None,
+        cameras_update: (layout.camera_states.length > 0).then_some(
+            renderide_shared::shared::CameraRenderablesUpdate {
+                states: layout.camera_states,
+                additions: layout.camera_additions,
+                ..Default::default()
+            },
+        ),
         camera_portals_update: (layout.portal_states.length > 0).then_some(
             CameraPortalsRenderablesUpdate {
                 states: layout.portal_states,

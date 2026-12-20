@@ -27,9 +27,7 @@ use crate::assets::texture::estimate_gpu_texture_bytes;
 use crate::gpu::GpuLimits;
 use crate::gpu_pools::VramResourceKind;
 use crate::gpu_pools::impl_gpu_resource;
-use crate::gpu_pools::resource_pool::{
-    GpuResourcePool, UntrackedAccess, impl_resident_pool_facade,
-};
+use crate::gpu_pools::resource_pool::{GpuResourcePool, UntrackedAccess, impl_pool_common};
 use crate::gpu_pools::sampler_state::SamplerState;
 use crate::shared::SetRenderTextureFormat;
 
@@ -169,15 +167,47 @@ impl GpuRenderTexture {
 /// Pool of [`GpuRenderTexture`] entries keyed by host asset id.
 #[derive(Debug)]
 pub struct RenderTexturePool {
+    /// Only published for secondary consumers with valid cached images.
+    pub(crate) portals:
+        hashbrown::HashMap<(crate::camera::SecondaryCameraId, i32), Arc<GpuRenderTexture>>,
     /// Shared resident GPU resource table.
     inner: GpuResourcePool<GpuRenderTexture, UntrackedAccess>,
 }
 
-impl_resident_pool_facade!(
-    RenderTexturePool,
-    GpuRenderTexture,
-    VramResourceKind::Texture,
-);
+impl_pool_common!(RenderTexturePool, GpuRenderTexture);
+
+impl Default for RenderTexturePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderTexturePool {
+    /// Creates an empty pool.
+    pub fn new() -> Self {
+        Self {
+            inner: GpuResourcePool::new(UntrackedAccess::new(VramResourceKind::Texture)),
+            portals: Default::default(),
+        }
+    }
+
+    /// Resolve material reads only. Writes and other views always use the host storage.
+    pub(crate) fn sample_for(
+        &self,
+        target: crate::frame_contract::OffscreenWriteTarget,
+        asset_id: i32,
+    ) -> Option<&GpuRenderTexture> {
+        if let crate::frame_contract::OffscreenWriteTarget::HostRenderTexture {
+            portal_owner: Some(owner),
+            ..
+        } = target
+            && let Some(texture) = self.portals.get(&(owner, asset_id))
+        {
+            return Some(texture);
+        }
+        self.get(asset_id)
+    }
+}
 
 impl RenderTexturePool {
     /// Number of resident render texture entries.

@@ -333,7 +333,7 @@ impl EmbeddedMaterialBindResources {
                 }
                 pools
                     .render_texture
-                    .get(asset_id)
+                    .sample_for(offscreen_write_target, asset_id)
                     .filter(|t| t.is_sampleable())
                     .map(|t| t.color_view.clone())
             }

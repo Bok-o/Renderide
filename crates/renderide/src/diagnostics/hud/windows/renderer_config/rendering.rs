@@ -75,6 +75,10 @@ fn rendering_presentation_section(ui: &imgui::Ui, g: &mut RendererSettings, dirt
 /// Edits render-graph-facing output format and sample-count settings.
 fn rendering_graph_section(ui: &imgui::Ui, g: &mut RendererSettings, dirty: &mut bool) {
     ui.text("Graph");
+    *dirty |= ui.checkbox(
+        "Secondary camera portals",
+        &mut g.rendering.secondary_camera_portals,
+    );
     ui.indent();
     ui.text_disabled("MSAA (main window forward path; clamped to GPU max).");
     for (i, &msaa) in MsaaSampleCount::ALL.iter().enumerate() {

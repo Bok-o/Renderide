@@ -11,6 +11,9 @@ use crate::runtime::offscreen_tasks::submit_completion::SubmitCompletionWorkQueu
 
 /// Per-tick gates and reusable view-planning scratch.
 pub(in crate::runtime) struct RuntimeTickState {
+    /// View-local reflection storage and scheduling ages.
+    pub(in crate::runtime) secondary_portals:
+        crate::runtime::frame::view_planning::SecondaryPortals,
     /// Wall-clock anchor for Unity-style shader time inputs.
     started_at: Instant,
     /// Elapsed renderer runtime in seconds captured at the start of the current tick.
@@ -51,6 +54,7 @@ impl RuntimeTickState {
             lockstep_one_credit_block: OneCreditBlockReason::None,
             lockstep_wait_reason: HostWaitReason::None,
             secondary_view_tasks_scratch: Vec::new(),
+            secondary_portals: Default::default(),
             camera_portal_view_tasks_scratch: Vec::new(),
             submit_completion_work: SubmitCompletionWorkQueue::new(),
             pending_reflection_probe_render_results: Vec::new(),
