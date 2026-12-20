@@ -46,7 +46,7 @@ pub(super) fn handle_start_renderer(
         .current_dir(&config.renderite_directory);
     lifetime.prepare_command(&mut renderer_cmd);
     #[cfg(target_os = "linux")]
-    let spawned = crate::wayland_socket::spawn_renderer(&mut renderer_cmd);
+    let spawned = super::native::spawn(&mut renderer_cmd);
     #[cfg(not(target_os = "linux"))]
     let spawned = renderer_cmd.spawn();
     let process = spawned.map_err(|e| {

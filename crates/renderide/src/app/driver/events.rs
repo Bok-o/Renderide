@@ -50,6 +50,12 @@ impl AppDriver {
                 {
                     use winit::platform::wayland::ActiveEventLoopExtWayland;
                     self.cursor_output_tracking.wayland = event_loop.is_wayland();
+                    if self.clipboard.is_none() {
+                        self.clipboard = super::clipboard::start(
+                            event_loop,
+                            self.cursor_output_tracking.wayland,
+                        );
+                    }
                 }
                 let window = target.window();
                 self.input.sync_window_resolution_logical(window.as_ref());
@@ -96,6 +102,13 @@ impl ApplicationHandler for AppDriver {
         self.ensure_render_target(event_loop);
     }
 
+    #[cfg(target_os = "linux")]
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if let Some(bridge) = &mut self.clipboard {
+            bridge.dispatch(event_loop);
+        }
+    }
+
     fn device_event(
         &mut self,
         _event_loop: &dyn ActiveEventLoop,
@@ -123,6 +136,12 @@ impl ApplicationHandler for AppDriver {
                 return;
             };
             if target.window().id() != window_id {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(bridge) = &mut self.clipboard
+                && bridge.receive(&event)
+            {
                 return;
             }
             if matches!(event, WindowEvent::RedrawRequested) {

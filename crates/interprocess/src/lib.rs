@@ -41,3 +41,5 @@ pub use options::{
 pub use publisher::Publisher;
 pub use queue::QueueFactory;
 pub use subscriber::Subscriber;
+
+pub mod clipboard;

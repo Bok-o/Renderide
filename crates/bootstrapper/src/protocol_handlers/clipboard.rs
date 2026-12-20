@@ -80,12 +80,16 @@ pub(super) fn handle_get_text(outgoing: &mut Publisher) -> LoopAction {
             })
         })
         .unwrap_or_default();
+    publish(outgoing, &text);
+    LoopAction::Continue
+}
+
+pub(super) fn publish(outgoing: &mut Publisher, text: &str) {
     if !outgoing.try_enqueue(text.as_bytes()) {
         static FAILED: Once = Once::new();
         FAILED
             .call_once(|| logger::warn!("Failed to enqueue GETTEXT response on bootstrapper_out"));
     }
-    LoopAction::Continue
 }
 
 /// Writes UTF-8 text to the system clipboard on a best-effort basis.

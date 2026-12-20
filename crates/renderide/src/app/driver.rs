@@ -1,5 +1,7 @@
 //! Winit application driver state and event-loop integration.
 
+#[cfg(any(target_os = "linux", test))]
+mod clipboard;
 mod events;
 mod frame;
 mod logging;
@@ -38,6 +40,8 @@ pub(super) fn tick_phase_trace(phase: &'static str) {
 
 /// Winit application handler for the renderer process.
 pub(crate) struct AppDriver {
+    #[cfg(target_os = "linux")]
+    clipboard: Option<clipboard::Bridge>,
     pub(in crate::app::driver) runtime: RendererRuntime,
     pub(in crate::app::driver) startup_gpu: GpuStartupConfig,
     pub(in crate::app::driver) log_level_cli: Option<LogLevel>,
@@ -79,6 +83,8 @@ impl AppDriver {
         exit: Rc<RefCell<ExitState>>,
     ) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            clipboard: None,
             runtime,
             startup_gpu,
             log_level_cli,

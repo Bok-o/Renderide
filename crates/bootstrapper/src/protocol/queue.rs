@@ -79,12 +79,24 @@ pub fn queue_loop(
     heartbeat_deadline: &Arc<Mutex<Instant>>,
     renderer_child: &SharedChildSlot,
 ) -> Result<(), BootstrapError> {
+    #[cfg(target_os = "linux")]
+    let outgoing = std::cell::RefCell::new(outgoing);
     process_messages(
         cancel,
-        || incoming.dequeue(cancel),
+        || {
+            #[cfg(target_os = "linux")]
+            if protocol_handlers::poll(&mut outgoing.borrow_mut(), false) {
+                incoming.wait_for_message_timeout(std::time::Duration::from_millis(5));
+                return incoming.try_dequeue().unwrap_or_default();
+            }
+            incoming.dequeue(cancel)
+        },
         |cmd| {
             protocol_handlers::dispatch_command(
                 cmd,
+                #[cfg(target_os = "linux")]
+                &mut outgoing.borrow_mut(),
+                #[cfg(not(target_os = "linux"))]
                 outgoing,
                 config,
                 lifetime,

@@ -1,6 +1,10 @@
 //! Per-variant handling for [`crate::protocol::HostCommand`] messages from the Host.
 
 mod clipboard;
+#[cfg(any(target_os = "linux", test))]
+mod native;
+#[cfg(target_os = "linux")]
+pub(crate) use native::poll;
 mod renderer;
 
 use std::sync::atomic::AtomicBool;
@@ -41,6 +45,17 @@ pub(crate) fn dispatch_command(
     renderer_child: &SharedChildSlot,
     cancel: &AtomicBool,
 ) -> Result<LoopAction, BootstrapError> {
+    #[cfg(target_os = "linux")]
+    match &cmd {
+        HostCommand::GetText if native::submit(None, outgoing) => return Ok(LoopAction::Continue),
+        HostCommand::SetText(text) if native::submit(Some(text.clone()), outgoing) => {
+            return Ok(LoopAction::Continue);
+        }
+        HostCommand::StartRenderer(_) => {
+            poll(outgoing, true);
+        }
+        _ => {}
+    }
     match cmd {
         HostCommand::Heartbeat => Ok(handle_heartbeat(heartbeat_deadline)),
         HostCommand::Shutdown => Ok(handle_shutdown()),

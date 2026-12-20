@@ -6,6 +6,12 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: single-threaded entry, before any other descriptor users. The
+    // launcher transfers exclusive ownership of the advertised socket.
+    unsafe {
+        interprocess::clipboard::reserve();
+    }
     match renderide::run() {
         Ok(exit) => std::process::exit(exit.process_code()),
         Err(e) => {
