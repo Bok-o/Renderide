@@ -1,8 +1,8 @@
 //! Camera-portal view-planning data.
 
-use glam::Mat4;
-
-use crate::camera::{CameraPortalMode, CameraPortalSourceView, CameraRenderRect};
+use crate::camera::{
+    CameraPortalMode, CameraPortalSourceView, CameraPortalSurface, CameraRenderRect,
+};
 use crate::scene::RenderSpaceId;
 use crate::shared::{CameraPortalState, RenderingContext};
 
@@ -42,7 +42,25 @@ pub(super) struct CameraPortalViewTask {
     /// Render context used for transform/material overrides.
     pub(super) render_context: RenderingContext,
     /// Surface matrix copied before per-eye view construction.
-    pub(super) surface_world_matrix: Mat4,
+    pub(super) surface: CameraPortalSurface,
+    /// Resident mesh bounds in surface-local coordinates.
+    pub(super) bounds: crate::shared::RenderBoundingBox,
+}
+
+impl CameraPortalViewTask {
+    /// Test the local box against the source eye before reflecting or teleporting it.
+    pub(super) fn visible_from(&self, source: CameraPortalSourceView) -> bool {
+        use crate::world_mesh::culling::frustum::{
+            mesh_bounds_degenerate_for_cull, world_aabb_visible_in_homogeneous_clip,
+        };
+        let extents = self.bounds.extents.abs();
+        mesh_bounds_degenerate_for_cull(&self.bounds)
+            || world_aabb_visible_in_homogeneous_clip(
+                source.proj * source.view * self.surface.world_matrix,
+                self.bounds.center - extents,
+                self.bounds.center + extents,
+            )
+    }
 }
 
 impl CameraPortalSourceViewPlans {

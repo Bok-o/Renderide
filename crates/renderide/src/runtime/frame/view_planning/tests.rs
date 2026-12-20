@@ -638,7 +638,7 @@ fn prepared_view_helpers_prefer_eye_world_position_over_head_output() {
 }
 
 #[test]
-fn mirror_without_a_renderer_index_uses_the_portal_transform() {
+fn mirror_without_a_renderer_index_is_detached() {
     let mut runtime = build_runtime();
     let sid = RenderSpaceId(3);
     seed_view_task_space(&mut runtime.scene, sid, true);
@@ -648,10 +648,68 @@ fn mirror_without_a_renderer_index_uses_the_portal_transform() {
         ..camera_portal_state(17)
     };
     runtime.scene.test_push_camera_portal(sid, 0, 0, state);
-    let task = runtime
-        .camera_portal_view_task(sid, 0)
-        .expect("mirror task");
-    assert_eq!(task.surface_world_matrix, glam::Mat4::IDENTITY);
-    assert_eq!(task.render_texture_id, 17);
-    assert_eq!(task.mode, CameraPortalMode::Mirror);
+    // Unity removes the component from the old surface when the index is lost.
+    assert!(runtime.camera_portal_view_task(sid, 0).is_none());
+}
+
+#[test]
+fn portal_inherits_source_clear_unless_overridden() {
+    let source = FrameViewClear::color(glam::Vec4::new(0.2, 0.4, 0.6, 0.8));
+    assert_eq!(
+        camera_portal_clear(source, 0, CameraClearMode::Skybox),
+        source
+    );
+    assert_eq!(
+        camera_portal_clear(source, 1 << 1, CameraClearMode::Color),
+        FrameViewClear::color(glam::Vec4::ZERO)
+    );
+    assert_eq!(
+        camera_portal_clear(main_view_clear(), 0, CameraClearMode::Color),
+        FrameViewClear::skybox()
+    );
+}
+
+#[test]
+fn portal_visibility_uses_source_eye_and_transformed_mesh_bounds() {
+    let task = CameraPortalViewTask {
+        render_space_id: RenderSpaceId(1),
+        portal_index: 0,
+        state: camera_portal_state(17),
+        renderable_index: 0,
+        render_texture_id: 17,
+        mode: CameraPortalMode::Mirror,
+        render_context: RenderingContext::Mirror,
+        surface: CameraPortalSurface::new(glam::Mat4::from_translation(glam::Vec3::new(
+            3.0, 0.0, 0.5,
+        ))),
+        bounds: crate::shared::RenderBoundingBox {
+            center: glam::Vec3::ZERO,
+            extents: glam::Vec3::splat(0.25),
+        },
+    };
+    let source = |position| {
+        CameraPortalSourceView::new(test_eye(position), Default::default(), Default::default())
+    };
+    assert!(!task.visible_from(source(glam::Vec3::ZERO)));
+    assert!(task.visible_from(source(glam::Vec3::new(2.0, 0.0, 0.0))));
+}
+
+#[test]
+fn mirror_rotation_ignores_stretched_parent() {
+    let mut scene = SceneCoordinator::new();
+    let sid = RenderSpaceId(1);
+    let parent = RenderTransform {
+        scale: glam::Vec3::new(4.0, 1.0, 0.2),
+        rotation: glam::Quat::from_rotation_x(0.3),
+        ..identity_render_transform()
+    };
+    let child = RenderTransform {
+        rotation: glam::Quat::from_rotation_y(0.7),
+        ..identity_render_transform()
+    };
+    scene.test_seed_space_identity_worlds(sid, vec![parent, child], vec![-1, 0]);
+    let rotation = scene
+        .world_rotation_for_render_context(sid, 1, RenderingContext::UserView, glam::Mat4::IDENTITY)
+        .unwrap();
+    assert!(rotation.abs_diff_eq(parent.rotation * child.rotation, 1e-6));
 }

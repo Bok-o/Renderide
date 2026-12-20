@@ -108,6 +108,7 @@ impl FrameResourceManager {
                 has_selective_roots: false,
                 head_output_transform: glam::Mat4::IDENTITY,
                 render_shadows: true,
+                punctual_lights: true,
                 cull: None,
             }],
             None,
@@ -253,6 +254,9 @@ where
     let mut resolved = Vec::new();
     let mut visibility_stats =
         resolve_lights_for_space_ids(scene, desc, &light_space_ids, &mut resolved);
+    if !desc.punctual_lights {
+        resolved.retain(|light| light.light_type == crate::shared::LightType::Directional);
+    }
     order_lights_for_clustered_shading_in_place(&mut resolved);
     let resolved_len = resolved.len();
     let kept = resolved_len.min(MAX_LIGHTS);

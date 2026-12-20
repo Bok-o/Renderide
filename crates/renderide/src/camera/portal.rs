@@ -78,13 +78,18 @@ impl CameraPortalSourceView {
 pub struct CameraPortalSurface {
     /// World matrix of the mesh renderer that owns the portal surface.
     pub world_matrix: Mat4,
+    /// Hierarchy rotation, when available independently of scale and shear.
+    pub world_rotation: Option<glam::Quat>,
 }
 
 impl CameraPortalSurface {
     /// Builds surface data from a resolved mesh-renderer world matrix.
     #[inline]
     pub const fn new(world_matrix: Mat4) -> Self {
-        Self { world_matrix }
+        Self {
+            world_matrix,
+            world_rotation: None,
+        }
     }
 }
 
@@ -114,7 +119,7 @@ pub fn host_camera_frame_for_camera_portal(
     let source_proj = camera_portal_projection(source, clip, has_far_clip_override);
     let (view, clip_plane_position, clip_plane_normal) = match mode {
         CameraPortalMode::Mirror => {
-            let plane = mirror_plane_from_surface(surface.world_matrix, state)?;
+            let plane = mirror_plane_from_surface(surface, state)?;
             let reflection = reflection_matrix(plane.normal, plane.position, state.plane_offset);
             (source.view * reflection, plane.position, plane.normal)
         }
@@ -201,30 +206,49 @@ fn camera_portal_projection(
             clip.near,
             clip.far,
         )
+    } else if has_far_clip_override && clip != source.clip {
+        // Replace only depth before oblique clipping. Eye offsets and scales
+        // live in the X/Y rows, including for off-center XR projections.
+        let depth = match source.projection_kind {
+            CameraProjectionKind::Perspective => {
+                reverse_z_perspective(1.0, std::f32::consts::FRAC_PI_2, clip.near, clip.far)
+            }
+            CameraProjectionKind::Orthographic => {
+                super::projection::reverse_z_orthographic(1.0, 1.0, clip.near, clip.far)
+            }
+        };
+        set_matrix_row(source.proj, 2, matrix_row(depth, 2))
     } else {
         source.proj
     }
 }
 
 fn mirror_plane_from_surface(
-    surface_world_matrix: Mat4,
+    surface: CameraPortalSurface,
     state: &CameraPortalState,
 ) -> Option<PortalPlane> {
+    let surface_world_matrix = surface.world_matrix;
     if !matrix_is_finite(surface_world_matrix) {
         return None;
     }
-    // Transform the plane normal by the cofactor matrix. Unlike decomposing
-    // the rotation, this also works when the mesh has zero thickness.
+    let local = normalize_vec3(state.plane_normal)?;
+    let position = surface_world_matrix.w_axis.truncate();
+    // Unity TransformDirection ignores scale. A flat matrix cannot be
+    // decomposed, so recover its perpendicular from the surviving axes.
+    if let Some(rotation) = surface.world_rotation.or_else(|| {
+        (surface_world_matrix.determinant() != 0.0)
+            .then(|| surface_world_matrix.to_scale_rotation_translation().1)
+    }) {
+        return Some(PortalPlane {
+            position,
+            normal: normalize_vec3(rotation * local)?,
+        });
+    }
     let x = surface_world_matrix.x_axis.truncate();
     let y = surface_world_matrix.y_axis.truncate();
     let z = surface_world_matrix.z_axis.truncate();
-    let local = normalize_vec3(state.plane_normal)?;
     let cofactor = y.cross(z) * local.x + z.cross(x) * local.y + x.cross(y) * local.z;
-    let mut normal = cofactor.try_normalize()?;
-    if x.dot(y.cross(z)) < 0.0 {
-        normal = -normal;
-    }
-    let position = surface_world_matrix.w_axis.truncate();
+    let normal = cofactor.try_normalize()?;
     Some(PortalPlane { position, normal })
 }
 
@@ -565,15 +589,61 @@ mod tests {
     }
 
     #[test]
+    fn tilted_normal_ignores_nonuniform_scale() {
+        let rotation = Quat::from_rotation_y(0.7);
+        let surface =
+            Mat4::from_scale_rotation_translation(Vec3::new(4.0, 1.0, 0.2), rotation, Vec3::ZERO);
+        let state = CameraPortalState {
+            plane_normal: Vec3::new(1.0, 2.0, 3.0),
+            ..Default::default()
+        };
+        let plane =
+            super::mirror_plane_from_surface(CameraPortalSurface::new(surface), &state).unwrap();
+        assert!(
+            plane
+                .normal
+                .abs_diff_eq(rotation * state.plane_normal.normalize(), 1e-6)
+        );
+    }
+
+    #[test]
+    fn asymmetric_far_override_changes_only_reverse_z_depth() {
+        let clip = CameraClipPlanes::new(0.05, 500.0);
+        let mut source = CameraPortalSourceView::new(
+            source_eye(Vec3::ZERO, clip),
+            clip,
+            super::CameraProjectionKind::Perspective,
+        );
+        source.proj.z_axis.x = 0.17;
+        source.proj.z_axis.y = -0.12;
+        let proj =
+            super::camera_portal_projection(source, CameraClipPlanes::new(clip.near, 12.0), true);
+        for row in [0, 1, 3] {
+            assert_eq!(
+                super::matrix_row(proj, row),
+                super::matrix_row(source.proj, row)
+            );
+        }
+        assert!((proj.project_point3(Vec3::NEG_Z * clip.near).z - 1.0).abs() < 1e-6);
+        assert!(proj.project_point3(Vec3::NEG_Z * 12.0).z.abs() < 1e-6);
+        let oblique = oblique_reverse_z_projection(proj, Vec4::new(0.0, 0.0, -1.0, -1.0)).unwrap();
+        assert!(oblique.project_point3(Vec3::NEG_Z * 13.0).z < 0.0);
+    }
+
+    #[test]
     fn flat_mirror_keeps_its_plane_when_thickness_is_zero() {
         let surface = Mat4::from_scale(Vec3::new(2.0, 3.0, 0.0));
         let state = CameraPortalState {
             plane_normal: Vec3::Z,
             ..Default::default()
         };
-        let plane = super::mirror_plane_from_surface(surface, &state).expect("flat mirror");
+        let plane = super::mirror_plane_from_surface(CameraPortalSurface::new(surface), &state)
+            .expect("flat mirror");
         assert!(plane.normal.abs_diff_eq(Vec3::Z, 1e-6));
-        assert!(super::mirror_plane_from_surface(Mat4::ZERO, &state).is_none());
+        assert!(
+            super::mirror_plane_from_surface(CameraPortalSurface::new(Mat4::ZERO), &state)
+                .is_none()
+        );
     }
 
     #[test]

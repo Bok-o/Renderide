@@ -57,10 +57,6 @@ static CAMERA_PORTAL_RT_MISSING_DEPTH_LOG: LazyLock<KeyedLogOnce<i32>> =
 static CAMERA_PORTAL_RT_MISSING_DEPTH_VIEW_LOG: LazyLock<KeyedLogOnce<i32>> =
     LazyLock::new(KeyedLogOnce::new);
 
-/// Once-only diagnostic gate for camera portal per-pixel-light disables.
-static CAMERA_PORTAL_DISABLE_PIXEL_LIGHTS_LOG: LazyLock<KeyedLogOnce<i32>> =
-    LazyLock::new(KeyedLogOnce::new);
-
 /// Camera histories follow the component through dense swaps and render-target changes.
 fn secondary_camera_view_id(
     render_space_id: RenderSpaceId,
@@ -212,14 +208,23 @@ fn camera_portal_write_target(rt_id: i32) -> OffscreenWriteTarget {
     OffscreenWriteTarget::host_render_texture(rt_id)
 }
 
-fn camera_portal_clear(flags: i32, mode: CameraClearMode) -> FrameViewClear {
+fn main_view_clear() -> FrameViewClear {
+    FrameViewClear::skybox()
+}
+
+fn camera_portal_clear(
+    source: FrameViewClear,
+    flags: i32,
+    mode: CameraClearMode,
+) -> FrameViewClear {
     if camera_portal_has_camera_clear_mode(flags) {
+        // CameraPortalState sends no ClearColor. Unity leaves it zero-initialized.
         FrameViewClear {
             mode,
-            color: glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+            color: glam::Vec4::ZERO,
         }
     } else {
-        FrameViewClear::skybox()
+        source
     }
 }
 
@@ -255,14 +260,6 @@ fn log_camera_portal_rt_missing_depth_view(rt_id: i32, sid: RenderSpaceId, porta
     if CAMERA_PORTAL_RT_MISSING_DEPTH_VIEW_LOG.should_log(rt_id) {
         logger::warn!(
             "camera portal: render texture {rt_id} missing depth view; space={sid:?} portal_index={portal_idx}"
-        );
-    }
-}
-
-fn log_camera_portal_disable_per_pixel_lights(rt_id: i32) {
-    if CAMERA_PORTAL_DISABLE_PIXEL_LIGHTS_LOG.should_log(rt_id) {
-        logger::debug!(
-            "camera portal: disablePerPixelLights requested for render texture {rt_id}; clustered lights do not expose a per-pixel light-count switch"
         );
     }
 }
@@ -464,7 +461,7 @@ impl RendererRuntime {
                     frame_time_seconds: self.tick_state.frame_time_seconds(),
                     view_id: ViewId::Main,
                     viewport_px: extent_px,
-                    clear: FrameViewClear::skybox(),
+                    clear: main_view_clear(),
                     profile: RenderPathProfile::xr_hmd(),
                     target: FrameViewPlanTarget::ExternalMultiview(ext),
                 },
@@ -488,7 +485,7 @@ impl RendererRuntime {
             &self.host_camera,
             render_context,
             self.tick_state.frame_time_seconds(),
-            FrameViewClear::skybox(),
+            main_view_clear(),
             profile.post_processing(),
         )
     }
@@ -581,12 +578,16 @@ impl RendererRuntime {
             );
             return;
         };
-        if camera_portal_disable_per_pixel_lights(task.state.flags) {
-            log_camera_portal_disable_per_pixel_lights(task.render_texture_id);
+        // Unity renders both eyes when the surface is visible to either one.
+        if !source_plans
+            .iter()
+            .any(|plan| task.visible_from(plan.source))
+        {
+            return;
         }
         for source_plan in source_plans.iter() {
             if let Some(plan) =
-                self.camera_portal_frame_view_plan(gpu, task, rt.clone(), source_plan)
+                self.camera_portal_frame_view_plan(gpu, &task, rt.clone(), source_plan)
             {
                 views.push(plan);
             }
@@ -607,26 +608,47 @@ impl RendererRuntime {
             CameraPortalMode::Mirror
         };
         let render_context = camera_portal_render_context(mode);
-        let Some(surface_world_matrix) = self
-            .camera_portal_surface_world_matrix(sid, state.mesh_renderer_index, render_context)
-            .or_else(|| {
-                // The host can provide a reflection texture before its optional
-                // mesh renderer has a dense index. The portal owns a transform.
-                let node = usize::try_from(entry.transform_id).ok()?;
-                self.scene.world_matrix_for_render_context(
-                    sid,
-                    node,
-                    render_context,
-                    self.host_camera.head_output_transform,
-                )
-            })
-        else {
-            logger::trace!(
-                "camera portal: missing surface transform for mesh renderer {}; space={sid:?} portal_index={portal_idx}",
-                state.mesh_renderer_index
-            );
+        // Unity detaches the portal when its renderer is unlinked. The
+        // portal component's own transform is not a drawable substitute.
+        let renderer = space
+            .static_mesh_renderers()
+            .get(usize::try_from(state.mesh_renderer_index).ok()?)?;
+        let node = usize::try_from(renderer.node_id).ok()?;
+        let context = self.scene.active_main_render_context();
+        if !renderer.emits_visible_color_draws()
+            || matches!(
+                self.scene.transform_special_layer(sid, node),
+                Some(crate::shared::LayerType::Hidden | crate::shared::LayerType::Overlay)
+            )
+            || self
+                .scene
+                .transform_has_degenerate_scale_for_context(sid, node, context)
+        {
             return None;
-        };
+        }
+        let material = renderer.primary_material_asset_id?;
+        self.backend
+            .material_property_store()
+            .shader_asset_for_material(material)?;
+        let mesh = self.backend.mesh_pool().get(renderer.mesh_asset_id)?;
+        if mesh.submeshes.is_empty() {
+            return None;
+        }
+        let surface_world_matrix = self.scene.world_matrix_for_render_context(
+            sid,
+            node,
+            context,
+            self.host_camera.head_output_transform,
+        )?;
+        let mut surface = CameraPortalSurface::new(surface_world_matrix);
+        if mode == CameraPortalMode::Mirror {
+            surface.world_rotation = self.scene.world_rotation_for_render_context(
+                sid,
+                node,
+                context,
+                self.host_camera.head_output_transform,
+            );
+        }
         Some(CameraPortalViewTask {
             render_space_id: sid,
             portal_index: portal_idx,
@@ -635,14 +657,15 @@ impl RendererRuntime {
             render_texture_id: state.render_texture_id,
             mode,
             render_context,
-            surface_world_matrix,
+            surface,
+            bounds: mesh.bounds,
         })
     }
 
     fn camera_portal_frame_view_plan<'a>(
         &mut self,
         gpu: &GpuContext,
-        task: CameraPortalViewTask,
+        task: &CameraPortalViewTask,
         rt: ResidentSecondaryRenderTexture,
         source_plan: CameraPortalSourceViewPlan,
     ) -> Option<FrameViewPlan<'a>> {
@@ -650,7 +673,7 @@ impl RendererRuntime {
             &self.host_camera,
             &task.state,
             source_plan.source,
-            CameraPortalSurface::new(task.surface_world_matrix),
+            task.surface,
             task.mode,
             camera_portal_has_far_clip_value(task.state.flags),
         ) else {
@@ -700,7 +723,11 @@ impl RendererRuntime {
                 frame_time_seconds: self.tick_state.frame_time_seconds(),
                 view_id,
                 viewport_px: source_plan.render_rect.extent_px,
-                clear: camera_portal_clear(task.state.flags, task.state.override_clear_flag_value),
+                clear: camera_portal_clear(
+                    main_view_clear(),
+                    task.state.flags,
+                    task.state.override_clear_flag_value,
+                ),
                 profile: RenderPathProfile::secondary_camera(ViewPostProcessing::disabled()),
                 target: FrameViewPlanTarget::offscreen(target_handles),
             },
@@ -710,6 +737,7 @@ impl RendererRuntime {
         }
         plan.render_space_scope = camera_portal_render_space_scope();
         plan.layer_policy = camera_portal_layer_policy();
+        plan.punctual_lights = !camera_portal_disable_per_pixel_lights(task.state.flags);
         plan.render_shadows = !camera_portal_disable_shadows(task.state.flags);
         Some(plan)
     }
@@ -769,30 +797,6 @@ impl RendererRuntime {
             projections.clip,
             Viewport::from_tuple(main_extent_px),
             self.host_camera.desktop_fov_degrees,
-        )
-    }
-
-    fn camera_portal_surface_world_matrix(
-        &self,
-        sid: RenderSpaceId,
-        mesh_renderer_index: i32,
-        render_context: RenderingContext,
-    ) -> Option<glam::Mat4> {
-        if mesh_renderer_index < 0 {
-            return None;
-        }
-        let space = self.scene.space(sid)?;
-        let renderer = space
-            .static_mesh_renderers()
-            .get(mesh_renderer_index as usize)?;
-        if renderer.node_id < 0 {
-            return None;
-        }
-        self.scene.world_matrix_for_render_context(
-            sid,
-            renderer.node_id as usize,
-            render_context,
-            self.host_camera.head_output_transform,
         )
     }
 
@@ -931,7 +935,7 @@ impl RendererRuntime {
                 frame_time_seconds: self.tick_state.frame_time_seconds(),
                 view_id: ViewId::Main,
                 viewport_px: main_extent_px,
-                clear: FrameViewClear::skybox(),
+                clear: main_view_clear(),
                 profile,
                 target,
             },
