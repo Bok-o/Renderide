@@ -85,7 +85,7 @@ pub fn queue_loop(
         cancel,
         || {
             #[cfg(target_os = "linux")]
-            if protocol_handlers::poll(&mut outgoing.borrow_mut(), false) {
+            if protocol_handlers::poll(&mut outgoing.borrow_mut()) {
                 incoming.wait_for_message_timeout(std::time::Duration::from_millis(5));
                 return incoming.try_dequeue().unwrap_or_default();
             }

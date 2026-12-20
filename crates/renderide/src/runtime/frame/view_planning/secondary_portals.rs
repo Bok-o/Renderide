@@ -56,8 +56,8 @@ pub(super) fn order<T>(
     for (i, producer) in producers.into_iter().rev() {
         cameras.insert(i, producer);
     }
-    cameras.append(&mut main);
-    cameras
+    main.append(&mut cameras);
+    main
 }
 
 fn extent((w, h): (u32, u32)) -> (u32, u32) {
@@ -118,6 +118,27 @@ fn select(mut priorities: Vec<(usize, SecondaryCameraId, u32, f32)>) -> Vec<usiz
         .collect()
 }
 
+// Publication has only one slot per camera and host texture.
+fn retain_unique_targets<T>(items: &mut Vec<T>, key: impl Fn(&T) -> (SecondaryCameraId, i32)) {
+    let mut unique = HashMap::new();
+    for item in items.iter() {
+        unique
+            .entry(key(item))
+            .and_modify(|single| *single = false)
+            .or_insert(true);
+    }
+    items.retain(|item| unique[&key(item)]);
+}
+
+#[test]
+fn shared_target_skips_both_candidates_before_budgeting() {
+    let a = SecondaryCameraId::new(crate::scene::RenderSpaceId(1), 1);
+    let b = SecondaryCameraId::new(crate::scene::RenderSpaceId(1), 2);
+    let mut items = vec![(a, 1), (b, 1), (a, 2), (a, 1)];
+    retain_unique_targets(&mut items, |x| *x);
+    assert_eq!(items, [(b, 1), (a, 2)]);
+}
+
 fn schedule(cache: &mut HashMap<Pair, Entry>, candidates: &[Candidate]) -> Vec<usize> {
     let mut priorities = Vec::new();
     for (i, c) in candidates.iter().enumerate() {
@@ -170,8 +191,7 @@ fn allocate(gpu: &GpuContext, id: i32, (w, h): (u32, u32)) -> Option<Arc<GpuRend
 }
 
 impl RendererRuntime {
-    /// Preserve the legacy portal-first prefix unless secondary consumers request
-    /// private producers. Main stereo plans always retain their original targets.
+    /// Preserve the portal-first prefix for shared fallback reads. Main stereo plans always retain their original targets.
     pub(super) fn collect_offscreen_scene_views<'a>(
         &mut self,
         gpu: &GpuContext,
@@ -283,6 +303,16 @@ impl RendererRuntime {
                 });
             }
         }
+        let count = result.len();
+        retain_unique_targets(&mut result, |c| (c.pair.0, c.task.render_texture_id));
+        if result.len() != count {
+            static SHARED: std::sync::Once = std::sync::Once::new();
+            SHARED.call_once(|| {
+                logger::info!(
+                    "Secondary portals sharing a camera target use the main portal image"
+                );
+            });
+        }
         result
     }
 
@@ -344,7 +374,7 @@ impl RendererRuntime {
                 static INFO: std::sync::Once = std::sync::Once::new();
                 INFO.call_once(|| {
                     logger::info!(
-                        "secondary camera portals: owner={:?} portal={:?} target={} extent={:?} budget=2",
+                        "secondary camera portals: owner={:?} portal={:?} target={} extent={:?} budget=2 main-first",
                         c.pair.0, c.pair.1, id, c.stamp.extent
                     );
                 });
@@ -393,10 +423,11 @@ mod tests {
             ViewId::secondary_camera(sid, 3),
         ];
         let legacy = [main.clone(), cameras.clone()].concat();
-        assert_eq!(order(false, main, cameras, vec![]), legacy);
+        assert_eq!(order(false, main.clone(), cameras.clone(), vec![]), legacy);
+        assert_eq!(order(true, main, cameras, vec![]), legacy);
         assert_eq!(
             order(true, vec![5, 6], vec![2, 4], vec![(1, 3), (0, 1)]),
-            [1, 2, 3, 4, 5, 6]
+            [5, 6, 1, 2, 3, 4]
         );
     }
 

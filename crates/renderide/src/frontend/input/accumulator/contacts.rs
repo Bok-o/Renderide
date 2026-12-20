@@ -9,6 +9,9 @@ pub(in crate::frontend::input) struct Contacts {
     next_id: i32,
     active: Vec<(FingerId, TouchState)>,
     releases: Vec<TouchState>,
+    unseen: Vec<i32>,
+    // A take is provisionally accepted until requeue_unsent rolls it back.
+    taken: Vec<i32>,
 }
 
 impl Contacts {
@@ -23,8 +26,17 @@ impl Contacts {
         let index = match self.active.iter().position(|(id, _)| *id == finger) {
             Some(index) => index,
             None if state == Some(ElementState::Pressed) => {
+                // Reserve space for each eventual release, even during IPC stalls.
+                if self.active.len() + self.releases.len() >= 64 {
+                    static FULL: std::sync::Once = std::sync::Once::new();
+                    FULL.call_once(|| {
+                        logger::warn!("Touch backlog full, ignoring new contacts until delivery");
+                    });
+                    return;
+                }
                 let touch_id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1);
+                self.unseen.push(touch_id);
                 self.active.push((
                     finger,
                     TouchState {
@@ -57,9 +69,7 @@ impl Contacts {
     }
 
     fn release(&mut self, index: usize) {
-        let (_, mut touch) = self.active.remove(index);
-        touch.is_pressing = false;
-        touch.pressure = 0.0;
+        let (_, touch) = self.active.remove(index);
         self.releases.push(touch);
     }
 
@@ -70,12 +80,29 @@ impl Contacts {
     }
 
     pub(super) fn snapshot(&mut self) -> Vec<TouchState> {
-        let mut touches = std::mem::take(&mut self.releases);
+        self.taken = std::mem::take(&mut self.unseen);
+        let mut touches = Vec::new();
+        self.releases.retain(|touch| {
+            let defer = self.taken.contains(&touch.touch_id);
+            let mut sample = touch.clone();
+            if !defer {
+                sample.is_pressing = false;
+                sample.pressure = 0.;
+            } else {
+                static TAP: std::sync::Once = std::sync::Once::new();
+                TAP.call_once(|| {
+                    logger::info!("Deferring short touch release until press delivery");
+                });
+            }
+            touches.push(sample);
+            defer
+        });
         touches.extend(self.active.iter().map(|(_, t)| t.clone()));
         touches
     }
 
     pub(super) fn restore(&mut self, mut releases: Vec<TouchState>) {
+        self.unseen.append(&mut self.taken);
         if !releases.is_empty() {
             releases.append(&mut self.releases);
             self.releases = releases;

@@ -125,6 +125,33 @@ struct EmbeddedBindCacheMissInputs<'a> {
     uniform_binding: Option<&'a MaterialUniformArenaSlotBinding>,
 }
 
+// Private views can disappear after one frame. A persistent bind group
+// would pin their GPU storage until eviction from the material LRU.
+fn persistent_bind(target: OffscreenWriteTarget) -> bool {
+    !matches!(
+        target,
+        OffscreenWriteTarget::HostRenderTexture {
+            portal_owner: Some(_),
+            ..
+        }
+    )
+}
+
+#[test]
+fn private_camera_bypasses_persistent_bind_cache() {
+    assert!(persistent_bind(OffscreenWriteTarget::host_render_texture(
+        1
+    )));
+    assert!(!persistent_bind(OffscreenWriteTarget::HostRenderTexture {
+        asset_id: 1,
+        self_sampling: crate::frame_contract::RenderTextureSelfSampling::Suppress,
+        portal_owner: Some(crate::camera::SecondaryCameraId::new(
+            crate::scene::RenderSpaceId(1),
+            1
+        ))
+    }));
+}
+
 fn build_material_bind_cache_key(
     stem_hash: u64,
     lookup: MaterialPropertyLookupIds,
@@ -426,7 +453,11 @@ impl EmbeddedMaterialBindResources {
 
         let hit_bg = {
             profiling::scope!("materials::embedded_bind_cache_lookup");
-            self.bind_cache.get_cloned(&bind_key)
+            if persistent_bind(offscreen_write_target) {
+                self.bind_cache.get_cloned(&bind_key)
+            } else {
+                None
+            }
         };
         if let Some(bg) = hit_bg {
             profiling::scope!("materials::embedded_bind_cache_hit");
@@ -494,7 +525,9 @@ impl EmbeddedMaterialBindResources {
                 offscreen_write_target,
                 uniform_binding,
             );
-            if let Some(bg) = self.bind_cache.get_cloned(&updated) {
+            if persistent_bind(offscreen_write_target)
+                && let Some(bg) = self.bind_cache.get_cloned(&updated)
+            {
                 self.bind_cache_stats.note_hit();
                 return Ok(material_bind_group_result(updated, bg, uniform_binding));
             }
@@ -519,6 +552,17 @@ impl EmbeddedMaterialBindResources {
             crate::profiling::note_resource_churn!(BindGroup, "materials::embedded_material_bind");
             bind_group
         };
+        if !persistent_bind(offscreen_write_target) {
+            static PRIVATE: std::sync::Once = std::sync::Once::new();
+            PRIVATE.call_once(|| {
+                logger::info!("Private portal camera bypassing persistent material bind cache");
+            });
+            return Ok(material_bind_group_result(
+                final_bind_key,
+                bind_group,
+                uniform_binding,
+            ));
+        }
         let evicted = self.bind_cache.put(final_bind_key, bind_group.clone());
         self.bind_cache_stats.note_insertion();
         if let Some(evicted) = evicted {

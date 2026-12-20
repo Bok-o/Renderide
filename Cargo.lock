@@ -5859,8 +5859,6 @@ dependencies = [
 [[package]]
 name = "winit-wayland"
 version = "0.31.0-beta.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f83fab1cac59c6d77f7bcbe5f5ec97d89f5bd9fcf3ad6fea1a05edc161a9328d"
 dependencies = [
  "bitflags 2.13.0",
  "calloop",

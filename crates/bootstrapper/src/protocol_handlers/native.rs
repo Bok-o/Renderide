@@ -16,7 +16,7 @@ struct Job {
 struct Pending {
     id: u64,
     get: bool,
-    deadline: Instant,
+    ready_text: Option<String>,
     receiver: Receiver<Frame>,
 }
 
@@ -43,41 +43,43 @@ impl Client {
         let deadline = now + TIMEOUT;
         let get = text.is_none();
         let request = text.map_or(Frame::GetText(id), |s| Frame::SetText(id, s));
-        if self.pending.len() >= MAX_PENDING
-            || self
-                .jobs
-                .try_send(Job {
-                    request,
-                    deadline,
-                    reply,
-                })
-                .is_err()
-        {
+        if self.pending.len() >= MAX_PENDING {
             return false;
         }
+        // Each job occupies a pending slot until the worker responds or drops it.
+        // A disconnected worker therefore produces an ordered native failure.
+        let _ = self.jobs.try_send(Job {
+            request,
+            deadline,
+            reply,
+        });
         self.pending.push_back(Pending {
             id,
             get,
-            deadline,
+            ready_text: None,
             receiver,
         });
         true
     }
 
-    // A dropped receiver isolates late replies. Flush old reads as empty before
-    // any synchronous fallback or renderer-start acknowledgement can overtake them.
-    fn drain(&mut self, now: Instant, flush: bool, mut publish: impl FnMut(&str)) -> bool {
-        while let Some(p) = self.pending.front() {
-            let response = if flush || now >= p.deadline {
-                None
-            } else {
-                match p.receiver.try_recv() {
-                    Err(TryRecvError::Empty) => return true,
-                    result => result.ok(),
+    fn drain(&mut self, mut publish: impl FnMut(&str) -> bool) -> bool {
+        while let Some(p) = self.pending.front_mut() {
+            if let Some(text) = &p.ready_text {
+                if !publish(text) {
+                    return true;
                 }
+                self.pending.pop_front();
+                continue;
+            }
+            let response = match p.receiver.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                result => result.ok(),
             };
             match response {
-                Some(Frame::Text(id, text)) if p.get && id == p.id => publish(&text),
+                Some(Frame::Text(id, text)) if p.get && id == p.id => {
+                    p.ready_text = Some(text);
+                    continue;
+                }
                 Some(Frame::Ack(id)) if !p.get && id == p.id => {}
                 _ => {
                     static FAILED: std::sync::Once = std::sync::Once::new();
@@ -87,7 +89,8 @@ impl Client {
                         );
                     });
                     if p.get {
-                        publish("");
+                        p.ready_text = Some(String::new());
+                        continue;
                     }
                 }
             }
@@ -118,25 +121,38 @@ mod linux {
         static CLIENT: RefCell<Option<Client>> = const { RefCell::new(None) };
     }
 
-    pub(crate) fn poll(out: &mut Publisher, flush: bool) -> bool {
+    pub(crate) fn poll(out: &mut Publisher) -> bool {
         CLIENT.with_borrow_mut(|slot| {
             slot.as_mut().is_some_and(|client| {
-                client.drain(Instant::now(), flush, |text| {
-                    super::super::clipboard::publish(out, text);
-                })
+                client.drain(|text| super::super::clipboard::publish(out, text))
             })
         })
     }
 
-    pub(crate) fn submit(text: Option<String>, out: &mut Publisher) -> bool {
-        let sent = CLIENT.with_borrow_mut(|slot| {
+    pub(crate) fn wait_for_space(
+        out: &mut Publisher,
+        cancel: &std::sync::atomic::AtomicBool,
+        drain_all: bool,
+    ) {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && poll(out)
+            && (drain_all
+                || CLIENT.with_borrow(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|client| client.pending.len() >= MAX_PENDING)
+                }))
+        {
+            static FULL: std::sync::Once = std::sync::Once::new();
+            FULL.call_once(|| logger::info!("Waiting for ordered native clipboard replies"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn submit(text: Option<String>) -> bool {
+        CLIENT.with_borrow_mut(|slot| {
             slot.as_mut()
                 .is_some_and(|client| client.submit(text, Instant::now()))
-        });
-        if !sent {
-            poll(out, true);
-        }
-        sent
+        })
     }
 
     pub(crate) fn spawn(cmd: &mut Command) -> io::Result<Child> {
@@ -249,21 +265,34 @@ fn ordered_bounded_and_generation_scoped() {
         .reply
         .send(Frame::Text(3, "third".into()))
         .unwrap();
-    assert!(client.drain(now, false, |_| panic!()));
+    assert!(client.drain(|_| panic!()));
     first.reply.send(Frame::Text(1, "first".into())).unwrap();
     let mut results = Vec::new();
-    assert!(!client.drain(now, false, |s| results.push(s.to_owned())));
+    assert!(client.drain(|s| {
+        assert_eq!(s, "first");
+        false
+    }));
+    assert!(!client.drain(|s| {
+        results.push(s.to_owned());
+        true
+    }));
     assert_eq!(results, ["first", "third"]);
     for _ in 0..MAX_PENDING {
         assert!(client.submit(None, now));
     }
     assert!(!client.submit(None, now));
-    assert!(!client.drain(now + TIMEOUT, false, |s| assert!(s.is_empty())));
-    assert!(
-        rx.try_recv()
-            .unwrap()
-            .reply
-            .send(Frame::Text(4, "late".into()))
-            .is_err()
-    );
+    rx.try_recv()
+        .unwrap()
+        .reply
+        .send(Frame::Text(4, "queued".into()))
+        .unwrap();
+    drop(rx);
+    let mut queued = Vec::new();
+    assert!(!client.drain(|s| {
+        queued.push(s.to_owned());
+        true
+    }));
+    assert_eq!(queued.len(), MAX_PENDING);
+    assert_eq!(queued[0], "queued");
+    assert!(queued[1..].iter().all(String::is_empty));
 }

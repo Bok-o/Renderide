@@ -65,7 +65,10 @@ fn with_clipboard<T>(operation: impl FnOnce(&mut arboard::Clipboard) -> T) -> Op
 }
 
 /// Reads the system clipboard and enqueues UTF-8 bytes, or an empty string on failure.
-pub(super) fn handle_get_text(outgoing: &mut Publisher) -> LoopAction {
+pub(super) fn handle_get_text(
+    outgoing: &mut Publisher,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> LoopAction {
     #[cfg(test)]
     let text = TEST_CLIPBOARD.with_borrow(Clone::clone);
     #[cfg(not(test))]
@@ -80,16 +83,27 @@ pub(super) fn handle_get_text(outgoing: &mut Publisher) -> LoopAction {
             })
         })
         .unwrap_or_default();
-    publish(outgoing, &text);
+    let text = if text.len() > interprocess::clipboard::LIMIT {
+        ""
+    } else {
+        &text
+    };
+    while !publish(outgoing, text) {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return LoopAction::Break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     LoopAction::Continue
 }
 
-pub(super) fn publish(outgoing: &mut Publisher, text: &str) {
+pub(super) fn publish(outgoing: &mut Publisher, text: &str) -> bool {
     if !outgoing.try_enqueue(text.as_bytes()) {
         static FAILED: Once = Once::new();
-        FAILED
-            .call_once(|| logger::warn!("Failed to enqueue GETTEXT response on bootstrapper_out"));
+        FAILED.call_once(|| logger::warn!("GETTEXT response waiting for bootstrapper_out space"));
+        return false;
     }
+    true
 }
 
 /// Writes UTF-8 text to the system clipboard on a best-effort basis.

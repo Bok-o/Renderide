@@ -260,3 +260,7 @@ doc_broken_link = "warn"
 format_collect = "warn"
 self_only_used_in_recursion = "warn"
 unused_result_ok = "warn"
+
+[patch.crates-io]
+# Bound Wayland clipboard reads at the pipe until winit exposes cancellation.
+winit-wayland = { path = "vendor/winit-wayland" }

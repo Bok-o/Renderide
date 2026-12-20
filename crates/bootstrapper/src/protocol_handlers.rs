@@ -46,20 +46,32 @@ pub(crate) fn dispatch_command(
     cancel: &AtomicBool,
 ) -> Result<LoopAction, BootstrapError> {
     #[cfg(target_os = "linux")]
-    match &cmd {
-        HostCommand::GetText if native::submit(None, outgoing) => return Ok(LoopAction::Continue),
-        HostCommand::SetText(text) if native::submit(Some(text.clone()), outgoing) => {
-            return Ok(LoopAction::Continue);
+    {
+        if matches!(
+            cmd,
+            HostCommand::GetText | HostCommand::SetText(_) | HostCommand::StartRenderer(_)
+        ) {
+            native::wait_for_space(
+                outgoing,
+                cancel,
+                matches!(cmd, HostCommand::StartRenderer(_)),
+            );
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(LoopAction::Break);
+            }
         }
-        HostCommand::StartRenderer(_) => {
-            poll(outgoing, true);
+        match &cmd {
+            HostCommand::GetText if native::submit(None) => return Ok(LoopAction::Continue),
+            HostCommand::SetText(text) if native::submit(Some(text.clone())) => {
+                return Ok(LoopAction::Continue);
+            }
+            _ => {}
         }
-        _ => {}
     }
     match cmd {
         HostCommand::Heartbeat => Ok(handle_heartbeat(heartbeat_deadline)),
         HostCommand::Shutdown => Ok(handle_shutdown()),
-        HostCommand::GetText => Ok(clipboard::handle_get_text(outgoing)),
+        HostCommand::GetText => Ok(clipboard::handle_get_text(outgoing, cancel)),
         HostCommand::SetText(text) => Ok(clipboard::handle_set_text(&text)),
         HostCommand::StartRenderer(args) => renderer::handle_start_renderer(
             &args,
@@ -257,7 +269,7 @@ mod tests {
         let sample = "clipboard \u{1f4cb}";
         assert_eq!(clipboard::handle_set_text(sample), LoopAction::Continue);
         assert_eq!(
-            clipboard::handle_get_text(&mut publisher),
+            clipboard::handle_get_text(&mut publisher, &AtomicBool::new(false)),
             LoopAction::Continue
         );
         assert_eq!(subscriber.try_dequeue().as_deref(), Some(sample.as_bytes()));

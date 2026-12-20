@@ -42,7 +42,7 @@ pub(super) fn start(event_loop: &dyn ActiveEventLoop, wayland: bool) -> Option<B
                 return;
             }
             logger::info!(
-                "Clipboard backend={} generation={generation}",
+                "Clipboard backend={} generation={generation} native_read_limit={LIMIT} pipe_timeout_ms=450",
                 if wayland {
                     "winit-wayland"
                 } else {
@@ -58,20 +58,16 @@ pub(super) fn start(event_loop: &dyn ActiveEventLoop, wayland: bool) -> Option<B
                 };
                 let (reply, response) = mpsc::sync_channel(1);
                 let deadline = Instant::now() + Duration::from_millis(500);
-                if tx
-                    .try_send(Request {
-                        frame,
-                        deadline,
-                        reply,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                proxy.wake_up();
-                let result = response
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_else(|_| Frame::Error(id, "timeout".into()));
+                let result = match enqueue(&tx, Request { frame, deadline, reply }) {
+                    Some(true) => {
+                        proxy.wake_up();
+                        response
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .unwrap_or_else(|_| fail(id))
+                    }
+                    Some(false) => fail(id),
+                    None => break,
+                };
                 if result.write(&socket).is_err() {
                     break;
                 }
@@ -82,6 +78,45 @@ pub(super) fn start(event_loop: &dyn ActiveEventLoop, wayland: bool) -> Option<B
         incoming,
         fetch: None,
     })
+}
+
+fn enqueue(tx: &SyncSender<Request>, request: Request) -> Option<bool> {
+    use std::sync::mpsc::TrySendError;
+    match tx.try_send(request) {
+        Ok(()) => Some(true),
+        Err(TrySendError::Full(_)) => Some(false),
+        Err(TrySendError::Disconnected(_)) => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../../vendor/winit-wayland/src/clipboard_read.rs"]
+mod clipboard_read;
+
+#[test]
+fn bounded_selection_and_worker_recovery() {
+    use std::sync::mpsc;
+    let mut buf = vec![0; LIMIT - 1];
+    assert!(clipboard_read::read_selection(&mut &[0u8][..], &mut buf).is_ok());
+    assert!(clipboard_read::read_selection(&mut std::io::repeat(0), &mut buf).is_err());
+    assert_eq!(buf.len(), LIMIT + 1);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let send = || {
+        enqueue(
+            &tx,
+            Request {
+                frame: Frame::GetText(1),
+                deadline: Instant::now(),
+                reply: mpsc::sync_channel(1).0,
+            },
+        )
+    };
+    assert_eq!(send(), Some(true));
+    assert_eq!(send(), Some(false));
+    drop(rx.try_recv().unwrap());
+    assert_eq!(send(), Some(true));
+    drop(rx);
+    assert_eq!(send(), None);
 }
 
 fn fail(id: u64) -> Frame {

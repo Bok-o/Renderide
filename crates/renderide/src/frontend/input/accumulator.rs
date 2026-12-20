@@ -40,6 +40,7 @@ pub struct WindowInputAccumulator {
     pub left_held: bool,
     pub(super) pen_contact: bool,
     pub(super) pen_hover: bool,
+    pub(super) pending_x11: Option<(PhysicalPosition<f64>, f64)>,
     pub(super) contacts: contacts::Contacts,
     /// Right mouse button held.
     pub right_held: bool,
@@ -87,6 +88,7 @@ impl Default for WindowInputAccumulator {
             left_held: false,
             pen_contact: false,
             pen_hover: false,
+            pending_x11: None,
             contacts: Default::default(),
             right_held: false,
             middle_held: false,

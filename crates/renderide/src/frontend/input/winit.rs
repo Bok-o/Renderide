@@ -34,6 +34,13 @@ pub fn apply_window_event(
     window: &dyn Window,
     event: &WindowEvent,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::ActiveEventLoopExtX11;
+        if event_loop.is_x11() && acc.coalesce_x11(event, window.scale_factor()) {
+            return;
+        }
+    }
     match event {
         WindowEvent::SurfaceResized(size) => {
             profiling::scope!("frontend::window_event", "resize");
@@ -252,6 +259,59 @@ fn apply_file_drag(
             apply_drag_dropped_paths(acc, &paths, position);
         }
         _ => {}
+    }
+}
+
+impl WindowInputAccumulator {
+    pub(super) fn flush_x11_motion(&mut self) {
+        if let Some((position, scale)) = self.pending_x11.take() {
+            self.pointer_moved(position, scale);
+            self.mouse_active = true;
+        }
+    }
+
+    // XI2 synthesizes a device-less move immediately before primary touch.
+    #[cfg(any(target_os = "linux", test))]
+    fn coalesce_x11(&mut self, event: &WindowEvent, scale: f64) -> bool {
+        let touch = match event {
+            WindowEvent::PointerEntered {
+                kind: PointerKind::Touch(_),
+                primary: true,
+                position,
+                ..
+            }
+            | WindowEvent::PointerMoved {
+                source: PointerSource::Touch { .. },
+                primary: true,
+                position,
+                ..
+            }
+            | WindowEvent::PointerButton {
+                button: ButtonSource::Touch { .. },
+                primary: true,
+                position,
+                ..
+            } => Some(*position),
+            _ => None,
+        };
+        if self.pending_x11.is_some_and(|(p, _)| Some(p) == touch) {
+            self.pending_x11 = None;
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| logger::info!("X11 coalesced synthetic touch mouse motion"));
+        } else {
+            self.flush_x11_motion();
+        }
+        if let WindowEvent::PointerMoved {
+            source: PointerSource::Mouse,
+            primary: true,
+            device_id: None,
+            position,
+        } = event
+        {
+            self.pending_x11 = Some((*position, scale));
+            return true;
+        }
+        false
     }
 }
 
@@ -564,6 +624,54 @@ mod tests {
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].touch_id, retry[2].touch_id);
         assert!(!lost[0].is_pressing);
+        assert!(acc.take_input_state().touches.is_empty());
+    }
+
+    #[test]
+    fn x11_touch_motion_preserves_unmatched_mouse() {
+        let mut acc = WindowInputAccumulator::default();
+        acc.set_window_focused(true);
+        let mut mouse = pointer_moved(PointerSource::Mouse);
+        if let WindowEvent::PointerMoved { device_id, .. } = &mut mouse {
+            *device_id = None;
+        }
+        let touch = pointer_moved(PointerSource::Touch {
+            finger_id: FingerId::from_raw(1),
+            force: None,
+        });
+        assert!(acc.coalesce_x11(&mouse, 1.));
+        assert!(!acc.coalesce_x11(&touch, 1.));
+        assert!(!acc.take_input_state().mouse.unwrap().is_active);
+        assert!(acc.coalesce_x11(&mouse, 1.));
+        assert!(acc.take_input_state().mouse.unwrap().is_active);
+        assert_eq!(acc.window_position, Vec2::new(20., 10.));
+    }
+
+    #[test]
+    fn short_taps_survive_stalls_in_order() {
+        use crate::frontend::input::UnsentInput;
+        let mut acc = WindowInputAccumulator::default();
+        for _ in 0..100 {
+            for state in [ElementState::Pressed, ElementState::Released] {
+                native_button(
+                    &mut acc,
+                    state,
+                    ButtonSource::Touch {
+                        finger_id: FingerId::from_raw(1),
+                        force: None,
+                    },
+                );
+            }
+            let frame = acc.take_input_state();
+            acc.requeue_unsent(UnsentInput::capture(&frame));
+        }
+        let presses = acc.take_input_state().touches;
+        assert_eq!(presses.len(), 64);
+        let releases = acc.take_input_state().touches;
+        assert_eq!(releases.len(), 64);
+        for (p, r) in presses.iter().zip(releases) {
+            assert!(p.is_pressing && !r.is_pressing && p.touch_id == r.touch_id);
+        }
         assert!(acc.take_input_state().touches.is_empty());
     }
 

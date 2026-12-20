@@ -136,8 +136,13 @@ pub(crate) fn hash_texture_entry_signature_contribution(
                 .sample_for(offscreen_write_target, asset_id)
             {
                 t.is_sampleable().hash(hasher);
-                t.color_view_generation.hash(hasher);
-                hash_sampler_state(&t.sampler, hasher);
+                // The private image replaces only the view. Resolve the same
+                // host sampler as material_bind::resolve.
+                hash_render_binding(
+                    t.color_view_generation,
+                    pools.render_texture.get(asset_id).map(|host| &host.sampler),
+                    hasher,
+                );
             } else {
                 false.hash(hasher);
             }
@@ -151,6 +156,13 @@ pub(crate) fn hash_texture_entry_signature_contribution(
                 false.hash(hasher);
             }
         }
+    }
+}
+
+fn hash_render_binding(generation: u64, host: Option<&SamplerState>, h: &mut impl Hasher) {
+    generation.hash(h);
+    if let Some(state) = host {
+        hash_sampler_state(state, h);
     }
 }
 
@@ -179,6 +191,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn private_generation_tracks_host_sampler() {
+        let sig = |wrap| {
+            let mut h = AHasher::default();
+            hash_render_binding(
+                7,
+                Some(&texture2d_sampler_state(wrap, TextureWrapMode::Clamp)),
+                &mut h,
+            );
+            h.finish()
+        };
+        assert_ne!(sig(TextureWrapMode::Repeat), sig(TextureWrapMode::Clamp));
+    }
     /// Changing U wrap changes the sampler portion of the material bind signature.
     #[test]
     fn bind_signature_sampler_hash_distinguishes_render_texture_wrap_u() {

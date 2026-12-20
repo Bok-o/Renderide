@@ -226,7 +226,7 @@ The in-renderer ImGui config HUD edits the shared in-memory settings and persist
 
 On Linux, choose **Renderer config → Rendering → Presentation → Window backend** or set `window_backend` under `[rendering]` in `config.toml`, then restart. The default `"auto"` lets winit choose, except that OpenGL prefers X11 when `DISPLAY` is available. Both native Wayland and `"x11"` (including XWayland) support file drag-and-drop. Explicit `"wayland"` also applies to OpenGL. If the requested display environment is missing, Renderide warns and uses Auto. For a single launch, run `RENDERIDE_WINDOW_BACKEND=x11 ./renderide -Screen`. The override accepts all three values.
 
-- Native Wayland file drops use winit 0.31.0-beta.5. On native Wayland the renderer serves the clipboard; otherwise X11/XWayland.
+- Native Wayland file drops use winit 0.31.0-beta.5. The native Wayland clipboard falls back to X11/XWayland only when the renderer is not serving it. Failed native reads produce empty pastes.
 - Input assumes one seat. Touchscreens send individual contacts. On Wayland, pen hover moves the cursor and tip contact holds the left button.
 - If the compositor restarts, relaunch Resonite after the desktop returns.
 

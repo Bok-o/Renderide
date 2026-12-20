@@ -17,6 +17,7 @@ impl WindowInputAccumulator {
     /// Pointer presses and scroll may arrive before keyboard focus.
     pub fn take_input_state(&mut self) -> InputState {
         profiling::scope!("frontend::build_input_state");
+        self.flush_x11_motion();
         let type_delta =
             (!self.host_text_buffer.is_empty()).then(|| std::mem::take(&mut self.host_text_buffer));
         let drag_and_drop_event = self.pending_drops.pop_front();
