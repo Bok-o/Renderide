@@ -105,7 +105,7 @@ pub(crate) use linux::*;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::*;
+    use super::{Client, Duration, Frame, Instant, Job, MAX_PENDING, TIMEOUT, VecDeque, mpsc};
     use interprocess::{
         Publisher,
         clipboard::{CHANNEL, VERSION},
