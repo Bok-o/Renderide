@@ -10,6 +10,14 @@ pub enum RunExit {
 }
 
 impl RunExit {
+    pub(super) const fn on_event_loop_failure(self) -> Self {
+        if self.process_code() == 0 {
+            Self::Code(1)
+        } else {
+            self
+        }
+    }
+
     /// Returns the explicit process code when this exit carries one.
     pub const fn code(self) -> Option<i32> {
         match self {
@@ -150,6 +158,13 @@ mod tests {
     fn clean_exit_has_no_explicit_code_and_process_zero() {
         assert_eq!(RunExit::Clean.code(), None);
         assert_eq!(RunExit::Clean.process_code(), 0);
+    }
+
+    #[test]
+    fn loop_failure_preserves_specific_errors() {
+        assert_eq!(RunExit::Clean.on_event_loop_failure(), RunExit::Code(1));
+        assert_eq!(RunExit::Code(0).on_event_loop_failure(), RunExit::Code(1));
+        assert_eq!(RunExit::Code(4).on_event_loop_failure(), RunExit::Code(4));
     }
 
     #[test]

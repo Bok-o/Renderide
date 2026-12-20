@@ -336,6 +336,10 @@ fn changelog_text_for_dialog(changelog: &str) -> String {
 
 /// Shows an updater notification dialog.
 pub fn show_update_notice(notice: UpdateNotice) {
+    if !bootstrapper::vr_prompt::linux_graphical_session_available() {
+        logger::info!("{}: {}", notice.title, notice.message);
+        return;
+    }
     logger::info!("Showing update notice: {}", notice.title);
     let level = match notice.level {
         UpdateNoticeLevel::Info => rfd::MessageLevel::Info,

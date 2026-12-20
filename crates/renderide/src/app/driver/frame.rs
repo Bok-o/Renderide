@@ -337,6 +337,15 @@ impl AppDriver {
         };
         match apply_host_window_icon(window, request.size, &bgra) {
             Ok(()) => {
+                if self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.is_wayland())
+                {
+                    static INFO: std::sync::Once = std::sync::Once::new();
+                    INFO.call_once(|| logger::info!("Wayland window icon submitted to winit. Protocol support unconfirmed, reporting false to host"));
+                    return false;
+                }
                 logger::info!(
                     "runtime: applied host window icon request_id={} size={}x{}",
                     request.request_id,

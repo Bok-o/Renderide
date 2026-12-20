@@ -34,11 +34,52 @@ const GPU_SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) struct RenderTarget {
     window: Arc<dyn Window>,
     wayland: bool,
+    pending_fullscreen: Option<FullscreenRequest>,
     pending_size: Option<PhysicalSize<u32>>,
     monitor_refresh: MonitorRefresh,
     gpu: GpuContext,
     output_device: HeadOutputDevice,
     mode: RenderTargetMode,
+}
+
+// A configure may still reflect an earlier request. A compositor can also
+// coalesce opposite requests without emitting a resize at all.
+#[derive(Clone, Copy)]
+struct FullscreenRequest {
+    desired: bool,
+    deadline: Instant,
+}
+
+impl FullscreenRequest {
+    fn desired_or_configured(request: Option<Self>, configured: impl FnOnce() -> bool) -> bool {
+        request.map_or_else(configured, |request| request.desired)
+    }
+
+    fn pending(self, configured: bool, now: Instant) -> bool {
+        configured != self.desired && now < self.deadline
+    }
+}
+
+#[test]
+fn opposite_requests_ignore_stale_configures_and_expire() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(2);
+    let enter = FullscreenRequest {
+        desired: true,
+        deadline,
+    };
+    assert!(enter.pending(false, now));
+    let exit = FullscreenRequest {
+        desired: !FullscreenRequest::desired_or_configured(Some(enter), || false),
+        deadline,
+    };
+    assert!(!FullscreenRequest::desired_or_configured(
+        Some(exit),
+        || true
+    ));
+    assert!(exit.pending(true, now));
+    assert!(!exit.pending(false, now));
+    assert!(!exit.pending(true, deadline));
 }
 
 /// Keep the last valid rate across minimization or a monitor disconnect.
@@ -54,14 +95,13 @@ impl MonitorRefresh {
     fn sample(
         &mut self,
         now: Instant,
-        suspended: bool,
+        periodic: bool,
         read: impl FnOnce() -> Option<NonZeroU32>,
     ) -> Option<NonZeroU32> {
-        // Take one initial sample. While presenting, only sample again after
-        // a possible monitor change. Coalesce movement events during a drag.
+        // Wayland has no Moved event. Elsewhere coalesce moves during a drag.
         if self
             .next_check
-            .is_none_or(|deadline| (suspended || self.window_moved) && now >= deadline)
+            .is_none_or(|deadline| (periodic || self.window_moved) && now >= deadline)
         {
             self.millihertz = read().or(self.millihertz);
             self.next_check = Some(now + Duration::from_secs(1));
@@ -226,6 +266,7 @@ impl RenderTarget {
         Ok(Self {
             window,
             wayland,
+            pending_fullscreen: None,
             pending_size: None,
             monitor_refresh: MonitorRefresh::default(),
             gpu,
@@ -250,12 +291,29 @@ impl RenderTarget {
         now: Instant,
         suspended: bool,
     ) -> Option<NonZeroU32> {
-        self.monitor_refresh.sample(now, suspended, || {
-            self.window
-                .current_monitor()?
-                .current_video_mode()?
-                .refresh_rate_millihertz()
-        })
+        self.monitor_refresh
+            .sample(now, suspended || self.wayland, || {
+                if self.wayland {
+                    static INFO: std::sync::Once = std::sync::Once::new();
+                    INFO.call_once(|| {
+                        logger::info!(
+                            "Wayland monitor refresh sampling enabled at one-second intervals"
+                        );
+                    });
+                }
+                self.window
+                    .current_monitor()?
+                    .current_video_mode()?
+                    .refresh_rate_millihertz()
+            })
+    }
+
+    pub(super) fn is_wayland(&self) -> bool {
+        self.wayland
+    }
+
+    fn desired_fullscreen(&self) -> bool {
+        FullscreenRequest::desired_or_configured(self.pending_fullscreen, || self.is_fullscreen())
     }
 
     /// Returns whether the main winit window is currently fullscreen.
@@ -266,13 +324,23 @@ impl RenderTarget {
     /// Toggles borderless fullscreen and returns the requested fullscreen state.
     pub(super) fn toggle_borderless_fullscreen(&mut self) -> bool {
         self.pending_size = None;
-        let fullscreen = !self.is_fullscreen();
+        let fullscreen = !self.desired_fullscreen();
         self.set_borderless_fullscreen(fullscreen);
         fullscreen
     }
 
     /// Applies borderless fullscreen when `fullscreen` is true, otherwise restores windowed mode.
-    pub(super) fn set_borderless_fullscreen(&self, fullscreen: bool) {
+    fn set_borderless_fullscreen(&mut self, fullscreen: bool) {
+        if self.wayland {
+            if self.pending_fullscreen.is_some() {
+                static INFO: std::sync::Once = std::sync::Once::new();
+                INFO.call_once(|| logger::info!("Wayland superseding pending fullscreen request with fullscreen={fullscreen}"));
+            }
+            self.pending_fullscreen = Some(FullscreenRequest {
+                desired: fullscreen,
+                deadline: Instant::now() + Duration::from_secs(2),
+            });
+        }
         let fullscreen = fullscreen.then(|| Fullscreen::Borderless(None));
         self.window.set_fullscreen(fullscreen);
     }
@@ -283,7 +351,7 @@ impl RenderTarget {
             return;
         }
         self.pending_size = None;
-        if self.is_fullscreen() != cfg.fullscreen {
+        if self.desired_fullscreen() != cfg.fullscreen {
             self.set_borderless_fullscreen(cfg.fullscreen);
         }
         if cfg.fullscreen || cfg.resolution.min_element() <= 0 {
@@ -315,10 +383,38 @@ impl RenderTarget {
         }
     }
 
+    /// Reconcile on resize, with a fallback for ignored or coalesced requests.
+    pub(super) fn reconcile_fullscreen(&mut self, now: Instant, resized: bool) {
+        if let Some(request) = self.pending_fullscreen {
+            if !resized && now < request.deadline {
+                return;
+            }
+            let configured = self.is_fullscreen();
+            if request.pending(configured, now) {
+                return;
+            }
+            self.pending_fullscreen = None;
+            if configured != request.desired {
+                static WARN: std::sync::Once = std::sync::Once::new();
+                WARN.call_once(|| {
+                    logger::warn!(
+                        "Wayland fullscreen transition timed out, configured={configured}"
+                    );
+                });
+            }
+        } else if !resized {
+            return;
+        }
+        self.retry_windowed_size();
+    }
+
     /// Wayland reports mode transitions as resizes even at unchanged dimensions.
     /// Tiling has no public getter. An ignored request returns the old extent
     /// and requests a redraw, so retry only on SurfaceResized, never on redraw.
-    pub(super) fn retry_windowed_size(&mut self) {
+    fn retry_windowed_size(&mut self) {
+        if self.pending_fullscreen.is_some() {
+            return;
+        }
         let Some(size) = self.pending_size else {
             return;
         };
@@ -495,6 +591,28 @@ mod tests {
         assert_eq!(
             refresh.sample(start + Duration::from_secs(2), true, || new_rate),
             new_rate
+        );
+    }
+
+    #[test]
+    fn periodic_sampling_recovers_after_output_enter_and_same_scale_move() {
+        let mut refresh = MonitorRefresh::default();
+        let start = Instant::now();
+        let rate = NonZeroU32::new(60_000);
+        let faster = NonZeroU32::new(144_000);
+        assert_eq!(refresh.sample(start, true, || None), None);
+        assert_eq!(refresh.sample(start, true, || rate), None);
+        assert_eq!(
+            refresh.sample(start + Duration::from_secs(1), true, || rate),
+            rate
+        );
+        assert_eq!(
+            refresh.sample(start + Duration::from_secs(2), true, || faster),
+            faster
+        );
+        assert_eq!(
+            refresh.sample(start + Duration::from_secs(3), true, || None),
+            faster
         );
     }
 

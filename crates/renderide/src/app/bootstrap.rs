@@ -83,9 +83,14 @@ pub fn run() -> Result<RunExit, RunError> {
         exit_state.clone(),
     );
 
-    let _ = event_loop.run_app(Box::new(app));
+    let result = event_loop.run_app(Box::new(app));
     drop(watchdog);
-    Ok(exit_state.borrow().run_exit())
+    let exit = exit_state.borrow().run_exit();
+    if let Err(error) = result {
+        logger::error!("winit run_app failed: {error}");
+        return Ok(exit.on_event_loop_failure());
+    }
+    Ok(exit)
 }
 
 fn window_backend_setting(

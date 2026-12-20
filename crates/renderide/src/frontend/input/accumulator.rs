@@ -58,10 +58,8 @@ pub struct WindowInputAccumulator {
     pub window_focused: bool,
     /// Keys currently held, in host [`Key`] form.
     pub held_keys: Vec<Key>,
-    /// Text committed by IME since the last IPC snapshot (`KeyboardState.type_delta`).
-    ime_commit_buffer: String,
-    /// Single-character text from key events (supplements IME for simple typing).
-    text_typing_buffer: String,
+    /// Key text and IME commits in event order since the last host snapshot.
+    host_text_buffer: String,
     /// Text committed since the last HUD input snapshot.
     hud_text_buffer: String,
     /// Paths from [`WindowEvent::DragDropped`](winit::event::WindowEvent::DragDropped) coalesced until take.
@@ -98,8 +96,7 @@ impl Default for WindowInputAccumulator {
             preedit: None,
             window_focused: false,
             held_keys: Vec::new(),
-            ime_commit_buffer: String::new(),
-            text_typing_buffer: String::new(),
+            host_text_buffer: String::new(),
             hud_text_buffer: String::new(),
             pending_drop_paths: Vec::new(),
             pending_drop_point: None,
@@ -115,13 +112,18 @@ impl WindowInputAccumulator {
     /// Records IME-composed text committed by the platform.
     pub fn push_ime_commit(&mut self, text: &str) {
         self.preedit = None;
-        self.ime_commit_buffer.push_str(text);
-        self.hud_text_buffer.push_str(text);
+        if !self.host_text_buffer.is_empty() {
+            static INFO: std::sync::Once = std::sync::Once::new();
+            INFO.call_once(|| {
+                logger::info!("Appending IME commit after queued host text in event order");
+            });
+        }
+        self.push_key_text(text);
     }
 
     /// Records printable text associated with a key press (not repeats).
     pub fn push_key_text(&mut self, text: &str) {
-        self.text_typing_buffer.push_str(text);
+        self.host_text_buffer.push_str(text);
         self.hud_text_buffer.push_str(text);
     }
 
@@ -375,14 +377,15 @@ mod tests {
     }
 
     #[test]
-    fn ime_and_text_merge_into_type_delta() {
+    fn key_commit_key_preserves_event_order() {
         let mut w = WindowInputAccumulator::default();
+        w.push_key_text("a");
         w.push_ime_commit("hello");
         w.push_key_text("!");
         let s = w.take_input_state();
         assert_eq!(
             s.keyboard.expect("kb").type_delta.as_deref(),
-            Some("hello!")
+            Some("ahello!")
         );
         let s2 = w.take_input_state();
         assert!(s2.keyboard.expect("kb").type_delta.is_none());
@@ -447,7 +450,7 @@ mod tests {
         assert_eq!(unsent.dropped_path_count(), 1);
 
         w.push_dropped_file_path("second.png".into());
-        w.push_key_text("b");
+        w.push_ime_commit("b");
         w.requeue_unsent(unsent);
 
         let next = w.take_input_state();

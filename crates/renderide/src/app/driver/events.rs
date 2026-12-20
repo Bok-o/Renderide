@@ -187,6 +187,9 @@ impl ApplicationHandler for AppDriver {
             .unwrap_or(PresentationModeSetting::Immediate);
         let frame_pacing_caps = self.runtime.desktop_frame_pacing_caps();
         let now = std::time::Instant::now();
+        if let Some(target) = self.target.as_mut() {
+            target.reconcile_fullscreen(now, false);
+        }
         let surface_suspended = self
             .target
             .as_ref()
@@ -304,7 +307,7 @@ impl AppDriver {
                     target
                         .gpu_mut()
                         .request_surface_resize(Some((size.width, size.height)));
-                    target.retry_windowed_size();
+                    target.reconcile_fullscreen(std::time::Instant::now(), true);
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {

@@ -37,17 +37,54 @@ pub(crate) fn host_args_have_explicit_output_device(args: &[String]) -> bool {
     false
 }
 
-/// On Linux, returns `true` when at least one of `DISPLAY` (X11) or `WAYLAND_DISPLAY` (Wayland)
-/// is set in the environment. On other platforms returns `true` unconditionally.
-///
-/// The launcher skips the desktop/VR prompt and launch error dialog on headless Linux
-/// systems where GTK cannot open a window and `rfd::MessageDialog::show()` may block.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum DisplaySession {
+    Headless,
+    Named,
+    InheritedSocket,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn display_session(x11: bool, wayland: bool, socket: bool) -> DisplaySession {
+    // Wayland clients prefer the inherited connection even with a named display.
+    if socket {
+        DisplaySession::InheritedSocket
+    } else if x11 || wayland {
+        DisplaySession::Named
+    } else {
+        DisplaySession::Headless
+    }
+}
+
+#[test]
+fn inherited_socket_is_reserved_even_with_named_displays() {
+    use DisplaySession::*;
+    assert_eq!(display_session(false, false, false), Headless);
+    assert_eq!(display_session(true, false, false), Named);
+    assert_eq!(display_session(false, true, false), Named);
+    assert_eq!(display_session(false, false, true), InheritedSocket);
+    assert_eq!(display_session(true, true, true), InheritedSocket);
+}
+
+/// Whether a graphical session is available for independent launcher dialogs.
 pub fn linux_graphical_session_available() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        has_x11 || has_wayland
+        let present = |key: &str| env::var_os(key).is_some_and(|v| !v.is_empty());
+        match display_session(
+            present("DISPLAY"),
+            present("WAYLAND_DISPLAY"),
+            present("WAYLAND_SOCKET"),
+        ) {
+            DisplaySession::Named => true,
+            DisplaySession::Headless => false,
+            DisplaySession::InheritedSocket => {
+                static INFO: std::sync::Once = std::sync::Once::new();
+                INFO.call_once(|| logger::info!("Skipping launcher dialogs to reserve inherited WAYLAND_SOCKET for the renderer"));
+                false
+            }
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -55,7 +92,7 @@ pub fn linux_graphical_session_available() -> bool {
     }
 }
 
-/// Removes `DISPLAY` and `WAYLAND_DISPLAY` from the process environment when they are set
+/// Removes `DISPLAY`, `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` from the process environment when they are set
 /// to an empty string, on Linux.
 ///
 /// `WAYLAND_DISPLAY=""` is sometimes used as a folk idiom for "force X11", but GTK3/GTK4
@@ -69,7 +106,7 @@ pub fn linux_graphical_session_available() -> bool {
 pub fn sanitize_linux_display_env() {
     #[cfg(target_os = "linux")]
     {
-        for key in ["WAYLAND_DISPLAY", "DISPLAY"] {
+        for key in ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"] {
             if env::var_os(key).is_some_and(|v| v.is_empty()) {
                 // SAFETY: edition 2024 marks `env::remove_var` as unsafe because mutating the
                 // process environment is not thread-safe. This call runs during early bootstrap
@@ -89,8 +126,7 @@ pub fn sanitize_linux_display_env() {
 /// Whether the optional Yes/No dialog should run before spawning the Host.
 ///
 /// Returns `false` when explicit output flags are already present, `CI` is set,
-/// [`ENV_SKIP_VR_DIALOG`] is set, or (on Linux) neither `DISPLAY` nor `WAYLAND_DISPLAY`
-/// is set -- the latter case is logged at `warn` level so headless launches are not silent.
+/// [`ENV_SKIP_VR_DIALOG`] is set, or Linux lacks an independent display for dialogs.
 pub(crate) fn should_prompt_vr_dialog(host_args: &[String]) -> bool {
     if host_args_have_explicit_output_device(host_args) {
         return false;
@@ -103,7 +139,7 @@ pub(crate) fn should_prompt_vr_dialog(host_args: &[String]) -> bool {
     }
     if !linux_graphical_session_available() {
         logger::warn!(
-            "Skipping desktop/VR dialog: neither DISPLAY nor WAYLAND_DISPLAY is set. \
+            "Skipping desktop/VR dialog: no independent display for dialogs. \
              Pass -Screen or -Device SteamVR, or set {ENV_SKIP_VR_DIALOG}=1 to silence this warning.",
         );
         return false;
@@ -173,7 +209,13 @@ mod tests {
         assert_eq!(normalized_flag_token("--Foo"), "-foo");
     }
 
-    const VR_ENV_KEYS: &[&str] = &[ENV_SKIP_VR_DIALOG, "CI", "DISPLAY", "WAYLAND_DISPLAY"];
+    const VR_ENV_KEYS: &[&str] = &[
+        ENV_SKIP_VR_DIALOG,
+        "CI",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+    ];
 
     #[test]
     fn should_prompt_false_when_ci_set() {
@@ -227,6 +269,7 @@ mod tests {
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
             env::set_var("DISPLAY", ":0");
+            env::remove_var("WAYLAND_SOCKET");
         }
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
@@ -279,6 +322,7 @@ mod tests {
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
             env::set_var("WAYLAND_DISPLAY", "wayland-0");
+            env::remove_var("WAYLAND_SOCKET");
         }
         assert!(should_prompt_vr_dialog(&[]));
     }
@@ -319,9 +363,11 @@ mod tests {
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
             env::set_var("WAYLAND_DISPLAY", "");
+            env::set_var("WAYLAND_SOCKET", "");
         }
         sanitize_linux_display_env();
         assert!(env::var_os("DISPLAY").is_none());
+        assert!(env::var_os("WAYLAND_SOCKET").is_none());
         assert!(env::var_os("WAYLAND_DISPLAY").is_none());
     }
 
@@ -337,8 +383,10 @@ mod tests {
         // SAFETY: env mutation in test; serialized via the process env test lock.
         unsafe {
             env::set_var("WAYLAND_DISPLAY", "wayland-0");
+            env::set_var("WAYLAND_SOCKET", "3");
         }
         sanitize_linux_display_env();
+        assert_eq!(env::var_os("WAYLAND_SOCKET").as_deref(), Some("3".as_ref()));
         assert_eq!(env::var_os("DISPLAY").as_deref(), Some(":0".as_ref()));
         assert_eq!(
             env::var_os("WAYLAND_DISPLAY").as_deref(),

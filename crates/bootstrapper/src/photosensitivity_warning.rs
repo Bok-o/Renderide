@@ -61,24 +61,11 @@ fn should_prompt_warning() -> bool {
         logger::info!("Skipping photosensitivity warning: CI is set.");
         return false;
     }
-    if !graphical_session_available() {
-        logger::warn!("Skipping photosensitivity warning: no graphical session is available.");
+    if !crate::vr_prompt::linux_graphical_session_available() {
+        logger::warn!("Skipping photosensitivity warning: no independent display is available.");
         return false;
     }
     true
-}
-
-fn graphical_session_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        has_x11 || has_wayland
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
 }
 
 fn warning_never_show_again() -> bool {

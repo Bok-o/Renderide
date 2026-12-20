@@ -111,27 +111,13 @@ fn update_check_allowed_by_environment() -> bool {
         logger::info!("Update check skipped: {ENV_SKIP_UPDATE_CHECK} is set.");
         return false;
     }
-    if !graphical_session_available() {
+    if !crate::vr_prompt::linux_graphical_session_available() {
         logger::warn!(
-            "Update check skipped: no graphical session is available for the update prompt."
+            "Update check skipped: no independent display is available for the update prompt."
         );
         return false;
     }
     true
-}
-
-/// Returns whether a graphical dialog can reasonably be shown on this platform.
-fn graphical_session_available() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        has_x11 || has_wayland
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
 }
 
 /// Builds the dialog prompt payload for an update candidate.

@@ -307,6 +307,7 @@ mod tests {
         "CI",
         "DISPLAY",
         "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
     ];
 
     /// Closure usable as the `prompt` argument to [`resolve_vr_choice`] in bypass-path tests:
@@ -364,6 +365,7 @@ mod tests {
             env::remove_var("CI");
             env::set_var("DISPLAY", ":0");
             env::remove_var("WAYLAND_DISPLAY");
+            env::remove_var("WAYLAND_SOCKET");
         }
         let result = resolve_vr_choice(vec!["-Invisible".to_string()], || None);
         assert!(result.is_none(), "cancelled dialog must yield None");
@@ -381,6 +383,7 @@ mod tests {
             env::remove_var("CI");
             env::set_var("DISPLAY", ":0");
             env::remove_var("WAYLAND_DISPLAY");
+            env::remove_var("WAYLAND_SOCKET");
         }
         let out = resolve_vr_choice(vec!["-Invisible".to_string()], || Some(true))
             .expect("vr choice must yield host args");
