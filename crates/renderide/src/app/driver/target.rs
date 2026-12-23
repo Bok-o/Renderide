@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use winit::dpi::PhysicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
 use winit::monitor::Fullscreen;
 #[cfg(target_os = "windows")]
@@ -164,7 +164,7 @@ enum WindowSizeAction {
     Request,
 }
 
-fn wayland_size(size: PhysicalSize<u32>, scale: f64) -> winit::dpi::LogicalSize<u32> {
+fn wayland_size(size: PhysicalSize<u32>, scale: f64) -> LogicalSize<u32> {
     let mut logical = size.to_logical::<u32>(scale);
     if logical.width == 0 || logical.height == 0 {
         static CLAMP: std::sync::Once = std::sync::Once::new();
@@ -182,7 +182,7 @@ fn wayland_size(size: PhysicalSize<u32>, scale: f64) -> winit::dpi::LogicalSize<
 #[test]
 fn tiny_wayland_requests_have_nonzero_logical_dimensions() {
     let tiny = PhysicalSize::new(1, 1);
-    assert_eq!(wayland_size(tiny, 3.), winit::dpi::LogicalSize::new(1, 1));
+    assert_eq!(wayland_size(tiny, 3.), LogicalSize::new(1, 1));
     assert_eq!(
         window_size_action(tiny, PhysicalSize::new(3, 3), 3., false, false),
         WindowSizeAction::Complete
@@ -720,7 +720,7 @@ fn create_main_window(
         .map_err(|error| TargetInitError::WindowCreate(error.to_string()))
 }
 
-/// Adds the name by which the desktop recognizes the window.
+/// Adds what the desktop needs to recognize the window and to open it in a useful size.
 #[cfg(target_os = "linux")]
 fn linux_window_attributes(
     attrs: WindowAttributes,
@@ -732,9 +732,14 @@ fn linux_window_attributes(
     /// Name for window rules and icons. The file name of the renderer differs in every session.
     const APP_ID: &str = "renderide";
     let wayland = event_loop.is_wayland();
+    // Gamescope, the window system of the Steam Deck's game mode, shows one window at a time and
+    // ignores the maximized state. Only a fullscreen window gets the size of its screen.
+    let gamescope = std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some();
     static INFO: std::sync::Once = std::sync::Once::new();
-    INFO.call_once(|| logger::info!("Window name={APP_ID} wayland={wayland}"));
-    if wayland {
+    INFO.call_once(|| {
+        logger::info!("Window name={APP_ID} wayland={wayland} gamescope={gamescope}");
+    });
+    let attrs = if wayland {
         attrs.with_platform_attributes(Box::new(
             WindowAttributesWayland::default().with_name(APP_ID, APP_ID),
         ))
@@ -742,6 +747,13 @@ fn linux_window_attributes(
         attrs.with_platform_attributes(Box::new(
             WindowAttributesX11::default().with_name(APP_ID, APP_ID),
         ))
+    };
+    // The size once the window is no longer maximized, and where nothing maximizes it.
+    let attrs = attrs.with_surface_size(LogicalSize::new(1280.0, 720.0));
+    if gamescope {
+        attrs.with_fullscreen(Some(Fullscreen::Borderless(None)))
+    } else {
+        attrs
     }
 }
 
