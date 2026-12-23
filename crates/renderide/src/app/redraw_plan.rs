@@ -7,6 +7,8 @@ use crate::config::PresentationModeSetting;
 
 /// Host frame cadence until winit reports a monitor refresh rate.
 const DEFAULT_REFRESH_HZ: f64 = 60.0;
+/// Refresh intervals to wait for a Wayland frame callback before ticking without it.
+const FRAME_CALLBACK_INTERVALS: f64 = 1.1;
 
 /// Redraw action for the next `about_to_wait` event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +17,8 @@ pub(crate) enum RedrawDecision {
     WaitUntil(Instant),
     /// Request a redraw immediately.
     RedrawNow,
+    /// Request a redraw and park the event loop until it is due or this deadline has passed.
+    RedrawBefore(Instant),
     /// Tick directly when the window may not receive redraw events.
     TickWithoutRedraw,
     /// Do not request another redraw.
@@ -76,6 +80,40 @@ fn next_redraw_wait_until(
     (now < next).then_some(next)
 }
 
+fn refresh_hz(inputs: RedrawInputs) -> f64 {
+    inputs
+        .monitor_refresh_millihertz
+        .map_or(DEFAULT_REFRESH_HZ, |rate| f64::from(rate.get()) / 1000.0)
+}
+
+/// Computes the redraw action for V-Sync on native Wayland, where winit holds a requested redraw
+/// back until the compositor wants another frame. It never wants one from a hidden window, so
+/// tick without the callback soon after it was due.
+pub(crate) fn plan_frame_callback_redraw(inputs: RedrawInputs) -> RedrawPlan {
+    let plan = plan_redraw(inputs);
+    if plan.decision != RedrawDecision::RedrawNow {
+        return plan;
+    }
+    // The headset must not wait for the mirror window.
+    let deadline = (!inputs.hmd_compositor_paced)
+        .then(|| {
+            let latest_hz = refresh_hz(inputs) / FRAME_CALLBACK_INTERVALS;
+            next_redraw_wait_until(inputs.last_frame_start, latest_hz, inputs.now)
+        })
+        .flatten();
+    deadline.map_or(
+        RedrawPlan {
+            decision: RedrawDecision::TickWithoutRedraw,
+            ..plan
+        },
+        |deadline| RedrawPlan {
+            decision: RedrawDecision::RedrawBefore(deadline),
+            wait_ms: deadline.saturating_duration_since(inputs.now).as_secs_f64() * 1000.0,
+            ..plan
+        },
+    )
+}
+
 /// Computes the event-loop redraw action from the app state without touching winit.
 pub(crate) fn plan_redraw(inputs: RedrawInputs) -> RedrawPlan {
     if !inputs.has_window || inputs.exit_requested {
@@ -95,9 +133,7 @@ pub(crate) fn plan_redraw(inputs: RedrawInputs) -> RedrawPlan {
         0.0
     } else if inputs.surface_suspended {
         // Without a present there is no vsync to pace host frame exchange.
-        let refresh_hz = inputs
-            .monitor_refresh_millihertz
-            .map_or(DEFAULT_REFRESH_HZ, |rate| f64::from(rate.get()) / 1000.0);
+        let refresh_hz = refresh_hz(inputs);
         if desktop_cap == 0 {
             refresh_hz
         } else {
@@ -135,8 +171,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        PresentationModeSetting, RedrawDecision, RedrawInputs, min_interval_for_fps_cap,
-        next_redraw_wait_until, plan_redraw,
+        FRAME_CALLBACK_INTERVALS, PresentationModeSetting, RedrawDecision, RedrawInputs,
+        min_interval_for_fps_cap, next_redraw_wait_until, plan_frame_callback_redraw, plan_redraw,
     };
 
     #[test]
@@ -393,6 +429,50 @@ mod tests {
                 RedrawDecision::TickWithoutRedraw
             );
         }
+    }
+
+    #[test]
+    fn wayland_vsync_ticks_without_a_missing_frame_callback() {
+        let start = Instant::now();
+        let inputs = RedrawInputs {
+            has_window: true,
+            surface_suspended: false,
+            monitor_refresh_millihertz: NonZeroU32::new(144_000),
+            exit_requested: false,
+            hmd_compositor_paced: false,
+            presentation_mode: PresentationModeSetting::Fifo,
+            window_has_keyboard_focus: true,
+            foreground_fps_cap: 60,
+            background_fps_cap: 15,
+            last_frame_start: Some(start),
+            now: start,
+        };
+        let decide = |inputs| plan_frame_callback_redraw(inputs).decision;
+        let interval = min_interval_for_fps_cap(144.0 / FRAME_CALLBACK_INTERVALS).unwrap();
+        let deadline = start + interval;
+        assert_eq!(decide(inputs), RedrawDecision::RedrawBefore(deadline));
+        assert_eq!(
+            decide(RedrawInputs {
+                now: deadline,
+                ..inputs
+            }),
+            RedrawDecision::TickWithoutRedraw
+        );
+        // The mirror window may be hidden while the headset is in use.
+        assert_eq!(
+            decide(RedrawInputs {
+                hmd_compositor_paced: true,
+                ..inputs
+            }),
+            RedrawDecision::TickWithoutRedraw
+        );
+        assert_eq!(
+            decide(RedrawInputs {
+                exit_requested: true,
+                ..inputs
+            }),
+            RedrawDecision::Idle
+        );
     }
 
     #[test]

@@ -115,11 +115,13 @@ impl AppDriver {
     ) {
         profiling::scope!("tick::present_and_diagnostics");
         super::tick_phase_trace("present_and_diagnostics");
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|target| target.gpu().can_present())
+        if let Some(target) = self.target.as_ref()
+            && target.gpu().can_present()
         {
+            if self.follows_frame_callbacks() {
+                // The callback belongs to the commit of the coming present.
+                target.window().pre_present_notify();
+            }
             let plan = self.compute_presentation_plan(hmd_projection_ended);
             self.present_plan(plan);
         }

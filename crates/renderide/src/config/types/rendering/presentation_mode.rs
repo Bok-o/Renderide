@@ -65,6 +65,11 @@ impl PresentationModeSetting {
         }
     }
 
+    /// Whether this mode shows each frame on a display refresh and waits for it.
+    pub fn is_vsync(self) -> bool {
+        matches!(self, Self::AutoVsync | Self::Fifo | Self::FifoRelaxed)
+    }
+
     /// Whether this mode should let presentation pacing drive desktop redraw cadence.
     pub fn is_presentation_paced(self) -> bool {
         match self {

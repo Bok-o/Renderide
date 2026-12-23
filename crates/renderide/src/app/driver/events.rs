@@ -8,7 +8,9 @@ use winit::window::WindowId;
 use crate::config::PresentationModeSetting;
 use crate::frontend::input::{apply_device_event, apply_window_event};
 
-use super::super::redraw_plan::{RedrawDecision, RedrawInputs, plan_redraw};
+use super::super::redraw_plan::{
+    RedrawDecision, RedrawInputs, plan_frame_callback_redraw, plan_redraw,
+};
 use super::shortcuts::{fullscreen_toggle_shortcut, imgui_visibility_shortcut};
 use super::{AppDriver, RenderTarget};
 
@@ -174,6 +176,16 @@ impl ApplicationHandler for AppDriver {
 }
 
 impl AppDriver {
+    /// Whether V-Sync comes from the frame callbacks of a native Wayland compositor.
+    pub(super) fn follows_frame_callbacks(&self) -> bool {
+        self.target.as_ref().is_some_and(RenderTarget::is_wayland)
+            && self
+                .runtime
+                .settings()
+                .read()
+                .is_ok_and(|settings| settings.rendering.presentation_mode.is_vsync())
+    }
+
     fn schedule_redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
         let window_has_keyboard_focus = self
             .target
@@ -223,7 +235,7 @@ impl AppDriver {
             .target
             .as_ref()
             .is_some_and(|target| target.gpu().surface_suspended());
-        let plan = plan_redraw(RedrawInputs {
+        let inputs = RedrawInputs {
             has_window: self.target.is_some(),
             surface_suspended,
             monitor_refresh_millihertz: self
@@ -238,7 +250,12 @@ impl AppDriver {
             background_fps_cap: frame_pacing_caps.background_fps_cap,
             last_frame_start: self.frame_clock.last_frame_start(),
             now,
-        });
+        };
+        let plan = if self.follows_frame_callbacks() {
+            plan_frame_callback_redraw(inputs)
+        } else {
+            plan_redraw(inputs)
+        };
 
         crate::profiling::plot_fps_cap_active(plan.fps_cap);
         crate::profiling::plot_event_loop_wait_ms(plan.wait_ms);
@@ -249,7 +266,7 @@ impl AppDriver {
                 self.flush_logs_if_due();
                 return;
             }
-            RedrawDecision::RedrawNow => {
+            RedrawDecision::RedrawNow | RedrawDecision::RedrawBefore(_) => {
                 if wants_more_idle_asset_work {
                     event_loop.set_control_flow(ControlFlow::Poll);
                     self.flush_logs_if_due();
@@ -257,6 +274,11 @@ impl AppDriver {
                 }
                 if let Some(target) = self.target.as_ref() {
                     target.window().request_redraw();
+                }
+                if let RedrawDecision::RedrawBefore(deadline) = plan.decision {
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                    self.flush_logs_if_due();
+                    return;
                 }
             }
             RedrawDecision::TickWithoutRedraw => {

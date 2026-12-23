@@ -5,6 +5,7 @@ mod state;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::config::PresentationModeSetting;
@@ -19,6 +20,23 @@ use super::{GpuContext, GpuError, GpuMsaa};
 /// A window can be hidden without being minimized or receiving an occlusion event.
 fn window_hidden(window: &dyn Window) -> bool {
     window.is_minimized() == Some(true) || window.is_visible() == Some(false)
+}
+
+/// On native Wayland a V-Sync present blocks inside the driver until the compositor asks for the
+/// next frame, which it never does while the window is hidden. Mailbox does not block and cannot
+/// tear there. The event loop follows the frame callbacks instead.
+fn without_blocking_present(
+    window: &dyn Window,
+    mode: PresentationModeSetting,
+) -> PresentationModeSetting {
+    let wayland = window
+        .window_handle()
+        .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
+    if wayland && mode.is_vsync() {
+        PresentationModeSetting::Mailbox
+    } else {
+        mode
+    }
 }
 
 /// A window remains windowed while its old surface is being replaced. The instance
@@ -44,11 +62,11 @@ impl WindowSurface {
         supported_present_modes: Vec<wgpu::PresentMode>,
     ) -> Self {
         Self {
+            presentation_mode: without_blocking_present(window.as_ref(), presentation_mode),
             surface: Some(surface),
             handle: window,
             instance,
             adapter,
-            presentation_mode,
             supported_present_modes,
             state: SurfaceState::new((config.width, config.height)),
         }
@@ -69,6 +87,7 @@ impl WindowSurface {
             (size.width, size.height)
         };
         let caps = surface.get_capabilities(adapter);
+        let presentation_mode = without_blocking_present(window, presentation_mode);
         let config = window_config(&caps, extent, None, presentation_mode, max_frame_latency)?;
         if has_area(extent) {
             GpuContext::configure_surface_checked(surface, device, &config)
@@ -223,7 +242,7 @@ impl GpuContext {
             return;
         };
         if let Some(mode) = mode {
-            window.presentation_mode = mode;
+            window.presentation_mode = without_blocking_present(window.handle.as_ref(), mode);
         }
         let resolved = window
             .presentation_mode
