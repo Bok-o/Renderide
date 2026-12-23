@@ -139,14 +139,12 @@ fn open_log_file(path: &Path, append: bool) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true);
-    if append {
-        opts.append(true);
-    } else {
-        opts.truncate(true);
+    if !append {
+        File::create(path)?;
     }
-    opts.open(path)
+    // Panic and crash reports and [`try_log`] reach the same file through handles of their own.
+    // Without append mode this handle would keep its own position and write over them.
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
 /// Installs or replaces a severity-filtered mirror for already-formatted log lines.
@@ -405,6 +403,22 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&other_path);
+    }
+
+    /// Verifies lines logged after a panic report leave the report in place.
+    #[test]
+    fn later_lines_do_not_overwrite_a_report_from_another_handle() {
+        let path = std::env::temp_dir().join(format!("logger_report_{}.log", std::process::id()));
+        fs::write(&path, "previous session\n").expect("old log");
+
+        let mut file = open_log_file(&path, false).expect("open log file");
+        file.write_all(b"before\n").expect("write");
+        crate::panic::append_panic_report_to_file(&path, "report\n");
+        file.write_all(b"after\n").expect("write");
+
+        let contents = fs::read_to_string(&path).expect("read log");
+        assert_eq!(contents, "before\nreport\nafter\n");
+        let _ = fs::remove_file(&path);
     }
 
     /// Verifies the `log` facade target filter suppresses Naga debug records only at debug max
