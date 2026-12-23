@@ -27,6 +27,7 @@ pub mod photosensitivity_warning;
 mod process_state;
 mod protocol;
 mod protocol_handlers;
+mod renderer_failure;
 mod renderer_link;
 pub mod updater;
 mod watchdogs;

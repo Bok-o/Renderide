@@ -91,7 +91,6 @@ impl SharedChildSlot {
     }
 
     /// PID of the current process, also after it ended.
-    #[cfg(target_os = "macos")]
     pub(crate) fn id(&self) -> Option<u32> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.child.as_ref().map(Child::id)

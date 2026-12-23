@@ -21,6 +21,7 @@ use crate::host;
 use crate::ipc::{BootstrapQueues, bootstrap_queue_base_names};
 use crate::process_state::{ChildPoll, SharedChildSlot};
 use crate::protocol::{self, LoopEnd};
+use crate::renderer_failure;
 use crate::watchdogs;
 
 /// Paths and argv for a single bootstrap run (owned so a panic boundary can move it).
@@ -155,16 +156,21 @@ fn install_signal_handlers(cancel: &Arc<AtomicBool>, interrupted: &Arc<AtomicBoo
     }
 }
 
-/// Explains a session that ended before the Host asked for a renderer. Nothing has appeared on
-/// screen at that point, so the launcher is the only one who can tell the player.
-fn startup_failure(
+/// Explains a session that did not start or that the renderer ended with an error. The launcher is
+/// the only one left who can tell the player.
+fn session_failure(
     config: &ResoBootConfig,
     host: &SharedChildSlot,
     renderer: &SharedChildSlot,
     host_log_path: &Path,
 ) -> Option<BootstrapError> {
-    if !matches!(renderer.poll(), Ok(ChildPoll::Missing)) {
-        return None;
+    match renderer.poll() {
+        Ok(ChildPoll::Missing) => {}
+        Ok(ChildPoll::Exited(status)) => {
+            return renderer_failure::describe(status, renderer.id())
+                .map(BootstrapError::RendererFailed);
+        }
+        _ => return None,
     }
     let reason = match host.poll() {
         Ok(ChildPoll::Exited(status)) if !status.success() => {
@@ -275,20 +281,16 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         &renderer_child,
     );
 
-    let mut startup_error = None;
+    let mut failure = None;
     let host_closing = match &result {
         Ok(LoopEnd::HostShutdown) => true,
-        // The Host closes the renderer first and itself last.
-        Ok(LoopEnd::Cancelled) => match renderer_child.poll() {
-            Ok(ChildPoll::Exited(status)) => status.success(),
-            _ => {
-                if !interrupted.load(Ordering::SeqCst) {
-                    startup_error =
-                        startup_failure(config, &host_child, &renderer_child, &host_log_path);
-                }
-                false
+        Ok(LoopEnd::Cancelled) => {
+            if !interrupted.load(Ordering::SeqCst) {
+                failure = session_failure(config, &host_child, &renderer_child, &host_log_path);
             }
-        },
+            // The Host closes the renderer first and itself last.
+            matches!(renderer_child.poll(), Ok(ChildPoll::Exited(status)) if status.success())
+        }
         Err(_) => false,
     };
     #[cfg(target_os = "macos")]
@@ -303,7 +305,7 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         lifetime.shutdown_tracked_children();
     }
     logger::info!("Bootstrapper end");
-    result.and_then(|_| startup_error.map_or(Ok(()), Err))
+    result.and_then(|_| failure.map_or(Ok(()), Err))
 }
 
 #[cfg(test)]

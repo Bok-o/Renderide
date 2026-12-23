@@ -75,18 +75,27 @@ fn show_message(title: &str, text: &str, level: rfd::MessageLevel) {
 
 /// Keep automated and headless launches non-interactive on failure.
 pub fn show_launch_error(error: &bootstrapper::BootstrapError, log_path: &std::path::Path) {
-    const TITLE: &str = "Renderide launch failed";
+    let title = if matches!(error, bootstrapper::BootstrapError::RendererFailed(_)) {
+        "Renderide stopped"
+    } else {
+        "Renderide launch failed"
+    };
     let text = format!("{error}\n\nLauncher log\n{}", log_path.display());
     // A terminal is the usual place to start this from, also over SSH or without a desktop.
     #[cfg(target_os = "linux")]
-    linux::tell(&format!("{TITLE}\n\n{text}"));
+    {
+        linux::tell(&format!("{title}\n\n{text}"));
+        if linux::tool().is_none() {
+            return;
+        }
+    }
     if std::env::var_os("CI").is_some()
         || std::env::var_os(bootstrapper::vr_prompt::ENV_SKIP_VR_DIALOG).is_some()
         || !bootstrapper::vr_prompt::linux_graphical_session_available()
     {
         return;
     }
-    show_message(TITLE, &text, rfd::MessageLevel::Error);
+    show_message(title, &text, rfd::MessageLevel::Error);
 }
 
 /// Shows the photosensitivity warning and returns whether the user asked to suppress it.
