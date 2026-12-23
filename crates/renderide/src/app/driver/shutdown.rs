@@ -15,6 +15,8 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACEFUL_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Silence after which a second close stops waiting for the host.
 const HOST_HUNG_AFTER: Duration = Duration::from_secs(5);
+/// Same after the VR runtime ended the session, when there may be nobody to close the window.
+const HOST_HUNG_AFTER_VR_EXIT: Duration = Duration::from_secs(30);
 
 /// Small state machine for the renderer's cooperative shutdown drain.
 #[derive(Debug)]
@@ -84,23 +86,55 @@ impl AppDriver {
     pub(super) fn close_window(&mut self, event_loop: &dyn ActiveEventLoop) {
         if !self.exit_is_requested() {
             // Closing again gives up on a host that hangs, never on one that is still saving.
-            let hung = self.session_close_requested
-                && self
-                    .runtime
-                    .host_silence(Instant::now())
-                    .is_some_and(|silence| silence >= HOST_HUNG_AFTER);
-            if hung {
+            if self.session_close_requested && self.host_hangs(HOST_HUNG_AFTER) {
                 logger::warn!("The host does not answer; closing without it");
-            } else if self.runtime.request_session_close() {
-                logger::info!("Asked the host to close the session");
-                self.session_close_requested = true;
+            } else if self.ask_host_to_close() {
                 return;
             }
         }
+        self.exit_without_host(ExitReason::WindowClosed, event_loop);
+    }
+
+    /// Closes the session after the VR runtime ended its part, for example when SteamVR quits.
+    /// Returns `false` as long as the host still needs frames to finish.
+    pub(super) fn close_after_openxr_exit(&mut self, event_loop: &dyn ActiveEventLoop) -> bool {
+        if self.exit_is_requested() {
+            return true;
+        }
+        if self.session_close_requested || self.ask_host_to_close() {
+            if !self.host_hangs(HOST_HUNG_AFTER_VR_EXIT) {
+                return false;
+            }
+            logger::warn!(
+                "The host does not answer after the VR session ended; closing without it"
+            );
+        }
+        self.exit_without_host(ExitReason::OpenxrExit, event_loop);
+        true
+    }
+
+    fn ask_host_to_close(&mut self) -> bool {
+        if !self.runtime.request_session_close() {
+            return false;
+        }
+        logger::info!("Asked the host to close the session");
+        self.session_close_requested = true;
+        true
+    }
+
+    fn host_hangs(&self, limit: Duration) -> bool {
+        self.runtime
+            .host_silence(Instant::now())
+            .is_some_and(|silence| silence >= limit)
+    }
+
+    /// Leaves with `standalone` as the reason unless a host is connected, which the launcher then
+    /// has to end.
+    fn exit_without_host(&mut self, standalone: ExitReason, event_loop: &dyn ActiveEventLoop) {
         let reason = if self.runtime.is_ipc_connected() {
             ExitReason::HostAbandoned
         } else {
-            ExitReason::WindowClosed
+            standalone
         };
         self.request_exit(reason, event_loop);
     }

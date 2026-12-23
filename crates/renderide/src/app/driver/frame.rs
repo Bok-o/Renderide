@@ -551,9 +551,7 @@ impl AppDriver {
             && let Some(session) = target.xr_session()
             && session.handles.xr_session.exit_requested()
         {
-            logger::info!("OpenXR requested exit");
-            self.request_exit(ExitReason::OpenxrExit, event_loop);
-            return true;
+            return self.close_after_openxr_exit(event_loop);
         }
 
         false
