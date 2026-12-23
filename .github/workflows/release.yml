@@ -144,7 +144,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             platform: linux-x86_64
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
@@ -176,7 +176,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.platform }}-cargo-binless-v1
+          # The compiler runs in an older image on Linux, which cannot load proc macros
+          # that were built on the runner itself.
+          key: release-${{ matrix.platform }}-cargo-binless-v1${{ runner.os == 'Linux' && '-glibc-2.35' || '' }}
           cache-bin: "false"
 
       - name: Verify Rust toolchain
@@ -221,7 +223,20 @@ jobs:
           RENDERIDE_RELEASE_COMMIT: ${{ needs.select-commit.outputs.sha }}
           RENDERIDE_RELEASE_PLATFORM: ${{ matrix.platform }}
           RENDERIDE_RELEASE_PUBLIC_KEY_HEX: ${{ vars.RENDERIDE_RELEASE_PUBLIC_KEY_HEX }}
-        run: cargo build --release --locked -p renderide -p bootstrapper
+        shell: bash
+        run: |
+          build=(cargo build --release --locked -p renderide -p bootstrapper)
+          if [[ $RUNNER_OS == Linux ]]; then
+            # A binary needs at least the glibc it was linked with. The runner has 2.39,
+            # this image 2.35, so the release also starts on Debian 12 and Ubuntu 22.04.
+            docker run --rm --user "$(id -u):$(id -g)" --volume "$HOME:$HOME" --workdir "$PWD" \
+              --env HOME --env PATH --env RENDERIDE_BUILD_ID --env RENDERIDE_RELEASE_CHANNEL \
+              --env RENDERIDE_RELEASE_TAG --env RENDERIDE_RELEASE_COMMIT \
+              --env RENDERIDE_RELEASE_PLATFORM --env RENDERIDE_RELEASE_PUBLIC_KEY_HEX \
+              buildpack-deps:22.04 "${build[@]}"
+          else
+            "${build[@]}"
+          fi
 
       - name: Stage zip (Unix)
         if: runner.os != 'Windows'

@@ -66,13 +66,13 @@ If Visual Studio lacks the ATL component and linking fails on `atls.lib`, build 
 
 ### Linux
 
-The workspace uses winit `0.31.0-beta.5`, which includes the Wayland tablet event fix. Use a Vulkan-capable driver and an active graphical session. On Ubuntu, install `pkg-config libwayland-dev libxkbcommon-dev` before running the launcher tests. The launcher searches Steam libraries, including the default Flatpak Steam library. If the install is elsewhere, pass the directory explicitly.
+The workspace uses winit `0.31.0-beta.5`, which includes the Wayland tablet event fix. Use a Vulkan-capable driver and an active graphical session. On Ubuntu, install `pkg-config libwayland-dev libxkbcommon-dev` before running the launcher tests. The ready-made packages need glibc 2.35 or newer, which Ubuntu 22.04, Debian 12 and later releases have. The launcher searches Steam libraries, including the default Flatpak Steam library. If the install is elsewhere, pass the directory explicitly.
 
 ```bash
 ./renderide -Screen --resonite-dir "$HOME/.local/share/Steam/steamapps/common/Resonite"
 ```
 
-Run the Linux binary directly. Starting Resonite through Steam also installs the .NET runtime it needs. Without that, run `bash dotnet-install.sh --channel 11.0 --runtime dotnet --install-dir ./dotnet-runtime` in the Resonite folder, and again when Resonite moves to a newer .NET. The native host and renderer share queues under `/dev/shm`. Linux VR also requires a system OpenXR loader and runtime.
+Run the Linux binary directly. Starting Resonite through Steam also installs the .NET runtime it needs. Without that, run `bash dotnet-install.sh --channel 11.0 --runtime dotnet --install-dir ./dotnet-runtime` in the Resonite folder, and again when Resonite moves to a newer .NET. The native host and renderer share queues under `/dev/shm`. Linux VR also requires an OpenXR runtime such as SteamVR or Monado and the system's OpenXR loader (`libopenxr-loader1` on Debian and Ubuntu, `openxr-libs` on Fedora).
 
 ### Checking the protocol after a Resonite update
 
