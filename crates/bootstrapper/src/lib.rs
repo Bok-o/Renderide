@@ -4,9 +4,9 @@
 //! `RENDERIDE_INTERPROCESS_DIR` is set--the Host must use the same directory (same env or defaults).
 //!
 //! When the Host spawns the renderer via the bootstrap queue, the bootstrapper tracks that
-//! [`std::process::Child`]. If the **renderer** exits first (for example the user closes the
-//! window), the bootstrapper terminates the **Host** process and exits--mirroring engine-side
-//! watchdog behavior so the session does not outlive the GPU process.
+//! [`std::process::Child`]. If the **renderer** crashes, the bootstrapper terminates the **Host**
+//! process and exits--mirroring engine-side watchdog behavior so the session does not outlive the
+//! GPU process. In a normal shutdown it waits until the Host has finished closing.
 //!
 //! The binary entry point is [`run`]; use [`BootstrapOptions`] to supply Host arguments and logging.
 
@@ -133,15 +133,17 @@ pub struct BootstrapOptions {
 pub fn run(options: BootstrapOptions) -> Result<(), BootstrapError> {
     let shared_memory_prefix =
         config::generate_shared_memory_prefix(16).map_err(BootstrapError::Prefix)?;
-    let resonite_config = config::ResoBootConfig::new(
+    let mut resonite_config = config::ResoBootConfig::new(
         shared_memory_prefix,
         options.log_level,
         options.resonite_dir,
     )
     .map_err(BootstrapError::CurrentDir)?;
+    let mut host_args = options.host_args;
+    let _session_name = renderer_link::use_session_name(&mut resonite_config, &mut host_args);
 
     let ctx = orchestration::RunContext {
-        host_args: options.host_args,
+        host_args,
         log_timestamp: options.log_timestamp,
     };
 

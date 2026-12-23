@@ -50,9 +50,12 @@ pub(super) fn handle_start_renderer(
     #[cfg(not(target_os = "linux"))]
     let spawned = renderer_cmd.spawn();
     let process = spawned.map_err(|e| {
+        // The session link means nothing to a player, the file behind it does.
+        let executable = std::fs::canonicalize(&config.renderite_executable)
+            .unwrap_or_else(|_| config.renderite_executable.clone());
         BootstrapError::RendererStartup(format!(
             "Could not run {} in {} ({e}). Check that the renderer is installed beside the launcher and can be executed.",
-            config.renderite_executable.display(),
+            executable.display(),
             config.renderite_directory.display(),
         ))
     })?;

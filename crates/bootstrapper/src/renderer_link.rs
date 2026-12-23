@@ -4,8 +4,58 @@
 use std::fs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 use crate::config::ResoBootConfig;
+
+/// Runs this session's renderer under a process name of its own and tells the Host about it. Lasts
+/// as long as the returned folder exists.
+///
+/// The Host finds its renderer by process name and takes the first match. With one shared name it
+/// can pick the renderer of another running game and then end together with that one. The link is
+/// in a temporary folder, so the launcher's own folder can be read-only.
+#[cfg(target_os = "linux")]
+pub fn use_session_name(
+    config: &mut ResoBootConfig,
+    host_args: &mut Vec<String>,
+) -> Option<tempfile::TempDir> {
+    let target = config.renderite_directory.join("renderide-renderer");
+    if config.is_wine || !target.exists() {
+        return None;
+    }
+    let tag = config.shared_memory_prefix.get(..4)?;
+    let link_in_new_folder = || {
+        let folder = tempfile::Builder::new().prefix("renderide-").tempdir()?;
+        // Linux cuts process names to 15 bytes and .NET drops everything after a dot.
+        let link = folder.path().join(format!("renderide_{tag}"));
+        std::os::unix::fs::symlink(&target, &link)?;
+        let link = link.to_str().ok_or(std::io::ErrorKind::InvalidFilename)?;
+        std::io::Result::Ok((folder, link.to_owned()))
+    };
+    match link_in_new_folder() {
+        Ok((folder, link)) => {
+            config.renderite_executable = PathBuf::from(&link);
+            host_args.extend(["-RendererPath".to_owned(), link]);
+            Some(folder)
+        }
+        Err(e) => {
+            logger::warn!(
+                "No separate renderer name for this session, a second running game can confuse the Host: {e}"
+            );
+            None
+        }
+    }
+}
+
+/// Only Linux looks the renderer up by name.
+#[cfg(not(target_os = "linux"))]
+pub const fn use_session_name(
+    _config: &mut ResoBootConfig,
+    _host_args: &mut Vec<String>,
+) -> Option<tempfile::TempDir> {
+    None
+}
 
 /// Returns `true` when `link` is a symlink that resolves to `target`.
 #[cfg(target_os = "linux")]
@@ -135,7 +185,7 @@ pub fn ensure_link(config: &ResoBootConfig) {
 mod tests {
     use std::fs;
 
-    use super::ensure_link;
+    use super::{ensure_link, use_session_name};
     use crate::config::ResoBootConfig;
 
     fn cfg_with_dirs(tmp: &std::path::Path, renderer_name: &std::path::Path) -> ResoBootConfig {
@@ -149,6 +199,49 @@ mod tests {
             is_wine: false,
             renderide_log_level: None,
         }
+    }
+
+    #[test]
+    fn each_session_gets_a_renderer_name_the_host_can_tell_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("renderide-renderer");
+        fs::write(&target, b"").unwrap();
+        // Must not need a writable launcher folder.
+        fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o555),
+        )
+        .unwrap();
+        let default = dir.path().join("Renderite.Renderer");
+        let mut names = Vec::new();
+        for prefix in ["Ab12Cd34Ef56Gh78", "zz98yx76wv54ut32"] {
+            let mut config = cfg_with_dirs(dir.path(), &default);
+            config.shared_memory_prefix = prefix.into();
+            let mut args = Vec::new();
+            let folder = use_session_name(&mut config, &mut args).expect("session name");
+            let link = config.renderite_executable.clone();
+            assert_eq!(args, ["-RendererPath", link.to_str().unwrap()]);
+            assert_eq!(fs::read_link(&link).unwrap(), target);
+            ensure_link(&config);
+            assert!(fs::symlink_metadata(&default).is_err());
+            let name = link.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(name.len() < 15 && !name.contains('.'), "{name}");
+            names.push(name);
+            drop(folder);
+            assert!(fs::symlink_metadata(&link).is_err());
+        }
+        assert_ne!(names[0], names[1]);
+    }
+
+    #[test]
+    fn session_name_is_skipped_without_a_renderer() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("Renderite.Renderer");
+        let mut config = cfg_with_dirs(dir.path(), &default);
+        config.shared_memory_prefix = "Ab12Cd34Ef56Gh78".into();
+        let mut args = Vec::new();
+        assert!(use_session_name(&mut config, &mut args).is_none());
+        assert_eq!((config.renderite_executable, args), (default, Vec::new()));
     }
 
     #[test]
