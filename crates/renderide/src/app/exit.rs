@@ -40,6 +40,8 @@ impl RunExit {
 pub(crate) enum ExitReason {
     /// User or shell requested the main window close.
     WindowClosed,
+    /// The window was closed, but the host could not be asked to close the session or hangs.
+    HostAbandoned,
     /// The OS signal / console-control handler requested cooperative shutdown.
     ExternalShutdown,
     /// OpenXR asked the application to exit.
@@ -72,6 +74,8 @@ impl ExitReason {
             | Self::GpuDeviceLost
             | Self::GpuDriverFailed => RunExit::Code(1),
             Self::OpenxrInitFailed | Self::OpenxrMirrorSurfaceFailed => RunExit::Code(2),
+            // The launcher waits for the host after a clean exit and ends it after any other.
+            Self::HostAbandoned => RunExit::Code(5),
             Self::WindowClosed | Self::ExternalShutdown | Self::OpenxrExit | Self::HostShutdown => {
                 RunExit::Clean
             }
@@ -83,6 +87,7 @@ impl ExitReason {
         matches!(
             self,
             Self::WindowClosed
+                | Self::HostAbandoned
                 | Self::ExternalShutdown
                 | Self::OpenxrExit
                 | Self::HostShutdown
@@ -187,6 +192,15 @@ mod tests {
     #[test]
     fn fatal_ipc_maps_to_code_four() {
         assert_eq!(ExitReason::FatalIpc.run_exit(), RunExit::Code(4));
+    }
+
+    /// The launcher reads this difference.
+    #[test]
+    fn only_an_abandoned_host_makes_closing_the_window_a_failure() {
+        assert_eq!(ExitReason::WindowClosed.run_exit(), RunExit::Clean);
+        assert_eq!(ExitReason::HostShutdown.run_exit(), RunExit::Clean);
+        assert_eq!(ExitReason::HostAbandoned.run_exit(), RunExit::Code(5));
+        assert!(ExitReason::HostAbandoned.uses_graceful_shutdown());
     }
 
     #[test]

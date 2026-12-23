@@ -49,6 +49,8 @@ pub(crate) struct AppDriver {
     pub(in crate::app::driver) exit: Rc<RefCell<ExitState>>,
     pub(in crate::app::driver) log_flush: LogFlushCadence,
     pub(in crate::app::driver) shutdown: shutdown::GracefulShutdown,
+    /// Whether the host was asked to close the session.
+    pub(in crate::app::driver) session_close_requested: bool,
     pub(in crate::app::driver) input: WindowInputAccumulator,
     pub(in crate::app::driver) cursor_output_tracking: CursorOutputTracking,
     pub(in crate::app::driver) frame_clock: FrameClock,
@@ -92,6 +94,7 @@ impl AppDriver {
             exit,
             log_flush: LogFlushCadence::default(),
             shutdown: shutdown::GracefulShutdown::default(),
+            session_close_requested: false,
             input: WindowInputAccumulator::default(),
             cursor_output_tracking: CursorOutputTracking::default(),
             frame_clock: FrameClock::default(),

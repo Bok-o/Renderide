@@ -65,6 +65,14 @@ impl RendererFrontend {
             .activation_wait_timeout(now, self.lockstep.awaiting_submit(), max_slice)
     }
 
+    /// How long the host has owed a submit for the last frame-start. [`None`] when it owes none.
+    pub(crate) fn host_silence(&self, now: Instant) -> Option<Duration> {
+        self.lockstep
+            .awaiting_submit()
+            .then(|| self.decoupling.since_frame_start_sent(now))
+            .flatten()
+    }
+
     /// Most recent renderer-observed host submit turnaround.
     pub fn last_frame_begin_to_submit(&self) -> Option<Duration> {
         self.decoupling.last_frame_begin_to_submit()

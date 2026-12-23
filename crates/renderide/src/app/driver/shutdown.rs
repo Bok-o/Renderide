@@ -13,6 +13,8 @@ use super::target::RenderTarget;
 const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Delay between shutdown polls while waiting for OpenXR lifecycle events or deferred finalizers.
 const GRACEFUL_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Silence after which a second close stops waiting for the host.
+const HOST_HUNG_AFTER: Duration = Duration::from_secs(5);
 
 /// Small state machine for the renderer's cooperative shutdown drain.
 #[derive(Debug)]
@@ -77,6 +79,32 @@ impl GracefulShutdown {
 }
 
 impl AppDriver {
+    /// Closes the session when the window is closed. Like with the stock renderer that is up to the
+    /// host: it saves first and then shuts this process down.
+    pub(super) fn close_window(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if !self.exit_is_requested() {
+            // Closing again gives up on a host that hangs, never on one that is still saving.
+            let hung = self.session_close_requested
+                && self
+                    .runtime
+                    .host_silence(Instant::now())
+                    .is_some_and(|silence| silence >= HOST_HUNG_AFTER);
+            if hung {
+                logger::warn!("The host does not answer; closing without it");
+            } else if self.runtime.request_session_close() {
+                logger::info!("Asked the host to close the session");
+                self.session_close_requested = true;
+                return;
+            }
+        }
+        let reason = if self.runtime.is_ipc_connected() {
+            ExitReason::HostAbandoned
+        } else {
+            ExitReason::WindowClosed
+        };
+        self.request_exit(reason, event_loop);
+    }
+
     /// Records a normal exit request and either exits the event loop or starts the cooperative
     /// shutdown drain, depending on the reason's [`ExitReason::uses_graceful_shutdown`].
     pub(super) fn request_exit(&mut self, reason: ExitReason, event_loop: &dyn ActiveEventLoop) {

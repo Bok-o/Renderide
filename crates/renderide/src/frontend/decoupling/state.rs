@@ -110,6 +110,12 @@ impl DecouplingState {
         self.last_frame_start_sent_at = Some(now);
     }
 
+    /// Time since the most recent outgoing [`crate::shared::FrameStartData`].
+    pub(crate) fn since_frame_start_sent(&self, now: Instant) -> Option<Duration> {
+        self.last_frame_start_sent_at
+            .map(|sent_at| now.saturating_duration_since(sent_at))
+    }
+
     /// Per-tick activation check. If the renderer is currently waiting on a [`crate::shared::FrameSubmitData`]
     /// (`awaiting_submit == true`, i.e. `last_frame_data_processed == false`) and the elapsed wait
     /// exceeds [`Self::activate_interval_seconds`], flip `active` and reset the recouple counter.

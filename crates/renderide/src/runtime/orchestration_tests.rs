@@ -104,6 +104,41 @@ fn dispatch_shutdown_sets_shutdown_requested() {
     assert!(rt.shutdown_requested());
 }
 
+/// Closing the window must reach the host, which saves the session and then ends the renderer.
+#[test]
+fn session_close_goes_to_a_host_that_can_still_act_on_it() {
+    let (mut host, mut rt) = test_runtime_connected_ipc();
+    let mut received = Vec::new();
+    host.poll_into(&mut received);
+
+    assert!(rt.host_silence(Instant::now()).is_none());
+    assert!(rt.request_session_close());
+    host.poll_into(&mut received);
+    assert!(
+        matches!(
+            received.as_slice(),
+            [RendererCommand::RendererShutdownRequest(_)]
+        ),
+        "{received:?}"
+    );
+
+    // An unanswered frame request is what tells a hung host from a busy one.
+    assert!(rt.pre_frame(InputState::default()));
+    let later = Instant::now() + Duration::from_secs(7);
+    assert!(
+        rt.host_silence(later)
+            .is_some_and(|silence| silence >= Duration::from_secs(6))
+    );
+
+    apply_running_command(
+        &mut rt,
+        RendererCommand::RendererShutdown(RendererShutdown::default()),
+    );
+    assert!(!rt.request_session_close());
+    assert!(!test_runtime_standalone().request_session_close());
+    assert!(!test_runtime_ipc_shape().request_session_close());
+}
+
 #[test]
 fn texture_rejections_complete_each_upload_without_acknowledging_deferrals() {
     use crate::shared::{

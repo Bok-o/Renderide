@@ -8,7 +8,6 @@ use winit::window::WindowId;
 use crate::config::PresentationModeSetting;
 use crate::frontend::input::{apply_device_event, apply_window_event};
 
-use super::super::exit::ExitReason;
 use super::super::redraw_plan::{RedrawDecision, RedrawInputs, plan_redraw};
 use super::shortcuts::{fullscreen_toggle_shortcut, imgui_visibility_shortcut};
 use super::{AppDriver, RenderTarget};
@@ -327,7 +326,7 @@ impl AppDriver {
         match event {
             WindowEvent::CloseRequested => {
                 logger::info!("Window close requested");
-                self.request_exit(ExitReason::WindowClosed, event_loop);
+                self.close_window(event_loop);
             }
             WindowEvent::SurfaceResized(size) => {
                 profiling::scope!("app::window_event_resize");

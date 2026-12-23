@@ -1,10 +1,31 @@
 //! Cooperative renderer shutdown hooks.
 
+use std::time::{Duration, Instant};
+
 use crate::crash_context::{self, TickPhase};
+use crate::shared::{RendererCommand, RendererShutdownRequest};
 
 use super::RendererRuntime;
 
 impl RendererRuntime {
+    /// Asks the host to close the session. Returns `false` without a host that can do that: before it
+    /// has finished starting, once it is shutting down, and after an IPC failure.
+    pub(crate) fn request_session_close(&mut self) -> bool {
+        self.init_state().is_finalized()
+            && !self.shutdown_requested()
+            && !self.fatal_error()
+            && self.frontend.ipc_mut().is_some_and(|ipc| {
+                ipc.send_primary(RendererCommand::RendererShutdownRequest(
+                    RendererShutdownRequest {},
+                ))
+            })
+    }
+
+    /// How long the host has owed an answer to the last frame request. [`None`] when it owes none.
+    pub(crate) fn host_silence(&self, now: Instant) -> Option<Duration> {
+        self.frontend.host_silence(now)
+    }
+
     /// Starts nonblocking teardown for runtime-owned resources that can outlive the frame loop.
     pub(crate) fn begin_graceful_shutdown(&mut self) {
         profiling::scope!("runtime::begin_graceful_shutdown");
