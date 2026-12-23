@@ -1,5 +1,5 @@
-//! Unix install path: opens the log fd, duplicates the preserved terminal stderr fd, installs
-//! an enlarged alt signal stack on Linux/Android, and attaches the crash handler with a
+//! Unix install path: opens the log fd, duplicates the preserved terminal stderr fd, starts the
+//! thread that names stack frames on Linux/Android, and attaches the crash handler with a
 //! signal-safe callback.
 
 use std::path::Path;
@@ -23,25 +23,8 @@ struct UnixCrashFds {
 
 static UNIX_CRASH_FDS: OnceLock<UnixCrashFds> = OnceLock::new();
 
-/// Size of the alternate signal stack installed for the main thread before attaching the
-/// crash handler.
-///
-/// libstd installs a small per-thread alt signal stack (~`SIGSTKSZ`, typically 8 KB) for
-/// stack-overflow detection. `crash-handler` reuses whatever altstack is in place, but the
-/// gimli DWARF parser inside [`backtrace::resolve`] consumes more than that and would
-/// silently abort Phase 2 partway through. 512 KB is well above the resolver's worst case
-/// while staying small enough that the leaked allocation is negligible.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const ALT_SIGNAL_STACK_SIZE: usize = 512 * 1024;
-
-/// One-shot flag tracking whether [`ensure_alt_signal_stack`] has installed its larger
-/// altstack on the calling thread (the main thread, in normal startup).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-static ALT_STACK_INSTALLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Opens the log fd, duplicates the preserved terminal stderr fd for tee output, installs the
-/// enlarged altstack on Linux/Android, and attaches [`crash_handler::CrashHandler`].
+/// Opens the log fd, duplicates the preserved terminal stderr fd for tee output, starts the
+/// thread that names stack frames on Linux/Android, and attaches [`crash_handler::CrashHandler`].
 pub(super) fn install_impl(log_path: &Path) -> Result<(), String> {
     use std::fs::OpenOptions;
     use std::os::unix::io::IntoRawFd;
@@ -65,10 +48,12 @@ pub(super) fn install_impl(log_path: &Path) -> Result<(), String> {
         .map_err(|_e| "fatal crash log fds already installed".to_string())?;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if let Err(e) = ensure_alt_signal_stack() {
-        logger::warn!(
-            "failed to install enlarged alt signal stack ({e}); fatal-crash symbolication may abort partway"
-        );
+    if let Err(e) = super::symbolicator::start(|chunk| {
+        if let Some(fds) = UNIX_CRASH_FDS.get() {
+            fds.write_all(chunk);
+        }
+    }) {
+        logger::warn!("Fatal crashes are logged without function names: {e}");
     }
 
     // SAFETY: `CrashHandler::attach` installs a process-wide signal handler; the closure only
@@ -86,13 +71,7 @@ pub(super) fn install_impl(log_path: &Path) -> Result<(), String> {
                 let context_n = crate::crash_context::write_minimal_snapshot(&mut context_buf);
                 fds.write_all(&context_buf[..context_n]);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                {
-                    // `ssi_signo` is `u32`; the stack-trace writer wants an `i32` so it can
-                    // compare against `libc::SIGABRT` and skip Phase 2 on allocator-originated
-                    // aborts. The cast is lossless for valid signal numbers.
-                    let signal = ctx.siginfo.ssi_signo as i32;
-                    write_stack_trace(signal, |chunk| fds.write_all(chunk));
-                }
+                write_stack_trace(|chunk| fds.write_all(chunk));
                 fds.write_all(&fds.log_directory_footer);
             }
             CrashEventResult::from(false)
@@ -178,42 +157,4 @@ unsafe fn errno_value() -> libc::c_int {
     unsafe {
         *libc::__errno_location()
     }
-}
-
-/// Installs a [`ALT_SIGNAL_STACK_SIZE`]-byte alternate signal stack on the calling thread,
-/// replacing libstd's smaller default so [`backtrace::resolve`] has room to run inside the
-/// crash handler without silently aborting Phase 2.
-///
-/// Idempotent: subsequent calls are no-ops once the flag is set. The stack memory is leaked
-/// for the process lifetime -- freeing it would invite use-after-free from the next signal.
-/// Affects only the thread that invokes this; worker threads keep libstd's default altstack
-/// and may lose Phase 2 if they crash, but Phase 1 (hex IPs) remains durable everywhere.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn ensure_alt_signal_stack() -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-
-    if ALT_STACK_INSTALLED.swap(true, Ordering::AcqRel) {
-        return Ok(());
-    }
-    let buf = vec![0u8; ALT_SIGNAL_STACK_SIZE].into_boxed_slice();
-    let stack_ptr = Box::leak(buf).as_mut_ptr();
-
-    // SAFETY: `stack_t` is a plain integer/pointer aggregate; all-zero is a valid bit pattern.
-    let mut ss: libc::stack_t = unsafe { core::mem::zeroed() };
-    ss.ss_sp = stack_ptr.cast();
-    ss.ss_size = ALT_SIGNAL_STACK_SIZE;
-    ss.ss_flags = 0;
-
-    // SAFETY: `ss` is fully initialized above with a pointer/length to a leaked
-    // `Box<[u8]>` that lives for the process lifetime. Passing null for `oss` discards the
-    // previous altstack pointer -- the previous backing memory leaks, but it was libstd's
-    // own per-thread allocation and dropping our reference to it does not invalidate it.
-    let rc = unsafe { libc::sigaltstack(core::ptr::addr_of!(ss), core::ptr::null_mut()) };
-    if rc != 0 {
-        // Reset the flag so a future caller could retry, though in practice this never
-        // happens -- if `sigaltstack` rejected our parameters once it will reject them again.
-        ALT_STACK_INSTALLED.store(false, Ordering::Release);
-        return Err(format!("sigaltstack failed (rc={rc})"));
-    }
-    Ok(())
 }

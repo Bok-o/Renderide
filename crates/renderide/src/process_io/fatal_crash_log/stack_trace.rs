@@ -2,10 +2,10 @@
 //!
 //! Phase 1 walks frames via [`backtrace::trace_unsynchronized`] and formats hex instruction
 //! pointers into a stack-local buffer (signal-safe, allocation-free). Phase 2 best-effort
-//! symbolicates through [`backtrace::resolve`] (heap-allocating) under
-//! [`std::panic::catch_unwind`] so a fault during resolution cannot recurse into the crash
-//! handler. macOS is excluded: the Mach exception callback runs on a dedicated thread, so a
-//! plain `trace` would walk the wrong stack.
+//! symbolicates through [`backtrace::resolve`] (heap-allocating). Windows does that in the crash
+//! callback under [`std::panic::catch_unwind`], Linux on the thread of
+//! [`super::symbolicator`]. macOS is excluded: the Mach exception callback runs on a dedicated
+//! thread, so a plain `trace` would walk the wrong stack.
 
 use core::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use super::format::{write_decimal, write_hex_fixed};
 ///
 /// Sized to cover realistic render-graph depths while keeping the Phase 1 hex buffer under
 /// 2 KB and the capture itself on the alternate signal stack.
-const MAX_FRAMES: usize = 64;
+pub(super) const MAX_FRAMES: usize = 64;
 
 /// Byte capacity of the stack-allocated buffer used by [`format_frames_hex`].
 ///
@@ -27,31 +27,20 @@ const HEX_BUF_LEN: usize = 2048;
 /// Reentry guard for fatal-crash stack-trace collection.
 ///
 /// [`write_stack_trace`] `compare_exchange`s this to `true` before doing any trace work; a
-/// secondary fault inside [`symbolicate_frames`] would find it already set and fall through
+/// secondary fault inside [`write_symbols`] would find it already set and fall through
 /// without attempting a nested capture. The flag is never cleared -- by the time it is set,
 /// the process is about to terminate.
 static CRASH_REENTRY: AtomicBool = AtomicBool::new(false);
 
 /// Captures and emits a stack trace through the caller-supplied writer.
 ///
-/// Phase 1 writes a signal-safe hex instruction-pointer list from a fixed stack buffer.
-/// Phase 2 best-effort symbolicates through [`backtrace::resolve`]; it is allocation-heavy
-/// and wrapped in [`std::panic::catch_unwind`] so an unrelated fault inside symbolication
-/// cannot propagate back into the crash handler. Both phases route through the same
-/// `write_all` closure, preserving the "crashes appear in both log and terminal" invariant
-/// of the existing Unix/Windows writers.
-///
-/// When `signal` is [`libc::SIGABRT`] (Linux/Android), Phase 2 is **skipped**. SIGABRT
-/// almost always comes from glibc raising `abort()` from inside an allocator critical
-/// section (e.g. `double free or corruption`); the malloc arena lock is held by the
-/// faulting thread, so Phase 2's `String::with_capacity` would park on
-/// `__lll_lock_wait_private` forever and `catch_unwind` cannot rescue a thread blocked
-/// on a mutex. Phase 1's hex IPs are already sufficient to recover the call site
-/// offline via `addr2line`.
+/// Phase 1 writes a signal-safe hex instruction-pointer list from a fixed stack buffer. Phase 2
+/// adds the names. On Windows it is wrapped in [`std::panic::catch_unwind`] so an unrelated
+/// fault inside symbolication cannot propagate back into the crash handler.
 ///
 /// On reentry (another fault inside Phase 2), the guard short-circuits and the function
 /// returns immediately.
-pub(super) fn write_stack_trace<F>(signal: i32, write_all: F)
+pub(super) fn write_stack_trace<F>(write_all: F)
 where
     F: Fn(&[u8]),
 {
@@ -71,18 +60,10 @@ where
     write_all(&hex_buf[..hex_n]);
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    if signal == libc::SIGABRT {
-        const SKIP_MSG: &[u8] =
-            b"SYMBOLS: skipped (SIGABRT; symbolicator would deadlock on malloc lock)\n";
-        write_all(SKIP_MSG);
-        return;
-    }
-    // Silence unused-variable on non-Linux/Android targets where the SIGABRT skip is gated out.
-    let _ = signal;
-
+    super::symbolicator::name_frames(&ips[..n]);
+    #[cfg(windows)]
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let sym = symbolicate_frames(&ips[..n]);
-        write_all(sym.as_bytes());
+        write_symbols(&ips[..n], &write_all);
     }));
 }
 
@@ -152,20 +133,19 @@ fn format_frames_hex(ips: &[*mut c_void], out: &mut [u8; HEX_BUF_LEN]) -> usize 
 
 /// Best-effort symbolicated trace as `SYMBOLS:\n  #NN <name> at <file>:<line>\n...`.
 ///
-/// Allocates freely through [`backtrace::resolve`]. The caller must wrap this in
-/// [`std::panic::catch_unwind`] and guard with [`CRASH_REENTRY`]; a fault inside
-/// `backtrace::resolve` (corrupt heap, exhausted stack) must not recurse into the crash
-/// handler. If symbolication finds no name for a frame, the line records `<no symbol>` so
-/// the indices still line up with the hex output above.
-fn symbolicate_frames(ips: &[*mut c_void]) -> String {
+/// Allocates freely through [`backtrace::resolve`]. A fault in there (corrupt heap, exhausted
+/// stack) must not recurse into the crash handler, which [`CRASH_REENTRY`] prevents. Each frame
+/// goes out on its own, so the ones before such a fault are kept. If symbolication finds no name
+/// for a frame, the line records `<no symbol>` so the indices still line up with the hex output
+/// above.
+pub(super) fn write_symbols(ips: &[*mut c_void], write_all: impl Fn(&[u8])) {
     use std::fmt::Write;
 
-    let mut out = String::with_capacity(ips.len().saturating_mul(128));
-    out.push_str("SYMBOLS:\n");
+    write_all(b"SYMBOLS:\n");
+    let mut out = String::with_capacity(256);
     for (idx, ip) in ips.iter().enumerate() {
-        let mut any_sym = false;
+        out.clear();
         backtrace::resolve(*ip, |sym| {
-            any_sym = true;
             let _ = write!(out, "  #{idx:02} ");
             match sym.name() {
                 Some(name) => {
@@ -183,25 +163,40 @@ fn symbolicate_frames(ips: &[*mut c_void]) -> String {
             }
             out.push('\n');
         });
-        if !any_sym {
-            let _ = writeln!(out, "  #{idx:02} <no symbol>");
+        if out.is_empty() {
+            let _ = write!(out, "  #{idx:02} <no symbol>");
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            append_module(*ip, &mut out);
+            out.push('\n');
         }
+        write_all(out.as_bytes());
     }
-    out
+}
+
+/// Appends the loaded file that contains `ip` and the offset in it.
+///
+/// Closed graphics drivers have no names for most of their code, but the file tells whose it is.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn append_module(ip: *mut c_void, out: &mut String) {
+    use std::fmt::Write;
+
+    // SAFETY: `Dl_info` holds only pointers, for which all-zero is a valid bit pattern.
+    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+    // SAFETY: `dladdr` only compares `ip` with the loaded files and writes to `info`.
+    if unsafe { libc::dladdr(ip, &raw mut info) } == 0 || info.dli_fname.is_null() {
+        return;
+    }
+    // SAFETY: after success `dli_fname` is the loader's NUL-terminated name of a file that
+    // contains code of the crashed stack, so it stays loaded.
+    let path = unsafe { core::ffi::CStr::from_ptr(info.dli_fname) }.to_string_lossy();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let offset = (ip as usize).wrapping_sub(info.dli_fbase as usize);
+    let _ = write!(out, " in {file}+0x{offset:X}");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::{Mutex, MutexGuard};
-
-    /// Serializes tests that mutate the fatal-crash reentry guard.
-    static CRASH_REENTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Acquires exclusive access to [`CRASH_REENTRY`] for tests.
-    fn lock_crash_reentry_test() -> MutexGuard<'static, ()> {
-        CRASH_REENTRY_TEST_LOCK.lock()
-    }
 
     #[test]
     fn format_frames_hex_shape() {
@@ -224,18 +219,12 @@ mod tests {
     fn reentry_guard_blocks_second_entry() {
         use std::cell::Cell;
 
-        let _guard = lock_crash_reentry_test();
-
-        // Reset in case a prior test in the same process left the guard set.
-        CRASH_REENTRY.store(false, Ordering::Release);
-
-        // SIGSEGV (11) is a non-SIGABRT signal so the test still exercises Phase 2.
         let count = Cell::new(0usize);
-        write_stack_trace(11, |_chunk| {
+        write_stack_trace(|_chunk| {
             count.set(count.get() + 1);
         });
         let first = count.get();
-        write_stack_trace(11, |_chunk| {
+        write_stack_trace(|_chunk| {
             count.set(count.get() + 1);
         });
         let second = count.get();
@@ -250,31 +239,32 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
-    fn sigabrt_skips_phase_two_symbols() {
+    fn symbols_name_the_function_or_the_file() {
         use std::cell::RefCell;
 
-        let _guard = lock_crash_reentry_test();
-
-        CRASH_REENTRY.store(false, Ordering::Release);
+        let mut ips = Vec::new();
+        backtrace::trace(|frame| {
+            ips.push(frame.ip());
+            true
+        });
+        ips.push(core::ptr::null_mut());
 
         let captured: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-        write_stack_trace(libc::SIGABRT, |chunk| {
+        write_symbols(&ips, |chunk| {
             captured.borrow_mut().extend_from_slice(chunk);
         });
         let text = String::from_utf8(captured.into_inner()).expect("utf8");
-        assert!(
-            text.contains("STACK ("),
-            "Phase 1 hex block should still be emitted on SIGABRT"
-        );
-        assert!(
-            text.contains("SYMBOLS: skipped"),
-            "SIGABRT skip notice should be emitted in place of Phase 2"
-        );
-        assert!(
-            !text.contains("SYMBOLS:\n"),
-            "Phase 2 symbol header must not appear on SIGABRT"
-        );
+        assert!(text.starts_with("SYMBOLS:\n  #00 "), "{text}");
+        assert!(text.contains("symbols_name_the_function"), "{text}");
+        assert!(text.ends_with(" <no symbol>\n"), "{text}");
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let mut module = String::new();
+            append_module(ips[0], &mut module);
+            assert!(module.starts_with(" in renderide"), "{module}");
+            assert!(module.contains("+0x"), "{module}");
+        }
     }
 }

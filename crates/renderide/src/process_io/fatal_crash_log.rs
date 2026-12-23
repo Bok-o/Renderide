@@ -21,25 +21,24 @@
 //! **Stack traces (Linux + Windows):** after the signal-info line, two additional passes run.
 //! Phase 1 walks frames via [`backtrace::trace_unsynchronized`] into a stack array and formats
 //! hex instruction pointers into a 2 KB stack buffer (signal-safe, allocation-free). Phase 2
-//! best-effort symbolicates through [`backtrace::resolve`] (heap-allocating); both are guarded
-//! by a reentry flag plus [`std::panic::catch_unwind`] so a fault inside resolution cannot
-//! recurse. Stripped release binaries produce hex only from Phase 2. macOS keeps the
+//! best-effort symbolicates through [`backtrace::resolve`] (heap-allocating); a reentry flag
+//! keeps a fault inside resolution from recursing. Code without symbols, such as most of a closed
+//! graphics driver, is logged on Linux as its file and the offset in it. macOS keeps the
 //! signal-info line alone -- the Mach exception callback runs on a dedicated thread, so a plain
 //! `trace` walks the wrong stack; proper macOS support requires unwinding from
 //! `thread_get_state` and is tracked as follow-up work.
 //!
-//! **Linux alt signal stack:** libstd's per-thread altstack (~8 KB) is too small for the
-//! gimli DWARF parser inside [`backtrace::resolve`] -- a fatal-signal handler running on it
-//! aborts Phase 2 partway through with no diagnostic. The Unix install path installs a
-//! 512 KB altstack on the main thread before [`crash_handler::CrashHandler::attach`] so
-//! Phase 2 has room to complete. Crashes on worker threads still use libstd's small altstack
-//! and may lose Phase 2 silently; Phase 1 (hex IPs) remains durable on every thread.
+//! **Linux worker threads:** the handler runs on the crashed thread's alternate signal stack,
+//! which is only 16 KB on threads that drivers and libraries start. That is enough for Phase 1.
+//! Phase 2 runs on a thread of its own, started by the install path, and has a time limit.
 
 use std::path::Path;
 
 mod format;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod stack_trace;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod symbolicator;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
