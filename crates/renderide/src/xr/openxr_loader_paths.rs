@@ -69,7 +69,8 @@ fn windows_openxr_sdk_bin_candidates(name: &str) -> Vec<PathBuf> {
 }
 
 /// Ordered candidate paths for [`openxr::Entry::load_from`]: executable directory, env override,
-/// optional OS-specific defaults (Windows: common SDK install locations under Program Files).
+/// optional OS-specific defaults (Windows: common SDK install locations under Program Files, Linux:
+/// the name that distributions install).
 pub fn openxr_loader_candidate_paths() -> Vec<PathBuf> {
     let name = openxr_loader_library_filename();
     let mut out = Vec::new();
@@ -90,6 +91,11 @@ pub fn openxr_loader_candidate_paths() -> Vec<PathBuf> {
             push_unique(&mut out, p);
         }
     }
+
+    // The name without a version, which [`openxr::Entry::load`] uses, only comes with the
+    // development packages of Fedora, Debian and others. Players do not have those.
+    #[cfg(target_os = "linux")]
+    push_unique(&mut out, PathBuf::from("libopenxr_loader.so.1"));
 
     out
 }
@@ -165,6 +171,15 @@ mod path_tests {
                 paths
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn system_loader_is_found_without_its_development_package() {
+        assert_eq!(
+            openxr_loader_candidate_paths().last(),
+            Some(&PathBuf::from("libopenxr_loader.so.1"))
+        );
     }
 
     /// [`push_unique`] must not append a duplicate path; insertion order is otherwise preserved.

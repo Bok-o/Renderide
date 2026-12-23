@@ -22,6 +22,13 @@ use super::wgpu_assembly::{
     wgpu_from_hal_openxr_chain,
 };
 
+/// The Linux download does not contain the loader, unlike the others.
+const LOADER_HINT: &str = if cfg!(target_os = "linux") {
+    ". Install the package openxr-libs (Fedora), libopenxr-loader1 (Ubuntu, Debian) or openxr (Arch)"
+} else {
+    ""
+};
+
 /// Builds a Vulkan instance through OpenXR and wraps it as wgpu [`wgpu::Instance`] / [`wgpu::Device`].
 ///
 /// `gpu_validation_layers` selects whether to request backend validation before `WGPU_*` env overrides,
@@ -38,8 +45,9 @@ pub fn init_wgpu_openxr(
     // Runtimes often log with printf/stderr; ensure stdio forwarding (idempotent; usually already done in `run`).
     crate::native_stdio::ensure_stdio_forwarded_to_logger();
 
-    let xr_entry = load_xr_entry()
-        .map_err(|e| XrBootstrapError::Message(format!("OpenXR loader not found: {e}")))?;
+    let xr_entry = load_xr_entry().map_err(|e| {
+        XrBootstrapError::Message(format!("OpenXR loader not found ({e}){LOADER_HINT}"))
+    })?;
 
     let OpenxrInstanceBundle {
         xr_instance,
