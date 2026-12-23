@@ -196,12 +196,12 @@ fn window_size_action(
     // Wayland stores whole logical pixels and rounds again for the swapchain.
     if fullscreen {
         WindowSizeAction::Wait
-    } else if maximized {
-        WindowSizeAction::Unmaximize
     } else if actual == requested
         || actual == wayland_size(requested, scale).to_physical::<u32>(scale)
     {
         WindowSizeAction::Complete
+    } else if maximized {
+        WindowSizeAction::Unmaximize
     } else {
         WindowSizeAction::Request
     }
@@ -213,7 +213,9 @@ fn wayland_waits_for_windowed_mode_then_accepts_rounded_extents() {
     let wanted = PhysicalSize::new(801, 601);
     let action = |actual, scale, full, max| window_size_action(wanted, actual, scale, full, max);
     assert_eq!(action(wanted, 1.0, true, true), Wait);
-    assert_eq!(action(wanted, 1.0, false, true), Unmaximize);
+    let maximized = PhysicalSize::new(1920, 1040);
+    assert_eq!(action(maximized, 1.0, false, true), Unmaximize);
+    assert_eq!(action(wanted, 1.0, false, true), Complete);
     assert_eq!(action(wanted, 2.0, false, false), Complete);
     assert_eq!(
         action(PhysicalSize::new(802, 602), 2.0, false, false),
