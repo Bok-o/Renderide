@@ -5,7 +5,7 @@
 
 use std::env;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,10 @@ use crate::BootstrapError;
 use crate::child_lifetime::ChildLifetimeGroup;
 use crate::cleanup;
 use crate::config::ResoBootConfig;
-use crate::constants::{CHILD_STOP_TIMEOUT, HOST_CLOSE_TIMEOUT, initial_heartbeat_timeout};
+use crate::constants::{
+    CHILD_STOP_TIMEOUT, HOST_CLOSE_TIMEOUT, INITIAL_HEARTBEAT_TIMEOUT_SECS,
+    initial_heartbeat_timeout,
+};
 use crate::host;
 use crate::ipc::{BootstrapQueues, bootstrap_queue_base_names};
 use crate::process_state::{ChildPoll, SharedChildSlot};
@@ -145,11 +148,37 @@ fn install_signal_handlers(cancel: &Arc<AtomicBool>, interrupted: &Arc<AtomicBoo
     let flags = [Arc::clone(interrupted), Arc::clone(cancel)];
     if let Err(e) = ctrlc::set_handler(move || {
         for flag in &flags {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            flag.store(true, Ordering::SeqCst);
         }
     }) {
         logger::warn!("macOS: could not install ctrlc (SIGINT/SIGTERM) handler: {e}");
     }
+}
+
+/// Explains a session that ended before the Host asked for a renderer. Nothing has appeared on
+/// screen at that point, so the launcher is the only one who can tell the player.
+fn startup_failure(
+    config: &ResoBootConfig,
+    host: &SharedChildSlot,
+    renderer: &SharedChildSlot,
+    host_log_path: &Path,
+) -> Option<BootstrapError> {
+    if !matches!(renderer.poll(), Ok(ChildPoll::Missing)) {
+        return None;
+    }
+    let reason = match host.poll() {
+        Ok(ChildPoll::Exited(status)) if !status.success() => {
+            host::describe_early_exit(status, config)
+        }
+        Ok(ChildPoll::Running) => {
+            format!("It did not answer the launcher for {INITIAL_HEARTBEAT_TIMEOUT_SECS} s.")
+        }
+        _ => return None,
+    };
+    Some(BootstrapError::HostStartup(format!(
+        "{reason}\n\nResonite's own messages\n{}",
+        host_log_path.display()
+    )))
 }
 
 /// Ends both children. A Host that is closing gets the time to finish first, because it still
@@ -221,7 +250,7 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
     let host_log_path = logger::log_file_path(logger::LogComponent::Host, &log_timestamp);
     let (host_process, _runtime_config) =
         start_host_with_drainers(config, &args, &lifetime, &host_log_path)
-            .map_err(BootstrapError::Io)?;
+            .map_err(|e| BootstrapError::HostStartup(e.to_string()))?;
 
     let host_child = SharedChildSlot::with_child(host_process);
     let renderer_child = SharedChildSlot::empty();
@@ -246,12 +275,20 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         &renderer_child,
     );
 
+    let mut startup_error = None;
     let host_closing = match &result {
         Ok(LoopEnd::HostShutdown) => true,
         // The Host closes the renderer first and itself last.
-        Ok(LoopEnd::Cancelled) => {
-            matches!(renderer_child.poll(), Ok(ChildPoll::Exited(status)) if status.success())
-        }
+        Ok(LoopEnd::Cancelled) => match renderer_child.poll() {
+            Ok(ChildPoll::Exited(status)) => status.success(),
+            _ => {
+                if !interrupted.load(Ordering::SeqCst) {
+                    startup_error =
+                        startup_failure(config, &host_child, &renderer_child, &host_log_path);
+                }
+                false
+            }
+        },
         Err(_) => false,
     };
     #[cfg(target_os = "macos")]
@@ -266,7 +303,7 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         lifetime.shutdown_tracked_children();
     }
     logger::info!("Bootstrapper end");
-    result.map(drop)
+    result.and_then(|_| startup_error.map_or(Ok(()), Err))
 }
 
 #[cfg(test)]

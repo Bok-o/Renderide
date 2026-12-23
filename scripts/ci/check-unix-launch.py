@@ -53,7 +53,11 @@ def main(launcher):
         assert json.loads((depot / "observed.json").read_text()) == {
             "runtimeOptions": {"tfm": "net11.0", "frameworks": [core]}
         }
+
+        # What dotnet does without a fitting runtime. The player has to hear about it.
+        message = launch("exit 150", 1)
         if sys.platform == "linux":
+            assert "dotnet-install.sh --channel 11.0" in message, message
             leftovers = [p.name for p in Path("/dev/shm").rglob("*") if args[6] in p.name]
             assert not leftovers, leftovers
 

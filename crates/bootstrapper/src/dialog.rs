@@ -14,6 +14,9 @@ use bootstrapper::photosensitivity_warning::{
 };
 use bootstrapper::updater::{UpdateNotice, UpdateNoticeLevel, UpdatePrompt, UpdatePromptChoice};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// Custom-button label for the VR choice; also returned verbatim by `rfd` as the
 /// `MessageDialogResult::Custom(label)` payload, so the same string doubles as the match key.
 const VR_BUTTON_LABEL: &str = "VR";
@@ -44,19 +47,46 @@ enum UpdateDialogAction {
     SkipRelease,
 }
 
+/// Shows a message with a single button.
+fn show_message(title: &str, text: &str, level: rfd::MessageLevel) {
+    #[cfg(target_os = "linux")]
+    match linux::tool() {
+        Some(linux::Tool::Zenity) => {}
+        Some(linux::Tool::Kdialog) => {
+            let kind = match level {
+                rfd::MessageLevel::Info => "--msgbox",
+                rfd::MessageLevel::Warning => "--sorry",
+                rfd::MessageLevel::Error => "--error",
+            };
+            linux::kdialog(title, &[kind, text]);
+            return;
+        }
+        None => {
+            linux::tell(&format!("{title}\n\n{text}"));
+            return;
+        }
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(text)
+        .set_level(level)
+        .show();
+}
+
 /// Keep automated and headless launches non-interactive on failure.
 pub fn show_launch_error(error: &bootstrapper::BootstrapError, log_path: &std::path::Path) {
+    const TITLE: &str = "Renderide launch failed";
+    let text = format!("{error}\n\nLauncher log\n{}", log_path.display());
+    // A terminal is the usual place to start this from, also over SSH or without a desktop.
+    #[cfg(target_os = "linux")]
+    linux::tell(&format!("{TITLE}\n\n{text}"));
     if std::env::var_os("CI").is_some()
         || std::env::var_os(bootstrapper::vr_prompt::ENV_SKIP_VR_DIALOG).is_some()
         || !bootstrapper::vr_prompt::linux_graphical_session_available()
     {
         return;
     }
-    let _ = rfd::MessageDialog::new()
-        .set_title("Renderide launch failed")
-        .set_description(format!("{error}\n\nLauncher log\n{}", log_path.display()))
-        .set_level(rfd::MessageLevel::Error)
-        .show();
+    show_message(TITLE, &text, rfd::MessageLevel::Error);
 }
 
 /// Shows the photosensitivity warning and returns whether the user asked to suppress it.
@@ -64,7 +94,17 @@ pub fn prompt_photosensitivity_warning() -> PhotosensitivityWarningChoice {
     logger::info!("Showing photosensitivity warning dialog.");
     #[cfg(target_os = "linux")]
     {
-        if let Some(choice) = show_photosensitivity_warning_with_zenity() {
+        let choice = match linux::tool() {
+            Some(linux::Tool::Zenity) => show_photosensitivity_warning_with_zenity(),
+            Some(linux::Tool::Kdialog) => Some(show_photosensitivity_warning_with_kdialog()),
+            None => {
+                linux::tell(&format!(
+                    "{PHOTOSENSITIVITY_WARNING_TITLE}\n\n{PHOTOSENSITIVITY_WARNING_MESSAGE}\n"
+                ));
+                Some(PhotosensitivityWarningChoice::Close)
+            }
+        };
+        if let Some(choice) = choice {
             log_photosensitivity_warning_choice(choice);
             return choice;
         }
@@ -130,6 +170,26 @@ fn show_photosensitivity_warning_with_zenity() -> Option<PhotosensitivityWarning
     }
 }
 
+#[cfg(target_os = "linux")]
+fn show_photosensitivity_warning_with_kdialog() -> PhotosensitivityWarningChoice {
+    let button = linux::kdialog(
+        PHOTOSENSITIVITY_WARNING_TITLE,
+        &[
+            "--warningyesno",
+            PHOTOSENSITIVITY_WARNING_MESSAGE,
+            "--yes-label",
+            PHOTOSENSITIVITY_CLOSE_BUTTON_LABEL,
+            "--no-label",
+            PHOTOSENSITIVITY_NEVER_SHOW_BUTTON_LABEL,
+        ],
+    );
+    if button == Some(1) {
+        PhotosensitivityWarningChoice::NeverShowAgain
+    } else {
+        PhotosensitivityWarningChoice::Close
+    }
+}
+
 fn log_photosensitivity_warning_choice(choice: PhotosensitivityWarningChoice) {
     match choice {
         PhotosensitivityWarningChoice::Close => {
@@ -148,10 +208,42 @@ fn log_photosensitivity_warning_choice(choice: PhotosensitivityWarningChoice) {
 /// Requires the global logger to be initialized before invocation so that the before/after
 /// log lines reach disk.
 pub fn prompt_desktop_or_vr() -> Option<bool> {
+    const TITLE: &str = "Renderide";
+    const QUESTION: &str = "Launch Resonite in VR or desktop mode?";
+    #[cfg(target_os = "linux")]
+    match linux::tool() {
+        Some(linux::Tool::Zenity) => {}
+        Some(linux::Tool::Kdialog) => {
+            logger::info!("Showing desktop/VR selection dialog with kdialog.");
+            return match linux::kdialog(
+                TITLE,
+                &[
+                    "--yesnocancel",
+                    QUESTION,
+                    "--yes-label",
+                    DESKTOP_BUTTON_LABEL,
+                    "--no-label",
+                    VR_BUTTON_LABEL,
+                    "--cancel-label",
+                    CANCEL_BUTTON_LABEL,
+                ],
+            ) {
+                Some(0) => Some(false),
+                Some(1) => Some(true),
+                _ => None,
+            };
+        }
+        None => {
+            linux::tell(
+                "Starting Resonite in desktop mode. For VR add \"-Device SteamVR\", or install zenity or kdialog to be asked.",
+            );
+            return Some(false);
+        }
+    }
     logger::info!("Showing desktop/VR selection dialog via rfd backend.");
     let res = rfd::MessageDialog::new()
-        .set_title("Renderide")
-        .set_description("Launch Resonite in VR or desktop mode?")
+        .set_title(TITLE)
+        .set_description(QUESTION)
         // Keep Desktop first so native default-button handling is safe if a pending keypress
         // confirms the dialog as soon as it appears.
         .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
@@ -211,7 +303,17 @@ fn show_release_update_prompt(prompt: &UpdatePrompt) -> UpdateDialogAction {
     let description = release_update_description(prompt);
     #[cfg(target_os = "linux")]
     {
-        if let Some(action) = show_release_update_prompt_with_zenity(&description) {
+        let action = match linux::tool() {
+            Some(linux::Tool::Zenity) => show_release_update_prompt_with_zenity(&description),
+            Some(linux::Tool::Kdialog) => {
+                Some(show_release_update_prompt_with_kdialog(&description))
+            }
+            None => {
+                linux::tell(&description);
+                Some(UpdateDialogAction::SkipOnce)
+            }
+        };
+        if let Some(action) = action {
             return action;
         }
     }
@@ -295,13 +397,34 @@ fn show_release_update_prompt_with_zenity(description: &str) -> Option<UpdateDia
     }
 }
 
+/// `kdialog` has three buttons at most, so this one goes without the changelog.
+#[cfg(target_os = "linux")]
+fn show_release_update_prompt_with_kdialog(description: &str) -> UpdateDialogAction {
+    match linux::kdialog(
+        "Renderide Update",
+        &[
+            "--yesnocancel",
+            description,
+            "--yes-label",
+            UPDATE_BUTTON_LABEL,
+            "--no-label",
+            SKIP_RELEASE_BUTTON_LABEL,
+            "--cancel-label",
+            SKIP_ONCE_BUTTON_LABEL,
+        ],
+    ) {
+        Some(0) => UpdateDialogAction::Update,
+        Some(1) => UpdateDialogAction::SkipRelease,
+        _ => UpdateDialogAction::SkipOnce,
+    }
+}
+
 fn show_release_changelog(prompt: &UpdatePrompt) {
-    let changelog = changelog_text_for_dialog(&prompt.changelog);
-    let _ = rfd::MessageDialog::new()
-        .set_title(format!("Renderide Changelog {}", prompt.latest_tag))
-        .set_description(changelog)
-        .set_level(rfd::MessageLevel::Info)
-        .show();
+    show_message(
+        &format!("Renderide Changelog {}", prompt.latest_tag),
+        &changelog_text_for_dialog(&prompt.changelog),
+        rfd::MessageLevel::Info,
+    );
 }
 
 fn changelog_text_for_dialog(changelog: &str) -> String {
@@ -346,11 +469,7 @@ pub fn show_update_notice(notice: UpdateNotice) {
         UpdateNoticeLevel::Warning => rfd::MessageLevel::Warning,
         UpdateNoticeLevel::Error => rfd::MessageLevel::Error,
     };
-    let _ = rfd::MessageDialog::new()
-        .set_title(notice.title)
-        .set_description(notice.message)
-        .set_level(level)
-        .show();
+    show_message(&notice.title, &notice.message, level);
 }
 
 /// Returns a short display prefix for a full commit SHA.

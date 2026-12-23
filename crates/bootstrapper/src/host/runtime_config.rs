@@ -25,6 +25,17 @@ fn without_windows_desktop(contents: &[u8]) -> std::io::Result<Option<Value>> {
     Ok((frameworks.len() != before).then_some(json))
 }
 
+/// .NET version the Host is built for, such as `11.0`.
+pub(super) fn required_dotnet(resonite_dir: &Path) -> Option<String> {
+    let contents = fs::read(resonite_dir.join(RENDERITE_HOST_RUNTIME_CONFIG)).ok()?;
+    let json: Value =
+        serde_json::from_slice(contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&contents)).ok()?;
+    let version = json["runtimeOptions"]["tfm"]
+        .as_str()?
+        .strip_prefix("net")?;
+    Some(version.to_owned())
+}
+
 /// The Wine wrapper launches its own dotnet command and reads the depot config directly.
 pub fn strip_windows_desktop_from_runtime_config(path: &Path) {
     let result = (|| -> std::io::Result<()> {

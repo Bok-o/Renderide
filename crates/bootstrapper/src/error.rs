@@ -9,6 +9,9 @@ pub enum BootstrapError {
     /// The renderer could not be started, registered, or acknowledged to the Host.
     #[error("Renderer startup failed. {0}")]
     RendererStartup(String),
+    /// The Host ended or stalled before it asked for a renderer.
+    #[error("Resonite could not start. {0}")]
+    HostStartup(String),
     /// Forwarded I/O error (filesystem, processes, etc.).
     #[error("io: {0}")]
     Io(

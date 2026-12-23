@@ -10,6 +10,7 @@ use crate::paths;
 use super::runtime_config::{
     prepare_native_host_runtime_config, strip_windows_desktop_from_runtime_config,
 };
+use super::startup_failure::missing_runtime;
 
 /// Configures stdio pipes and working directory for a Host launch.
 fn apply_host_stdio(cmd: &mut Command, cwd: &Path) {
@@ -94,6 +95,14 @@ pub fn spawn_host(
         }
         cmd.arg(&host_dll).args(args);
         apply_host_stdio(&mut cmd, &resonite_dir);
-        Ok((finish_spawn(cmd, lifetime)?, runtime_config))
+        let child = finish_spawn(cmd, lifetime).map_err(|e| {
+            // A bundled runtime has a full path and was found before.
+            if e.kind() == std::io::ErrorKind::NotFound && dotnet.is_relative() {
+                std::io::Error::new(e.kind(), missing_runtime(&resonite_dir))
+            } else {
+                std::io::Error::new(e.kind(), format!("Could not run {}: {e}", dotnet.display()))
+            }
+        })?;
+        Ok((child, runtime_config))
     }
 }
