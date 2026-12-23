@@ -6,7 +6,7 @@ mod queue;
 pub use command::{HostCommand, parse_host_command};
 #[cfg(test)]
 use queue::should_trace_iter;
-pub use queue::{LoopAction, queue_loop};
+pub use queue::{LoopAction, LoopEnd, queue_loop};
 
 #[cfg(test)]
 mod tests {

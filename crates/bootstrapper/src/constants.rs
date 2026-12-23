@@ -23,6 +23,16 @@ pub const HOST_EXIT_WATCHER_POLL_INTERVAL_SECS: u64 = 1;
 /// Poll interval for the renderer exit watcher (`Child::try_wait` loop).
 pub const RENDERER_EXIT_WATCHER_POLL_INTERVAL_MS: u64 = 250;
 
+/// Time the Host gets to finish closing. It still ends its worlds and writes its database after
+/// it said `SHUTDOWN`, and has a failsafe of its own after 30 s.
+pub(crate) const HOST_CLOSE_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Time a child gets to end after it was asked to, before it is killed.
+pub(crate) const CHILD_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Poll interval while waiting for a child to end.
+pub(crate) const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// macOS: grace period between `SIGINT` and `SIGTERM` during child shutdown escalation.
 #[cfg(target_os = "macos")]
 pub(crate) const MACOS_SHUTDOWN_SIGINT_TO_SIGTERM_DELAY_MS: u64 = 400;

@@ -1,4 +1,4 @@
-//! Best-effort removal of shared-memory queue backing files after a Wine session.
+//! Best-effort removal of what a session leaves in shared memory.
 
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -8,14 +8,27 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use interprocess::LINUX_SHM_MEMORY_DIR;
 
-/// Deletes files whose names contain `shared_memory_prefix` under Wine-relevant trees.
+/// Removes the shared memory of the session with this prefix when dropped.
+pub struct SessionSharedMemory<'a>(pub &'a str);
+
+impl Drop for SessionSharedMemory<'_> {
+    fn drop(&mut self) {
+        remove_session_shared_memory(self.0);
+    }
+}
+
+/// Deletes the queue files, asset buffers and semaphores of one session.
 ///
-/// `ResoBoot` scans `/dev/shm` recursively; queue files also live under
-/// [`interprocess::LINUX_SHM_MEMORY_DIR`]. Both are walked so orphaned `.qu` files and stray matches are removed.
+/// The Host creates most of them and cannot remove them when it is killed or crashes. They live in
+/// memory and would stay there until the next reboot. The random prefix keeps other sessions safe.
 ///
 /// Linux only; other platforms compile to a no-op.
 #[cfg(target_os = "linux")]
-pub fn remove_wine_queue_backing_files(shared_memory_prefix: &str) {
+fn remove_session_shared_memory(shared_memory_prefix: &str) {
+    // Every file name contains an empty prefix.
+    if shared_memory_prefix.len() < 8 {
+        return;
+    }
     let shm = Path::new("/dev/shm");
     let mmf = Path::new(LINUX_SHM_MEMORY_DIR);
 
@@ -26,9 +39,9 @@ pub fn remove_wine_queue_backing_files(shared_memory_prefix: &str) {
     }
 }
 
-/// Non-Linux builds do not use Wine queue paths under `/dev/shm`.
+/// Other platforms free named shared memory with its last handle.
 #[cfg(not(target_os = "linux"))]
-pub fn remove_wine_queue_backing_files(_shared_memory_prefix: &str) {}
+const fn remove_session_shared_memory(_shared_memory_prefix: &str) {}
 
 /// Recursively deletes regular files under `dir` whose names contain `needle`.
 #[cfg(target_os = "linux")]

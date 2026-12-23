@@ -26,6 +26,15 @@ pub enum LoopAction {
     Break,
 }
 
+/// Why the queue loop ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopEnd {
+    /// The Host announced that it is closing. It still has work of its own to finish.
+    HostShutdown,
+    /// A watchdog or a signal set `cancel`.
+    Cancelled,
+}
+
 /// Returns `true` when queue-loop trace logging should run for this iteration counter.
 pub const fn should_trace_iter(loop_iter: u64) -> bool {
     loop_iter <= 3 || loop_iter.is_multiple_of(1000)
@@ -86,7 +95,7 @@ pub fn queue_loop(
     lifetime: &ChildLifetimeGroup,
     heartbeat_deadline: &Arc<Mutex<Instant>>,
     renderer_child: &SharedChildSlot,
-) -> Result<(), BootstrapError> {
+) -> Result<LoopEnd, BootstrapError> {
     #[cfg(target_os = "linux")]
     let outgoing = std::cell::RefCell::new(outgoing);
     process_messages(
@@ -120,14 +129,14 @@ fn process_messages(
     cancel: &AtomicBool,
     mut dequeue: impl FnMut() -> Vec<u8>,
     mut dispatch: impl FnMut(HostCommand) -> Result<LoopAction, BootstrapError>,
-) -> Result<(), BootstrapError> {
+) -> Result<LoopEnd, BootstrapError> {
     let start = Instant::now();
     let mut last_wait_log = Instant::now();
     let mut last_flush = Instant::now();
     let mut loop_iter: u64 = 0;
     let mut stats = QueueLoopStats::default();
     let mut stop_reason = "cancel";
-    let mut result = Ok(());
+    let mut result = Ok(LoopEnd::Cancelled);
 
     logger::info!(
         "Starting queue loop ({} s initial idle timeout; {} s after each HEARTBEAT)",
@@ -176,9 +185,15 @@ fn process_messages(
         let cmd = crate::protocol::parse_host_command(&arguments);
         logger::info!("Received message: {}", cmd.log_summary());
         stats.record_command(&cmd);
+        let shutdown = cmd == HostCommand::Shutdown;
         match dispatch(cmd) {
             Ok(LoopAction::Continue) => continue,
-            Ok(LoopAction::Break) => stop_reason = "command-break",
+            Ok(LoopAction::Break) => {
+                stop_reason = "command-break";
+                if shutdown {
+                    result = Ok(LoopEnd::HostShutdown);
+                }
+            }
             Err(error) => {
                 stop_reason = "command-error";
                 result = Err(error);

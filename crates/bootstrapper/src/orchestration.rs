@@ -1,24 +1,23 @@
-//! Full bootstrap sequence: IPC, Host spawn, watchdogs, queue loop, Wine cleanup.
+//! Full bootstrap sequence: IPC, Host spawn, watchdogs, queue loop, orderly end, cleanup.
 //!
 //! Shared-memory queue files use [`crate::ipc::interprocess_backing_dir`] unless overridden; see
 //! [`crate::ipc::RENDERIDE_INTERPROCESS_DIR_ENV`].
 
 use std::env;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::BootstrapError;
 use crate::child_lifetime::ChildLifetimeGroup;
 use crate::cleanup;
 use crate::config::ResoBootConfig;
-use crate::constants::initial_heartbeat_timeout;
+use crate::constants::{CHILD_STOP_TIMEOUT, HOST_CLOSE_TIMEOUT, initial_heartbeat_timeout};
 use crate::host;
 use crate::ipc::{BootstrapQueues, bootstrap_queue_base_names};
-use crate::process_state::SharedChildSlot;
-use crate::protocol;
+use crate::process_state::{ChildPoll, SharedChildSlot};
+use crate::protocol::{self, LoopEnd};
 use crate::watchdogs;
 
 /// Paths and argv for a single bootstrap run (owned so a panic boundary can move it).
@@ -93,7 +92,7 @@ fn start_host_with_drainers(
     config: &ResoBootConfig,
     args: &[String],
     lifetime: &ChildLifetimeGroup,
-    log_timestamp: &str,
+    host_log_path: &Path,
 ) -> Result<host::HostLaunch, std::io::Error> {
     logger::ensure_log_dir(logger::LogComponent::Host)?;
     let (mut child, runtime_config) = host::spawn_host(config, args, lifetime)?;
@@ -101,38 +100,94 @@ fn start_host_with_drainers(
 
     host::set_host_above_normal_priority(&child);
 
-    let host_log_path = logger::log_file_path(logger::LogComponent::Host, log_timestamp);
     logger::info!("Host stdout/stderr log path: {}", host_log_path.display());
 
     if let Some(stdout) = child.stdout.take() {
         let _stdout_drainer =
-            host::spawn_output_drainer(host_log_path.clone(), stdout, "[Host stdout]");
+            host::spawn_output_drainer(host_log_path.to_path_buf(), stdout, "[Host stdout]");
     }
     if let Some(stderr) = child.stderr.take() {
-        let _stderr_drainer = host::spawn_output_drainer(host_log_path, stderr, "[Host stderr]");
+        let _stderr_drainer =
+            host::spawn_output_drainer(host_log_path.to_path_buf(), stderr, "[Host stderr]");
     }
 
     Ok((child, runtime_config))
 }
 
-/// Installs Ctrl+C handler on macOS to set `cancel`.
+/// Lets Ctrl+C, a closed terminal, a logout or a launcher app end the session in order.
+#[cfg(target_os = "linux")]
+fn install_signal_handlers(cancel: &Arc<AtomicBool>, interrupted: &Arc<AtomicBool>) {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // `nohup` and background jobs ignore some of these on purpose.
+        if signal_is_ignored(signal) {
+            continue;
+        }
+        for flag in [interrupted, cancel] {
+            if let Err(e) = signal_hook::flag::register(signal, Arc::clone(flag)) {
+                logger::warn!("Could not install a handler for signal {signal}: {e}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn signal_is_ignored(signal: libc::c_int) -> bool {
+    // SAFETY: `sigaction` is a plain C struct for which all zeros is a valid value.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: a null new action only reads the current one into `current`.
+    let read = unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut current) };
+    read == 0 && current.sa_sigaction == libc::SIG_IGN
+}
+
+/// Installs Ctrl+C handler on macOS to end the session.
 #[cfg(target_os = "macos")]
-fn install_macos_signal_handler(cancel: &Arc<AtomicBool>) {
-    let c = Arc::clone(cancel);
+fn install_signal_handlers(cancel: &Arc<AtomicBool>, interrupted: &Arc<AtomicBool>) {
+    let flags = [Arc::clone(interrupted), Arc::clone(cancel)];
     if let Err(e) = ctrlc::set_handler(move || {
-        c.store(true, Ordering::SeqCst);
+        for flag in &flags {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }) {
         logger::warn!("macOS: could not install ctrlc (SIGINT/SIGTERM) handler: {e}");
     }
 }
 
-/// Wine queue cleanup and final log line.
-fn finalize(config: &ResoBootConfig) {
-    if config.is_wine {
-        cleanup::remove_wine_queue_backing_files(&config.shared_memory_prefix);
+/// Ends both children. A Host that is closing gets the time to finish first, because it still
+/// ends its worlds and writes its database after it told everyone to shut down.
+fn end_session(
+    host_closing: bool,
+    host: &SharedChildSlot,
+    renderer: &SharedChildSlot,
+    interrupted: &AtomicBool,
+) {
+    if host_closing {
+        logger::info!("Waiting for the Host to finish closing");
+        let start = Instant::now();
+        if host.wait_for_exit(HOST_CLOSE_TIMEOUT, interrupted) {
+            logger::info!(
+                "Host finished closing after {:.1}s",
+                start.elapsed().as_secs_f64()
+            );
+        } else {
+            logger::warn!("Host has not finished closing, ending it");
+        }
+        renderer.wait_for_exit(CHILD_STOP_TIMEOUT, interrupted);
     }
-
-    logger::info!("Bootstrapper end");
+    #[cfg(unix)]
+    for child in [host, renderer] {
+        child.request_exit();
+    }
+    // Windows has no request to wait for.
+    let grace = if cfg!(unix) {
+        CHILD_STOP_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    for (child, name) in [(host, "Host"), (renderer, "renderer")] {
+        if !child.wait_for_exit(grace, &AtomicBool::new(false)) {
+            child.terminate(name);
+        }
+    }
 }
 
 /// Runs the bootstrapper main loop after logging is initialized.
@@ -140,6 +195,8 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
     log_run_intro(config);
 
     let lifetime = ChildLifetimeGroup::new().map_err(BootstrapError::Io)?;
+    // Runs last, after both processes ended and the queues below are closed.
+    let _cleanup = cleanup::SessionSharedMemory(&config.shared_memory_prefix);
     let mut queues = BootstrapQueues::open(&config.shared_memory_prefix)?;
 
     let (incoming_name, outgoing_name) = bootstrap_queue_base_names(&config.shared_memory_prefix);
@@ -156,17 +213,18 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
     let args = assemble_host_args(host_args, &config.shared_memory_prefix);
     logger::info!("Host args: {:?}", args);
 
+    let cancel = Arc::new(AtomicBool::new(false));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    install_signal_handlers(&cancel, &interrupted);
+
+    let host_log_path = logger::log_file_path(logger::LogComponent::Host, &log_timestamp);
     let (host_process, _runtime_config) =
-        start_host_with_drainers(config, &args, &lifetime, &log_timestamp)
+        start_host_with_drainers(config, &args, &lifetime, &host_log_path)
             .map_err(BootstrapError::Io)?;
 
     let host_child = SharedChildSlot::with_child(host_process);
     let renderer_child = SharedChildSlot::empty();
-
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    #[cfg(target_os = "macos")]
-    install_macos_signal_handler(&cancel);
 
     let heartbeat_deadline = Arc::new(Mutex::new(Instant::now() + initial_heartbeat_timeout()));
     let _watchdogs = watchdogs::spawn_watchdogs(
@@ -188,15 +246,27 @@ pub fn run(config: &ResoBootConfig, ctx: RunContext) -> Result<(), BootstrapErro
         &renderer_child,
     );
 
-    // Drain the macOS PID list before reaping the children and freeing their PIDs.
+    let host_closing = match &result {
+        Ok(LoopEnd::HostShutdown) => true,
+        // The Host closes the renderer first and itself last.
+        Ok(LoopEnd::Cancelled) => {
+            matches!(renderer_child.poll(), Ok(ChildPoll::Exited(status)) if status.success())
+        }
+        Err(_) => false,
+    };
     #[cfg(target_os = "macos")]
-    lifetime.shutdown_tracked_children();
-    if result.is_err() {
-        host_child.terminate("Host");
-        renderer_child.terminate("renderer");
+    let reaped = [host_child.id(), renderer_child.id()];
+    end_session(host_closing, &host_child, &renderer_child, &interrupted);
+    #[cfg(target_os = "macos")]
+    {
+        reaped
+            .into_iter()
+            .flatten()
+            .for_each(|pid| lifetime.release(pid));
+        lifetime.shutdown_tracked_children();
     }
-    finalize(config);
-    result
+    logger::info!("Bootstrapper end");
+    result.map(drop)
 }
 
 #[cfg(test)]

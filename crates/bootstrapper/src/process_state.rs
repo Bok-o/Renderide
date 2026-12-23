@@ -3,6 +3,9 @@
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::constants::CHILD_EXIT_POLL_INTERVAL;
 
 /// The queue thread is the only writer of new generations. Keep the previous
 /// child owned during spawn so a failed replacement can still tear it down.
@@ -65,9 +68,48 @@ impl SharedChildSlot {
         }
     }
 
-    /// The Host has a single process for the whole session.
-    pub(crate) fn poll_host_exit(&self) -> Result<ChildPoll, ChildSlotPoisoned> {
+    /// Polls the current process without acting on the result.
+    pub(crate) fn poll(&self) -> Result<ChildPoll, ChildSlotPoisoned> {
         self.poll_generation().map(|(_, poll)| poll)
+    }
+
+    /// Waits for the process to end by itself. Returns `false` when it is still running after
+    /// `timeout` or once `stop` is set, and `true` when there is nothing left to wait for.
+    pub(crate) fn wait_for_exit(&self, timeout: Duration, stop: &AtomicBool) -> bool {
+        let start = Instant::now();
+        loop {
+            match self.poll() {
+                Ok(ChildPoll::Missing | ChildPoll::Exited(_)) => return true,
+                Ok(ChildPoll::Running) => {}
+                Ok(ChildPoll::WaitError(_)) | Err(ChildSlotPoisoned) => return false,
+            }
+            if stop.load(Ordering::Relaxed) || start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
+        }
+    }
+
+    /// PID of the current process, also after it ended.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn id(&self) -> Option<u32> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.child.as_ref().map(Child::id)
+    }
+
+    /// Asks a running process to end. Only Unix has a request a windowless process receives.
+    #[cfg(unix)]
+    pub(crate) fn request_exit(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = guard.child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+            && let Ok(pid) = libc::pid_t::try_from(child.id())
+        {
+            // SAFETY: `kill` takes integers only. The child is not reaped yet, and the lock keeps
+            // it that way, so the PID cannot belong to another process.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+        drop(guard);
     }
 
     /// Snapshot the generation while polling its handle under the same lock.
@@ -172,7 +214,7 @@ mod tests {
     #[test]
     fn empty_slot_polls_as_missing() {
         let slot = SharedChildSlot::empty();
-        assert!(matches!(slot.poll_host_exit(), Ok(ChildPoll::Missing)));
+        assert!(matches!(slot.poll(), Ok(ChildPoll::Missing)));
         let cancel = AtomicBool::new(false);
         assert!(matches!(
             slot.poll_renderer_exit(&cancel),

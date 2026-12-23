@@ -42,6 +42,7 @@ mimalloc = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.9"
+signal-hook = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ctrlc = "3.4"
