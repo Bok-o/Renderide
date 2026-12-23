@@ -37,8 +37,8 @@ pub(super) fn handle_shutdown() -> LoopAction {
 
 /// Answers a `STARTPROCESS` request, which the Host otherwise waits for without a time limit.
 ///
-/// The Host only asks for this to run a Windows program through Proton, and there is no Proton
-/// around this launcher. A PID of 0 is the stock launcher's answer for a failed start.
+/// The Host only asks for this to run a Windows program through Proton, which this launcher does
+/// not support. A PID of 0 is the stock launcher's answer for a failed start.
 fn handle_start_process(outgoing: &mut Publisher) -> LoopAction {
     logger::warn!(
         "The Host asked for a helper program to run through Proton, which this launcher cannot do. Turn off \"Use Proton for MediaMTX\" in Resonite's debug settings."
