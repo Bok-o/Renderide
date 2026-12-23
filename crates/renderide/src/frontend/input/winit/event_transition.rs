@@ -2,7 +2,7 @@
 
 use glam::Vec2;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{Key as LogicalKey, KeyLocation, ModifiersState, NamedKey};
 
 use super::key_map::winit_key_to_renderite_key;
 use crate::shared::Key;
@@ -87,45 +87,88 @@ pub(crate) fn scroll_deltas(delta: &MouseScrollDelta, scale: f64) -> (Vec2, Vec2
     }
 }
 
-/// Converts a non-synthetic key event into held-key/text transitions.
-pub(crate) fn keyboard_event_transition(event: &KeyEvent) -> KeyboardEventTransition {
+/// Converts a key event into held-key/text transitions while `modifiers` are active.
+pub(crate) fn keyboard_event_transition(
+    event: &KeyEvent,
+    modifiers: ModifiersState,
+) -> KeyboardEventTransition {
+    let key = reassigned_key(&event.key_without_modifiers, event.location)
+        .or_else(|| winit_key_to_renderite_key(event.physical_key));
     keyboard_transition_from_parts(
-        event.physical_key,
+        key,
         event.state,
         event.repeat,
         event.text.as_deref(),
+        modifiers,
     )
 }
 
 /// Converts key event fields into held-key/text transitions.
+///
+/// The host repeats held keys itself, but takes repeated characters, Backspace included, from the
+/// text. Key combinations type nothing: only control characters such as Backspace and Enter pass.
 pub(crate) fn keyboard_transition_from_parts(
-    physical_key: PhysicalKey,
+    key: Option<Key>,
     state: ElementState,
     repeat: bool,
     text: Option<&str>,
+    modifiers: ModifiersState,
 ) -> KeyboardEventTransition {
-    if repeat {
-        return KeyboardEventTransition {
-            held_key: None,
-            text: None,
-        };
-    }
     let text = (state == ElementState::Pressed)
         .then_some(text)
         .flatten()
         .filter(|text| !text.is_empty())
+        .filter(|text| !is_key_combination(modifiers) || text.chars().all(char::is_control))
         .map(|text| text.to_string());
-    let held_key = winit_key_to_renderite_key(physical_key).map(|key| match state {
+    let held_key = key.filter(|_| !repeat).map(|key| match state {
         ElementState::Pressed => HeldKeyTransition::Press(key),
         ElementState::Released => HeldKeyTransition::Release(key),
     });
     KeyboardEventTransition { held_key, text }
 }
 
+/// Whether a key pressed with `modifiers` is a command. AltGr and the macOS Option key type
+/// characters.
+fn is_key_combination(modifiers: ModifiersState) -> bool {
+    modifiers.control_key()
+        || modifiers.meta_key()
+        || (modifiers.alt_key() && !cfg!(target_os = "macos"))
+}
+
+/// Host key for a key that the player gave another meaning in the Linux desktop settings.
+///
+/// Other keys are reported by position, like the original renderer does. The layout decides about
+/// modifiers, Escape, Caps Lock and Backspace, which XKB options such as `ctrl:nocaps` and
+/// `caps:escape` move around.
+fn reassigned_key(key: &LogicalKey, location: KeyLocation) -> Option<Key> {
+    let LogicalKey::Named(named) = key else {
+        return None;
+    };
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let side = |left, right| {
+        if location == KeyLocation::Right {
+            right
+        } else {
+            left
+        }
+    };
+    Some(match named {
+        NamedKey::Control => side(Key::LeftControl, Key::RightControl),
+        NamedKey::Shift => side(Key::LeftShift, Key::RightShift),
+        NamedKey::Alt => side(Key::LeftAlt, Key::RightAlt),
+        NamedKey::Meta => side(Key::LeftWindows, Key::RightWindows),
+        NamedKey::CapsLock => Key::CapsLock,
+        NamedKey::Escape => Key::Escape,
+        NamedKey::Backspace => Key::Backspace,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::keyboard::{KeyCode, PhysicalKey};
 
     #[test]
     fn mouse_buttons_map_to_slots() {
@@ -153,13 +196,84 @@ mod tests {
 
     #[test]
     fn keyboard_transition_maps_held_key_and_text() {
-        let transition = keyboard_transition_from_parts(
-            PhysicalKey::Code(KeyCode::KeyA),
-            ElementState::Pressed,
-            false,
-            Some("a"),
-        );
+        let transition = press(Key::A, false, "a", ModifiersState::empty());
         assert_eq!(transition.held_key, Some(HeldKeyTransition::Press(Key::A)));
         assert_eq!(transition.text.as_deref(), Some("a"));
+    }
+
+    fn press(
+        key: Key,
+        repeat: bool,
+        text: &str,
+        modifiers: ModifiersState,
+    ) -> KeyboardEventTransition {
+        keyboard_transition_from_parts(
+            Some(key),
+            ElementState::Pressed,
+            repeat,
+            Some(text),
+            modifiers,
+        )
+    }
+
+    #[test]
+    fn repeated_keys_repeat_their_text_only() {
+        for (key, text) in [(Key::A, "a"), (Key::Backspace, "\u{8}")] {
+            let repeated = press(key, true, text, ModifiersState::empty());
+            assert_eq!(repeated.held_key, None);
+            assert_eq!(repeated.text.as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn key_combinations_type_no_characters() {
+        for modifiers in [ModifiersState::CONTROL, ModifiersState::META] {
+            let combination = press(Key::Z, false, "z", modifiers);
+            assert_eq!(combination.held_key, Some(HeldKeyTransition::Press(Key::Z)));
+            assert_eq!(combination.text, None);
+            let backspace = press(Key::Backspace, false, "\u{8}", modifiers);
+            assert_eq!(backspace.text.as_deref(), Some("\u{8}"));
+        }
+        let shifted = press(Key::Z, false, "Z", ModifiersState::SHIFT);
+        assert_eq!(shifted.text.as_deref(), Some("Z"));
+        let alt = press(Key::Z, false, "z", ModifiersState::ALT);
+        assert_eq!(alt.text.is_some(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn released_keys_type_nothing() {
+        let released = keyboard_transition_from_parts(
+            Some(Key::A),
+            ElementState::Released,
+            false,
+            Some("a"),
+            ModifiersState::empty(),
+        );
+        assert_eq!(released.held_key, Some(HeldKeyTransition::Release(Key::A)));
+        assert_eq!(released.text, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_settings_can_move_modifiers_and_escape() {
+        let named = |key, location| reassigned_key(&LogicalKey::Named(key), location);
+        assert_eq!(
+            named(NamedKey::Control, KeyLocation::Left),
+            Some(Key::LeftControl)
+        );
+        assert_eq!(
+            named(NamedKey::Alt, KeyLocation::Right),
+            Some(Key::RightAlt)
+        );
+        assert_eq!(
+            named(NamedKey::Escape, KeyLocation::Standard),
+            Some(Key::Escape)
+        );
+        assert_eq!(named(NamedKey::AltGraph, KeyLocation::Right), None);
+        assert_eq!(named(NamedKey::End, KeyLocation::Numpad), None);
+        assert_eq!(
+            reassigned_key(&LogicalKey::Character("a".into()), KeyLocation::Standard),
+            None
+        );
     }
 }

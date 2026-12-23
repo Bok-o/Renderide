@@ -5,6 +5,7 @@
 //! and the consumption path stay textually separated.
 
 mod contacts;
+mod held;
 mod state_snapshot;
 
 pub use state_snapshot::UnsentInput;
@@ -14,6 +15,7 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
+use super::winit::MouseButtonSlot;
 use crate::shared::Key;
 
 /// Single-seat only. winit Wayland reports no keyboard device ID to separate seats.
@@ -64,6 +66,10 @@ pub struct WindowInputAccumulator {
     pub window_focused: bool,
     /// Keys currently held, in host [`Key`] form.
     pub held_keys: Vec<Key>,
+    /// Buttons and keys as the host saw them, so that short presses are not lost.
+    samples: held::HostSamples,
+    /// State of [`Self::samples`] before the last snapshot, in case that was never sent.
+    unsent_samples: held::HostSamples,
     /// Key text and IME commits in event order since the last host snapshot.
     host_text_buffer: String,
     /// Text committed since the last HUD input snapshot.
@@ -104,6 +110,8 @@ impl Default for WindowInputAccumulator {
             preedit: None,
             window_focused: false,
             held_keys: Vec::new(),
+            samples: Default::default(),
+            unsent_samples: Default::default(),
             host_text_buffer: String::new(),
             hud_text_buffer: String::new(),
             pending_drops: Default::default(),
@@ -173,6 +181,48 @@ impl WindowInputAccumulator {
             self.preedit = None;
             self.relative_seen = false;
             self.end_pointer_input();
+            self.samples.forget_changes();
+        }
+    }
+
+    /// Records that a mouse button was pressed or released.
+    pub(super) const fn set_button(&mut self, slot: MouseButtonSlot, pressed: bool) {
+        let held = match slot {
+            MouseButtonSlot::Left => &mut self.left_held,
+            MouseButtonSlot::Right => &mut self.right_held,
+            MouseButtonSlot::Middle => &mut self.middle_held,
+            MouseButtonSlot::Button4 => &mut self.button4_held,
+            MouseButtonSlot::Button5 => &mut self.button5_held,
+        };
+        if *held != pressed {
+            *held = pressed;
+            self.samples.button_changed(slot);
+        }
+    }
+
+    /// Records whether a pen touches the tablet, which the host sees as the left mouse button.
+    pub(super) const fn set_pen_contact(&mut self, contact: bool) {
+        if self.pen_contact != contact {
+            self.pen_contact = contact;
+            self.samples.button_changed(MouseButtonSlot::Left);
+        }
+    }
+
+    /// Records a pressed key. Returns whether it was not held already.
+    pub(super) fn press_key(&mut self, key: Key) -> bool {
+        let pressed = !self.held_keys.contains(&key);
+        if pressed {
+            self.samples.key_pressed(key, &self.held_keys);
+            self.held_keys.push(key);
+        }
+        pressed
+    }
+
+    /// Records a released key.
+    pub(super) fn release_key(&mut self, key: Key) {
+        if self.held_keys.contains(&key) {
+            self.held_keys.retain(|held| *held != key);
+            self.samples.key_released(key);
         }
     }
 

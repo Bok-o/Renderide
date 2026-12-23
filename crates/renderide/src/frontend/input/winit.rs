@@ -19,10 +19,12 @@ use winit::event_loop::{ActiveEventLoop, AsyncRequestSerial, DndAction};
 use winit::window::Window;
 
 use self::event_transition::{
-    HeldKeyTransition, KeyboardEventTransition, MouseButtonSlot, keyboard_event_transition,
-    mouse_button_transition, scroll_deltas,
+    HeldKeyTransition, KeyboardEventTransition, keyboard_event_transition, mouse_button_transition,
+    scroll_deltas,
 };
 use super::accumulator::WindowInputAccumulator;
+
+pub(in crate::frontend::input) use self::event_transition::MouseButtonSlot;
 
 /// Applies a [`WindowEvent`] from winit to the accumulator.
 ///
@@ -80,7 +82,8 @@ pub fn apply_window_event(
             profiling::scope!("frontend::window_event", "key");
             // X11 and Win32 replay held keys on focus changes. Wayland beta.5
             // ignores wl_keyboard.enter keys, so those need a fresh press.
-            apply_keyboard_transition(acc, keyboard_event_transition(event), *is_synthetic);
+            let transition = keyboard_event_transition(event, acc.keyboard_modifiers());
+            apply_keyboard_transition(acc, transition, *is_synthetic);
         }
         WindowEvent::Ime(Ime::Preedit(text, _)) => {
             acc.preedit = (!text.is_empty()).then(|| text.clone());
@@ -165,7 +168,7 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
         } => {
             acc.set_cursor_from_physical(*position, scale);
             acc.pen_hover = true;
-            acc.pen_contact = state.is_pressed();
+            acc.set_pen_contact(state.is_pressed());
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
                 logger::info!(
@@ -180,7 +183,7 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
             ..
         } => {
             acc.pen_hover = false;
-            acc.pen_contact = false;
+            acc.set_pen_contact(false);
         }
         _ => {}
     }
@@ -429,13 +432,7 @@ fn apply_mouse_button(
     let Some(transition) = mouse_button_transition(state, button) else {
         return;
     };
-    match transition.slot {
-        MouseButtonSlot::Left => acc.left_held = transition.pressed,
-        MouseButtonSlot::Right => acc.right_held = transition.pressed,
-        MouseButtonSlot::Middle => acc.middle_held = transition.pressed,
-        MouseButtonSlot::Button4 => acc.button4_held = transition.pressed,
-        MouseButtonSlot::Button5 => acc.button5_held = transition.pressed,
-    }
+    acc.set_button(transition.slot, transition.pressed);
 }
 
 /// Accumulates scroll delta for a [`WindowEvent::MouseWheel`] in host and HUD units.
@@ -456,17 +453,14 @@ fn apply_keyboard_transition(
     synthetic: bool,
 ) {
     match transition.held_key {
-        Some(HeldKeyTransition::Press(key)) if !acc.held_keys.contains(&key) => {
-            acc.held_keys.push(key);
-            if synthetic {
+        Some(HeldKeyTransition::Press(key)) => {
+            if acc.press_key(key) && synthetic {
                 static INFO: std::sync::Once = std::sync::Once::new();
                 INFO.call_once(|| logger::info!("Restored held key from synthetic focus event"));
             }
         }
-        Some(HeldKeyTransition::Release(key)) => {
-            acc.held_keys.retain(|held| *held != key);
-        }
-        Some(HeldKeyTransition::Press(_)) | None => {}
+        Some(HeldKeyTransition::Release(key)) => acc.release_key(key),
+        None => {}
     }
     if !synthetic && let Some(text) = transition.text {
         acc.push_key_text(text.as_str());
@@ -810,6 +804,9 @@ mod tests {
         acc.set_window_focused(true);
         assert!(acc.take_input_state().mouse.unwrap().left_button_state);
         acc.set_window_focused(false);
+        // The host only takes the release from an active mouse.
+        let mouse = acc.take_input_state().mouse.unwrap();
+        assert!(mouse.is_active && !mouse.left_button_state);
         let release = ElementState::Released;
         apply_mouse_button(
             &mut acc,
@@ -820,6 +817,41 @@ mod tests {
         );
         let mouse = acc.take_input_state().mouse.unwrap();
         assert!(!mouse.is_active && !mouse.left_button_state);
+    }
+
+    #[test]
+    fn short_clicks_and_key_taps_reach_the_host() {
+        use super::{HeldKeyTransition, KeyboardEventTransition, apply_keyboard_transition};
+        use crate::frontend::input::UnsentInput;
+        use crate::shared::Key;
+        let mut acc = WindowInputAccumulator::default();
+        let button = MouseButton::Right;
+        for state in [ElementState::Pressed, ElementState::Released] {
+            apply_mouse_button(&mut acc, 1., &pointer_button(state, button), state, button);
+        }
+        for held_key in [
+            HeldKeyTransition::Press(Key::Delete),
+            HeldKeyTransition::Release(Key::Delete),
+        ] {
+            let transition = KeyboardEventTransition {
+                held_key: Some(held_key),
+                text: None,
+            };
+            apply_keyboard_transition(&mut acc, transition, false);
+        }
+        // The first frame start is not sent, so the next one repeats the press.
+        for _ in 0..2 {
+            let input = acc.take_input_state();
+            acc.requeue_unsent(UnsentInput::capture(&input));
+            let mouse = input.mouse.unwrap();
+            assert!(mouse.is_active && mouse.right_button_state);
+            assert_eq!(input.keyboard.unwrap().held_keys, [Key::Delete]);
+        }
+        acc.take_input_state();
+        let input = acc.take_input_state();
+        let mouse = input.mouse.unwrap();
+        assert!(mouse.is_active && !mouse.right_button_state);
+        assert!(input.keyboard.unwrap().held_keys.is_empty());
     }
 
     #[test]

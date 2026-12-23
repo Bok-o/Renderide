@@ -22,16 +22,30 @@ impl WindowInputAccumulator {
             (!self.host_text_buffer.is_empty()).then(|| std::mem::take(&mut self.host_text_buffer));
         let drag_and_drop_event = self.pending_drops.pop_front();
 
+        self.unsent_samples.clone_from(&self.samples);
+        // The host skips the buttons of an inactive mouse, so it stays active for the release.
+        let button_sent = self.samples.button_sent();
+        let buttons = self.samples.next_buttons([
+            self.left_pressed(),
+            self.right_held,
+            self.middle_held,
+            self.button4_held,
+            self.button5_held,
+        ]);
+        let [left, right, middle, button4, button5] = buttons;
+        let held_keys = self.samples.next_keys(&self.held_keys);
+
         let mouse = MouseState {
-            is_active: self.dragging()
+            is_active: button_sent
+                || buttons.contains(&true)
                 || self.scroll_delta != Vec2::ZERO
                 || (self.window_focused
                     && (self.mouse_active || self.pen_hover || self.cursor_captured)),
-            left_button_state: self.left_pressed(),
-            right_button_state: self.right_held,
-            middle_button_state: self.middle_held,
-            button4_state: self.button4_held,
-            button5_state: self.button5_held,
+            left_button_state: left,
+            right_button_state: right,
+            middle_button_state: middle,
+            button4_state: button4,
+            button5_state: button5,
             desktop_position: self.window_position,
             window_position: self.window_position,
             direct_delta: std::mem::take(&mut self.mouse_delta)
@@ -51,7 +65,7 @@ impl WindowInputAccumulator {
         };
         let keyboard = Some(KeyboardState {
             type_delta,
-            held_keys: self.held_keys.clone(),
+            held_keys,
             composition_active: self.preedit.is_some(),
             composition_text: self.preedit.clone(),
         });
@@ -70,9 +84,11 @@ impl WindowInputAccumulator {
     ///
     /// [`Self::take_input_state`] drains releases, deltas, typed text and dropped files. When the
     /// begin-frame send is then skipped (lock-step gate closed, IPC queue full), those would
-    /// otherwise be lost; held-button and held-key state is re-sent every frame and needs no
-    /// requeue. Requeued data goes in front of anything that arrived since the take.
+    /// otherwise be lost; held-button and held-key state is re-sent every frame and only needs to
+    /// forget that the host saw it. Requeued data goes in front of anything that arrived since the
+    /// take.
     pub fn requeue_unsent(&mut self, unsent: UnsentInput) {
+        self.samples.clone_from(&self.unsent_samples);
         self.contacts.restore(unsent.releases);
         self.mouse_delta += unsent.mouse_delta;
         self.scroll_delta += unsent.scroll_delta;
