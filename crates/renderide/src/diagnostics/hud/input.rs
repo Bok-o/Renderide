@@ -182,17 +182,12 @@ pub struct DebugHudInput {
 }
 
 impl DebugHudInput {
-    /// Builds input for the HUD from winit and the accumulated window/input state.
+    /// Builds input for the HUD from the accumulated window/input state.
     ///
-    /// Cursor is **`WindowInputAccumulator::window_position` (logical) x scale factor**, matching the
-    /// swapchain / ImGui framebuffer in **physical** pixels.
-    pub fn from_winit(
-        window: &dyn winit::window::Window,
-        acc: &mut crate::frontend::input::WindowInputAccumulator,
-    ) -> Self {
-        let sf = window.scale_factor() as f32;
+    /// The cursor position is in the same physical pixels as the swapchain / ImGui framebuffer.
+    pub fn from_accumulator(acc: &mut crate::frontend::input::WindowInputAccumulator) -> Self {
         let cursor_px = if acc.mouse_active && acc.window_focused {
-            [acc.window_position.x * sf, acc.window_position.y * sf]
+            acc.window_position.to_array()
         } else {
             [-f32::MAX, -f32::MAX]
         };

@@ -20,7 +20,6 @@ impl Contacts {
         finger: FingerId,
         state: Option<ElementState>,
         position: Option<PhysicalPosition<f64>>,
-        scale: f64,
         force: Option<Force>,
     ) {
         let index = match self.active.iter().position(|(id, _)| *id == finger) {
@@ -54,8 +53,7 @@ impl Contacts {
         };
         let touch = &mut self.active[index].1;
         if let Some(point) = position {
-            let logical = point.to_logical::<f32>(scale);
-            touch.position = glam::Vec2::new(logical.x, logical.y);
+            touch.position = glam::Vec2::new(point.x as f32, point.y as f32);
         }
         if state == Some(ElementState::Released) {
             self.release(index);

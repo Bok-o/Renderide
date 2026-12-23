@@ -2,7 +2,7 @@
 
 use crate::shared::OutputState;
 use glam::Vec2;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::window::{
     ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData, Window,
 };
@@ -47,9 +47,9 @@ pub(super) fn sync_ime(window: &dyn Window, state: &OutputState, last: &mut Opti
     {
         return;
     }
-    // Use the same logical window coordinates as the host cursor anchor.
+    // The host works in the pixels it gets for the cursor position.
     let data = ImeRequestData::default().with_cursor_area(
-        LogicalPosition::new(pos.x, pos.y).into(),
+        PhysicalPosition::new(pos.x, pos.y).into(),
         LogicalSize::new(1, 1).into(),
     );
     if request_ime(window, ImeRequest::Update(data)) {

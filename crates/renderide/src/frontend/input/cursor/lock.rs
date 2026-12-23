@@ -3,8 +3,7 @@
 
 use glam::IVec2;
 use glam::Vec2;
-use winit::dpi::LogicalSize;
-use winit::dpi::{LogicalPosition, Position};
+use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::error::RequestError;
 use winit::window::{CursorGrabMode, Window};
 
@@ -31,27 +30,21 @@ pub struct CursorOutputTracking {
 }
 
 trait CursorWindowOps {
-    fn cursor_scale_factor(&self) -> f64;
-
-    fn cursor_logical_size(&self) -> LogicalSize<f64>;
+    fn cursor_surface_size(&self) -> PhysicalSize<u32>;
 
     fn set_cursor_grab_mode(&self, mode: CursorGrabMode) -> Result<(), RequestError>;
 
     fn set_cursor_visible_mode(&self, visible: bool);
 
-    fn warp_cursor_logical(&self, p: Vec2) -> Result<(), RequestError>;
+    fn warp_cursor(&self, p: Vec2) -> Result<(), RequestError>;
 }
 
 impl<T> CursorWindowOps for T
 where
     T: Window + ?Sized,
 {
-    fn cursor_scale_factor(&self) -> f64 {
-        self.scale_factor()
-    }
-
-    fn cursor_logical_size(&self) -> LogicalSize<f64> {
-        self.surface_size().to_logical(self.scale_factor())
+    fn cursor_surface_size(&self) -> PhysicalSize<u32> {
+        self.surface_size()
     }
 
     fn set_cursor_grab_mode(&self, mode: CursorGrabMode) -> Result<(), RequestError> {
@@ -62,25 +55,20 @@ where
         self.set_cursor_visible(visible);
     }
 
-    fn warp_cursor_logical(&self, p: Vec2) -> Result<(), RequestError> {
-        let logical = LogicalPosition::new(f64::from(p.x), f64::from(p.y));
-        self.set_cursor_position(Position::Logical(logical))
+    fn warp_cursor(&self, p: Vec2) -> Result<(), RequestError> {
+        let position = PhysicalPosition::new(p.x, p.y).cast();
+        self.set_cursor_position(Position::Physical(position))
     }
 }
 
-/// Returns the cursor anchor requested by the host, or the logical window center for relative lock.
+/// Returns the cursor anchor requested by the host, or the window center for relative lock.
 fn cursor_anchor_from_lock_or_size(
     lock_cursor_position: Option<IVec2>,
-    logical_size: LogicalSize<f64>,
+    size: PhysicalSize<u32>,
 ) -> Vec2 {
     lock_cursor_position.map_or_else(
-        || {
-            Vec2::new(
-                (logical_size.width / 2.0) as f32,
-                (logical_size.height / 2.0) as f32,
-            )
-        },
-        |p| Vec2::new(p.x as f32, p.y as f32),
+        || Vec2::new(size.width as f32, size.height as f32) / 2.0,
+        |p| p.as_vec2(),
     )
 }
 
@@ -88,7 +76,7 @@ fn lock_cursor_position_or_center(
     lock_cursor_position: Option<IVec2>,
     window: &(impl CursorWindowOps + ?Sized),
 ) -> Vec2 {
-    cursor_anchor_from_lock_or_size(lock_cursor_position, window.cursor_logical_size())
+    cursor_anchor_from_lock_or_size(lock_cursor_position, window.cursor_surface_size())
 }
 
 /// Mirrors a cursor-transition anchor into host-facing input state.
@@ -97,12 +85,8 @@ fn sync_accumulator_to_cursor_anchor(
     acc: &mut WindowInputAccumulator,
     anchor: Vec2,
 ) {
-    let logical_size = window.cursor_logical_size();
-    acc.window_resolution = (
-        logical_size.width.round() as u32,
-        logical_size.height.round() as u32,
-    );
-    acc.set_window_position_from_logical(anchor, window.cursor_scale_factor());
+    acc.window_resolution = window.cursor_surface_size().into();
+    acc.window_position = anchor;
     if acc.window_focused {
         acc.mouse_active = true;
     }
@@ -164,7 +148,7 @@ fn apply_cursor_grab_with_anchor(
     target: Vec2,
 ) -> Result<CursorGrabActivation, RequestError> {
     let primary = apply_cursor_grab(window, preference)?;
-    if window.warp_cursor_logical(target).is_ok() {
+    if window.warp_cursor(target).is_ok() {
         return finish_cursor_activation_after_warp(window, primary);
     }
 
@@ -173,7 +157,7 @@ fn apply_cursor_grab_with_anchor(
         && preference.fallback == CursorGrabMode::Locked
         && window.set_cursor_grab_mode(CursorGrabMode::Locked).is_ok()
     {
-        if window.warp_cursor_logical(target).is_ok() {
+        if window.warp_cursor(target).is_ok() {
             return finish_cursor_activation_after_warp(window, CursorGrabMode::Locked);
         }
         return Ok(CursorGrabActivation {
@@ -225,17 +209,15 @@ pub fn apply_per_frame_cursor_lock_when_locked(
     if acc.absolute_fallback {
         return Ok(());
     }
-    let sf = window.scale_factor();
-    acc.sync_window_resolution_logical(window);
+    acc.sync_window_resolution(window);
     let target = lock_cursor_position_or_center(lock_cursor_position, window);
     let observed = acc.window_position;
     let recenter_confined = track.active_grab_mode == Some(CursorGrabMode::Confined)
         && track.active_grab_can_warp
         && should_recenter_confined_cursor(observed, target, acc.window_resolution);
-    acc.set_window_position_from_logical(target, sf);
+    acc.window_position = target;
     if recenter_confined {
-        window.warp_cursor_logical(target)?;
-        acc.set_window_position_from_logical(target, sf);
+        window.warp_cursor(target)?;
     }
     Ok(())
 }
@@ -253,8 +235,8 @@ pub fn apply_per_frame_cursor_lock_when_locked(
     _track: &CursorOutputTracking,
 ) -> Result<(), RequestError> {
     let target = lock_cursor_position_or_center(lock_cursor_position, window);
-    acc.sync_window_resolution_logical(window);
-    acc.set_window_position_from_logical(target, window.scale_factor());
+    acc.sync_window_resolution(window);
+    acc.window_position = target;
     Ok(())
 }
 
@@ -378,7 +360,7 @@ fn apply_cursor_output_state(
         if track.wayland && acc.cursor_captured {
             // The hint is double buffered. Queue it for the next present while
             // the constraint is alive, not immediately before destroying it.
-            let hint = window.warp_cursor_logical(target);
+            let hint = window.warp_cursor(target);
             track.retry_wayland_hint = hint.is_err();
             static HINT: std::sync::Once = std::sync::Once::new();
             HINT.call_once(|| {
@@ -406,7 +388,7 @@ fn retry_position_hint(
         && track.active_grab_mode == Some(CursorGrabMode::Locked)
     {
         let target = lock_cursor_position_or_center(state.lock_cursor_position, window);
-        let result = window.warp_cursor_logical(target);
+        let result = window.warp_cursor(target);
         static RETRY: std::sync::Once = std::sync::Once::new();
         RETRY.call_once(|| logger::info!("Wayland lock position hint retry={result:?}"));
     }
@@ -429,7 +411,7 @@ fn release_cursor(
     if !track.wayland
         && (track.active_grab_can_warp || track.active_grab_mode == Some(CursorGrabMode::Locked))
     {
-        let _ = window.warp_cursor_logical(release_anchor);
+        let _ = window.warp_cursor(release_anchor);
     }
     window.set_cursor_grab_mode(CursorGrabMode::None)?;
     acc.cursor_captured = false;
@@ -449,7 +431,7 @@ mod tests {
     use std::cell::RefCell;
 
     use glam::{IVec2, Vec2};
-    use winit::dpi::LogicalSize;
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::error::{NotSupportedError, RequestError};
     use winit::window::CursorGrabMode;
 
@@ -518,8 +500,7 @@ mod tests {
     }
 
     struct FakeCursorWindowState {
-        scale_factor: f64,
-        logical_size: LogicalSize<f64>,
+        surface_size: PhysicalSize<u32>,
         grab_mode: CursorGrabMode,
         rejected_grabs: Vec<CursorGrabMode>,
         warp_rule: FakeWarpRule,
@@ -530,8 +511,7 @@ mod tests {
         fn new(warp_rule: FakeWarpRule) -> Self {
             Self {
                 state: RefCell::new(FakeCursorWindowState {
-                    scale_factor: 1.0,
-                    logical_size: LogicalSize::new(800.0, 600.0),
+                    surface_size: PhysicalSize::new(800, 600),
                     grab_mode: CursorGrabMode::None,
                     rejected_grabs: Vec::new(),
                     warp_rule,
@@ -556,12 +536,8 @@ mod tests {
     }
 
     impl CursorWindowOps for FakeCursorWindow {
-        fn cursor_scale_factor(&self) -> f64 {
-            self.state.borrow().scale_factor
-        }
-
-        fn cursor_logical_size(&self) -> LogicalSize<f64> {
-            self.state.borrow().logical_size
+        fn cursor_surface_size(&self) -> PhysicalSize<u32> {
+            self.state.borrow().surface_size
         }
 
         fn set_cursor_grab_mode(&self, mode: CursorGrabMode) -> Result<(), RequestError> {
@@ -581,7 +557,7 @@ mod tests {
                 .push(FakeCursorEvent::visible(visible));
         }
 
-        fn warp_cursor_logical(&self, p: Vec2) -> Result<(), RequestError> {
+        fn warp_cursor(&self, p: Vec2) -> Result<(), RequestError> {
             let mut state = self.state.borrow_mut();
             let mode = state.grab_mode;
             state.events.push(FakeCursorEvent::warp(mode, p));
@@ -623,7 +599,7 @@ mod tests {
     #[test]
     fn cursor_anchor_uses_center_for_relative_lock() {
         assert_eq!(
-            cursor_anchor_from_lock_or_size(None, LogicalSize::new(800.0, 600.0)),
+            cursor_anchor_from_lock_or_size(None, PhysicalSize::new(800, 600)),
             Vec2::new(400.0, 300.0)
         );
     }
@@ -633,7 +609,7 @@ mod tests {
         assert_eq!(
             cursor_anchor_from_lock_or_size(
                 Some(IVec2::new(120, 240)),
-                LogicalSize::new(800.0, 600.0),
+                PhysicalSize::new(800, 600),
             ),
             Vec2::new(120.0, 240.0)
         );
@@ -642,7 +618,7 @@ mod tests {
     #[test]
     fn cursor_anchor_keeps_zero_size_center() {
         assert_eq!(
-            cursor_anchor_from_lock_or_size(None, LogicalSize::new(0.0, 0.0)),
+            cursor_anchor_from_lock_or_size(None, PhysicalSize::new(0, 0)),
             Vec2::ZERO
         );
     }
@@ -801,8 +777,8 @@ mod tests {
         );
         assert!(acc.absolute_fallback);
         acc.mouse_active = true;
-        acc.pointer_moved(winit::dpi::PhysicalPosition::new(6., 8.), 2.);
-        assert_eq!(acc.fallback_delta, Vec2::new(3., -4.));
+        acc.pointer_moved(PhysicalPosition::new(6., 8.));
+        assert_eq!(acc.fallback_delta, Vec2::new(6., -8.));
         crate::frontend::input::apply_device_event(
             &mut acc,
             &winit::event::DeviceEvent::PointerMotion { delta: (1., 2.) },
@@ -872,10 +848,10 @@ mod tests {
         assert!(!acc.cursor_captured);
         assert_eq!(acc.window_position, Vec2::ZERO);
         acc.mouse_active = true;
-        acc.pointer_moved(winit::dpi::PhysicalPosition::new(6., 8.), 2.);
+        acc.pointer_moved(PhysicalPosition::new(6., 8.));
         assert_eq!(
             acc.take_input_state().mouse.unwrap().direct_delta,
-            Vec2::new(3., -4.)
+            Vec2::new(6., -8.)
         );
     }
 

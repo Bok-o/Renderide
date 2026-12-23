@@ -59,7 +59,7 @@ impl AppDriver {
                     }
                 }
                 let window = target.window();
-                self.input.sync_window_resolution_logical(window.as_ref());
+                self.input.sync_window_resolution(window.as_ref());
                 self.input.set_window_focused(window.has_focus());
                 self.input.set_fullscreen(target.is_fullscreen());
                 self.target = Some(target);
@@ -80,8 +80,7 @@ impl AppDriver {
         }
         if let Some(target) = self.target.as_ref() {
             self.input.set_fullscreen(target.is_fullscreen());
-            self.input
-                .sync_window_resolution_logical(target.window().as_ref());
+            self.input.sync_window_resolution(target.window().as_ref());
         }
         self.tick_frame(event_loop);
     }

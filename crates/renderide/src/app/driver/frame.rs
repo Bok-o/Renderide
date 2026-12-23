@@ -557,11 +557,7 @@ impl AppDriver {
         false
     }
 
-    fn render_views(
-        &mut self,
-        window: &Arc<dyn Window>,
-        xr_tick: Option<&OpenxrFrameTick>,
-    ) -> Option<RenderViewsOutcome> {
+    fn render_views(&mut self, xr_tick: Option<&OpenxrFrameTick>) -> Option<RenderViewsOutcome> {
         profiling::scope!("tick::render_views");
         super::tick_phase_trace("render_views");
         if let Some(target) = self.target.as_mut() {
@@ -600,8 +596,7 @@ impl AppDriver {
             self.render_non_hmd_views(mode)?;
         }
 
-        let hud_in =
-            crate::diagnostics::DebugHudInput::from_winit(window.as_ref(), &mut self.input);
+        let hud_in = crate::diagnostics::DebugHudInput::from_accumulator(&mut self.input);
         self.runtime.set_debug_hud_input(hud_in);
 
         Some(RenderViewsOutcome {

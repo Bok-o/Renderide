@@ -11,7 +11,7 @@ mod state_snapshot;
 pub use state_snapshot::UnsentInput;
 
 use glam::{IVec2, Vec2};
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::dpi::PhysicalPosition;
 use winit::keyboard::ModifiersState;
 use winit::window::Window;
 
@@ -25,8 +25,9 @@ use crate::shared::Key;
 /// `frame_start_data`), matching the historical Unity renderer begin-frame timing.
 ///
 /// **Coordinate contract:** [`Self::window_position`] and [`Self::window_resolution`] are both in
-/// **logical** pixels (DPI-aware). The host computes normalized window position as position divided
-/// by resolution; both must use the same space.
+/// **physical** pixels of the window surface, whatever the display scale is. The host divides
+/// positions and mouse motion by the resolution, draws its desktop interface at that resolution and
+/// sends it back as the wanted window size.
 pub struct WindowInputAccumulator {
     /// Accumulated relative motion (including [`DeviceEvent::PointerMotion`](winit::event::DeviceEvent::PointerMotion)).
     pub mouse_delta: Vec2,
@@ -34,15 +35,15 @@ pub struct WindowInputAccumulator {
     pub scroll_delta: Vec2,
     /// Accumulated ImGui wheel units since the last HUD input snapshot.
     hud_scroll_delta: Vec2,
-    /// Pointer position in window space (logical pixels) for [`crate::shared::MouseState`].
+    /// Pointer position on the window surface for [`crate::shared::MouseState`].
     pub window_position: Vec2,
-    /// Inner drawable size in **logical** pixels (matches [`Self::window_position`] for host UVs).
+    /// Size of the window surface.
     pub window_resolution: (u32, u32),
     /// Left mouse button held.
     pub left_held: bool,
     pub(super) pen_contact: bool,
     pub(super) pen_hover: bool,
-    pub(super) pending_x11: Option<(PhysicalPosition<f64>, f64)>,
+    pub(super) pending_x11: Option<PhysicalPosition<f64>>,
     pub(super) contacts: contacts::Contacts,
     /// Right mouse button held.
     pub right_held: bool,
@@ -77,8 +78,6 @@ pub struct WindowInputAccumulator {
     pending_drops: std::collections::VecDeque<crate::shared::DragAndDropEvent>,
     pub(super) drags:
         std::collections::HashMap<winit::data_transfer::DataTransferId, super::winit::FileDrag>,
-    /// Last cursor position in physical pixels (for drop-point reporting).
-    pub(super) last_cursor_pixel: IVec2,
     keyboard_modifiers: ModifiersState,
     fullscreen: bool,
 }
@@ -116,7 +115,6 @@ impl Default for WindowInputAccumulator {
             hud_text_buffer: String::new(),
             pending_drops: Default::default(),
             drags: Default::default(),
-            last_cursor_pixel: IVec2::ZERO,
             keyboard_modifiers: ModifiersState::empty(),
             fullscreen: false,
         }
@@ -254,42 +252,28 @@ impl WindowInputAccumulator {
         self.hud_scroll_delta = Vec2::ZERO;
     }
 
-    pub(crate) fn pointer_moved(&mut self, position: PhysicalPosition<f64>, scale: f64) {
+    pub(crate) fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
         let previous = self.window_position;
-        self.set_cursor_from_physical(position, scale);
+        self.set_cursor(position);
         if self.absolute_fallback && self.mouse_active && self.window_focused {
             let delta = self.window_position - previous;
             self.fallback_delta += Vec2::new(delta.x, -delta.y);
         }
     }
 
-    /// Updates cursor position from winit [`WindowEvent::PointerMoved`](winit::event::WindowEvent::PointerMoved).
-    ///
-    /// `position` is in **physical** pixels; `window_position` stores **logical** pixels for host
-    /// [`MouseState`]. `last_cursor_pixel` keeps the last **physical** position for drag/drop.
-    pub fn set_cursor_from_physical(&mut self, position: PhysicalPosition<f64>, scale_factor: f64) {
-        let logical: LogicalPosition<f64> = position.to_logical(scale_factor);
-        self.window_position.x = logical.x as f32;
-        self.window_position.y = logical.y as f32;
-        self.last_cursor_pixel.x = position.x.round() as i32;
-        self.last_cursor_pixel.y = position.y.round() as i32;
+    /// Records the cursor position of a winit pointer event.
+    pub fn set_cursor(&mut self, position: PhysicalPosition<f64>) {
+        self.window_position = Vec2::new(position.x as f32, position.y as f32);
     }
 
-    /// Refreshes [`Self::window_resolution`] from [`Window::surface_size`] in **logical** pixels.
-    pub fn sync_window_resolution_logical(&mut self, window: &dyn Window) {
-        let physical = window.surface_size();
-        let logical: LogicalSize<f64> = physical.to_logical(window.scale_factor());
-        self.window_resolution = (logical.width.round() as u32, logical.height.round() as u32);
+    /// Pixel under the cursor, for reporting where files were dropped.
+    pub(super) fn cursor_pixel(&self) -> IVec2 {
+        self.window_position.round().as_ivec2()
     }
 
-    /// Sets [`Self::window_position`] from **logical** coordinates and updates [`Self::last_cursor_pixel`]
-    /// to the corresponding physical point (for drag/drop parity).
-    pub fn set_window_position_from_logical(&mut self, logical: Vec2, scale_factor: f64) {
-        self.window_position = logical;
-        let logical_pos = LogicalPosition::new(f64::from(logical.x), f64::from(logical.y));
-        let physical = logical_pos.to_physical::<f64>(scale_factor);
-        self.last_cursor_pixel.x = physical.x.round() as i32;
-        self.last_cursor_pixel.y = physical.y.round() as i32;
+    /// Refreshes [`Self::window_resolution`] from [`Window::surface_size`].
+    pub fn sync_window_resolution(&mut self, window: &dyn Window) {
+        self.window_resolution = window.surface_size().into();
     }
 
     /// Clears [`Self::held_keys`] and modifier state when the window loses keyboard focus.
@@ -332,7 +316,8 @@ impl WindowInputAccumulator {
 mod tests {
     use super::WindowInputAccumulator;
     use crate::shared::Key;
-    use glam::Vec2;
+    use glam::{IVec2, Vec2};
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::keyboard::ModifiersState;
 
     #[test]
@@ -478,45 +463,25 @@ mod tests {
         assert!(w.take_hud_text().is_empty());
     }
 
-    /// Normalized UV at logical center when resolution and position share logical space.
     #[test]
-    fn normalized_center_at_logical_half_resolution() {
+    fn host_gets_position_and_size_in_the_same_pixels() {
         let mut w = WindowInputAccumulator {
-            window_resolution: (800, 600),
-            window_position: Vec2::new(400.0, 300.0),
+            window_resolution: PhysicalSize::new(1280, 720).into(),
             ..Default::default()
         };
-        let inp = w.take_input_state();
-        let mouse = inp.mouse.expect("mouse");
-        let win = inp.window.expect("window");
-        let nx = mouse.window_position.x / win.window_resolution.x as f32;
-        let ny = mouse.window_position.y / win.window_resolution.y as f32;
-        assert!((nx - 0.5).abs() < 1e-5);
-        assert!((ny - 0.5).abs() < 1e-5);
-    }
-
-    #[test]
-    fn set_window_position_from_logical_updates_physical_pixel() {
-        let mut w = WindowInputAccumulator::default();
-        w.set_window_position_from_logical(Vec2::new(100.0, 200.0), 2.0);
-        assert_eq!(w.last_cursor_pixel.x, 200);
-        assert_eq!(w.last_cursor_pixel.y, 400);
-    }
-
-    #[test]
-    fn physical_inner_matches_logical_resolution_at_scale_factor() {
-        use winit::dpi::{LogicalSize, PhysicalSize};
-
-        let physical = PhysicalSize::new(1920u32, 1080u32);
-        let logical: LogicalSize<f64> = physical.to_logical(2.0);
-        assert_eq!(logical.width.round() as u32, 960);
-        assert_eq!(logical.height.round() as u32, 540);
+        w.set_cursor(PhysicalPosition::new(640.0, 360.0));
+        let input = w.take_input_state();
+        let mouse = input.mouse.expect("mouse");
+        assert_eq!(mouse.window_position, Vec2::new(640.0, 360.0));
+        assert_eq!(mouse.desktop_position, mouse.window_position);
+        let window = input.window.expect("window");
+        assert_eq!(window.window_resolution, IVec2::new(1280, 720));
     }
 
     #[test]
     fn requeue_unsent_restores_drop_text_and_deltas_ahead_of_new_input() {
         let mut w = WindowInputAccumulator::default();
-        w.queue_drop(vec![Some("first.png".into())], w.last_cursor_pixel);
+        w.queue_drop(vec![Some("first.png".into())], w.cursor_pixel());
         w.push_key_text("a");
         w.mouse_delta = Vec2::new(1.0, 2.0);
         w.scroll_delta = Vec2::new(0.0, 3.0);
@@ -524,7 +489,7 @@ mod tests {
         let unsent = super::UnsentInput::capture(&taken);
         assert_eq!(unsent.dropped_path_count(), 1);
 
-        w.queue_drop(vec![Some("second.png".into())], w.last_cursor_pixel);
+        w.queue_drop(vec![Some("second.png".into())], w.cursor_pixel());
         w.push_ime_commit("b");
         w.requeue_unsent(unsent);
 

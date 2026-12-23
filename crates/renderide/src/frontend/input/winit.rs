@@ -10,7 +10,7 @@ mod key_map;
 use std::path::{Path, PathBuf};
 
 use winit::data_transfer::TypeHint;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::PhysicalPosition;
 use winit::event::{
     ButtonSource, DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, PointerKind,
     PointerSource, TabletToolButton, WindowEvent,
@@ -28,8 +28,8 @@ pub(in crate::frontend::input) use self::event_transition::MouseButtonSlot;
 
 /// Applies a [`WindowEvent`] from winit to the accumulator.
 ///
-/// [`WindowEvent::SurfaceResized`], [`WindowEvent::ScaleFactorChanged`], and pointer move use the same
-/// **logical** pixel space as [`WindowInputAccumulator::window_position`].
+/// Sizes and positions stay in the physical pixels that winit reports, see
+/// [`WindowInputAccumulator`]. Only scroll distances are normalized by the display scale.
 pub fn apply_window_event(
     acc: &mut WindowInputAccumulator,
     event_loop: &dyn ActiveEventLoop,
@@ -39,26 +39,25 @@ pub fn apply_window_event(
     #[cfg(target_os = "linux")]
     {
         use winit::platform::x11::ActiveEventLoopExtX11;
-        if event_loop.is_x11() && acc.coalesce_x11(event, window.scale_factor()) {
+        if event_loop.is_x11() && acc.coalesce_x11(event) {
             return;
         }
     }
     match event {
         WindowEvent::SurfaceResized(size) => {
             profiling::scope!("frontend::window_event", "resize");
-            let logical: LogicalSize<f64> = size.to_logical(window.scale_factor());
-            acc.window_resolution = (logical.width.round() as u32, logical.height.round() as u32);
+            acc.window_resolution = (*size).into();
         }
         WindowEvent::ScaleFactorChanged { .. } => {
             profiling::scope!("frontend::window_event", "scale_factor");
-            acc.sync_window_resolution_logical(window);
+            acc.sync_window_resolution(window);
         }
         WindowEvent::PointerMoved { .. }
         | WindowEvent::PointerEntered { .. }
         | WindowEvent::PointerLeft { .. }
         | WindowEvent::PointerButton { .. } => {
             profiling::scope!("frontend::window_event", "pointer");
-            apply_pointer(acc, window.scale_factor(), event, cfg!(target_os = "linux"));
+            apply_pointer(acc, event, cfg!(target_os = "linux"));
         }
         WindowEvent::Focused(focused) => {
             profiling::scope!("frontend::window_event", "focus");
@@ -93,33 +92,33 @@ pub fn apply_window_event(
             profiling::scope!("frontend::window_event", "ime");
             acc.push_ime_commit(s.as_str());
         }
-        _ => apply_file_drag(acc, event_loop, window, event),
+        _ => apply_file_drag(acc, event_loop, event),
     }
 }
 
 // XI2 filters emulated clicks and Wayland delivers separate sources.
 // Preserve Win32 mouse promotion and AppKit's existing mouse-only path.
-fn apply_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &WindowEvent, native: bool) {
+fn apply_pointer(acc: &mut WindowInputAccumulator, event: &WindowEvent, native: bool) {
     let handled = match event {
-        WindowEvent::PointerMoved { .. } => apply_mouse_pointer_move(acc, scale, event),
-        WindowEvent::PointerEntered { .. } => apply_mouse_pointer_enter(acc, scale, event),
-        WindowEvent::PointerLeft { .. } => apply_mouse_pointer_left(acc, scale, event),
+        WindowEvent::PointerMoved { .. } => apply_mouse_pointer_move(acc, event),
+        WindowEvent::PointerEntered { .. } => apply_mouse_pointer_enter(acc, event),
+        WindowEvent::PointerLeft { .. } => apply_mouse_pointer_left(acc, event),
         WindowEvent::PointerButton {
             state,
             button: ButtonSource::Mouse(button),
             ..
         } => {
-            apply_mouse_button(acc, scale, event, *state, *button);
+            apply_mouse_button(acc, event, *state, *button);
             true
         }
         _ => false,
     };
     if native && !handled {
-        apply_native_pointer(acc, scale, event);
+        apply_native_pointer(acc, event);
     }
 }
 
-fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &WindowEvent) {
+fn apply_native_pointer(acc: &mut WindowInputAccumulator, event: &WindowEvent) {
     match event {
         WindowEvent::PointerButton {
             button: ButtonSource::Touch { finger_id, force },
@@ -128,21 +127,21 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
             ..
         } => acc
             .contacts
-            .update(*finger_id, Some(*state), Some(*position), scale, *force),
+            .update(*finger_id, Some(*state), Some(*position), *force),
         WindowEvent::PointerMoved {
             source: PointerSource::Touch { finger_id, force },
             position,
             ..
         } => acc
             .contacts
-            .update(*finger_id, None, Some(*position), scale, *force),
+            .update(*finger_id, None, Some(*position), *force),
         WindowEvent::PointerLeft {
             kind: PointerKind::Touch(id),
             position,
             ..
         } => acc
             .contacts
-            .update(*id, Some(ElementState::Released), *position, scale, None),
+            .update(*id, Some(ElementState::Released), *position, None),
         WindowEvent::PointerMoved {
             source: PointerSource::TabletTool { .. },
             position,
@@ -153,7 +152,7 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
             position,
             ..
         } => {
-            acc.set_cursor_from_physical(*position, scale);
+            acc.set_cursor(*position);
             acc.pen_hover = true;
         }
         WindowEvent::PointerButton {
@@ -166,7 +165,7 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
             position,
             ..
         } => {
-            acc.set_cursor_from_physical(*position, scale);
+            acc.set_cursor(*position);
             acc.pen_hover = true;
             acc.set_pen_contact(state.is_pressed());
             static FIRST: std::sync::Once = std::sync::Once::new();
@@ -192,7 +191,6 @@ fn apply_native_pointer(acc: &mut WindowInputAccumulator, scale: f64, event: &Wi
 fn apply_file_drag(
     acc: &mut WindowInputAccumulator,
     event_loop: &dyn ActiveEventLoop,
-    window: &dyn Window,
     event: &WindowEvent,
 ) {
     match event {
@@ -227,10 +225,10 @@ fn apply_file_drag(
             match event_loop.fetch_data_transfer(*id, &TypeHint::UriList) {
                 Ok(serial) => {
                     if let Some(point) = position {
-                        acc.set_cursor_from_physical(point, window.scale_factor());
+                        acc.set_cursor(point);
                     }
                     acc.drags
-                        .insert(*id, FileDrag::Fetching(serial, acc.last_cursor_pixel));
+                        .insert(*id, FileDrag::Fetching(serial, acc.cursor_pixel()));
                 }
                 Err(error) => {
                     static FAILED: std::sync::Once = std::sync::Once::new();
@@ -267,15 +265,15 @@ fn apply_file_drag(
 
 impl WindowInputAccumulator {
     pub(super) fn flush_x11_motion(&mut self) {
-        if let Some((position, scale)) = self.pending_x11.take() {
-            self.pointer_moved(position, scale);
+        if let Some(position) = self.pending_x11.take() {
+            self.pointer_moved(position);
             self.mouse_active = true;
         }
     }
 
     // XI2 synthesizes a device-less move immediately before primary touch.
     #[cfg(any(target_os = "linux", test))]
-    fn coalesce_x11(&mut self, event: &WindowEvent, scale: f64) -> bool {
+    fn coalesce_x11(&mut self, event: &WindowEvent) -> bool {
         let touch = match event {
             WindowEvent::PointerEntered {
                 kind: PointerKind::Touch(_),
@@ -297,7 +295,7 @@ impl WindowInputAccumulator {
             } => Some(*position),
             _ => None,
         };
-        if self.pending_x11.is_some_and(|(p, _)| Some(p) == touch) {
+        if self.pending_x11.is_some() && self.pending_x11 == touch {
             self.pending_x11 = None;
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| logger::info!("X11 coalesced synthetic touch mouse motion"));
@@ -311,18 +309,14 @@ impl WindowInputAccumulator {
             position,
         } = event
         {
-            self.pending_x11 = Some((*position, scale));
+            self.pending_x11 = Some(*position);
             return true;
         }
         false
     }
 }
 
-fn apply_mouse_pointer_move(
-    acc: &mut WindowInputAccumulator,
-    scale_factor: f64,
-    event: &WindowEvent,
-) -> bool {
+fn apply_mouse_pointer_move(acc: &mut WindowInputAccumulator, event: &WindowEvent) -> bool {
     let WindowEvent::PointerMoved {
         position, source, ..
     } = event
@@ -332,16 +326,12 @@ fn apply_mouse_pointer_move(
     if !matches!(source, PointerSource::Mouse) {
         return false;
     }
-    acc.pointer_moved(*position, scale_factor);
+    acc.pointer_moved(*position);
     acc.mouse_active = true;
     true
 }
 
-fn apply_mouse_pointer_enter(
-    acc: &mut WindowInputAccumulator,
-    scale_factor: f64,
-    event: &WindowEvent,
-) -> bool {
+fn apply_mouse_pointer_enter(acc: &mut WindowInputAccumulator, event: &WindowEvent) -> bool {
     match event {
         WindowEvent::PointerEntered {
             position,
@@ -349,7 +339,7 @@ fn apply_mouse_pointer_enter(
             ..
         } => {
             acc.pointer_inside = true;
-            acc.set_cursor_from_physical(*position, scale_factor);
+            acc.set_cursor(*position);
             acc.mouse_active = true;
             true
         }
@@ -357,11 +347,7 @@ fn apply_mouse_pointer_enter(
     }
 }
 
-fn apply_mouse_pointer_left(
-    acc: &mut WindowInputAccumulator,
-    scale_factor: f64,
-    event: &WindowEvent,
-) -> bool {
+fn apply_mouse_pointer_left(acc: &mut WindowInputAccumulator, event: &WindowEvent) -> bool {
     match event {
         WindowEvent::PointerLeft {
             position,
@@ -369,7 +355,7 @@ fn apply_mouse_pointer_left(
             ..
         } => {
             if let Some(position) = position {
-                acc.set_cursor_from_physical(*position, scale_factor);
+                acc.set_cursor(*position);
             }
             // Native drag capture can outlive the pointer crossing the edge.
             acc.pointer_inside = false;
@@ -416,7 +402,6 @@ fn apply_drag_dropped_paths(
 /// Updates per-button held flags for a [`WindowEvent::PointerButton`].
 fn apply_mouse_button(
     acc: &mut WindowInputAccumulator,
-    scale_factor: f64,
     event: &WindowEvent,
     state: ElementState,
     button: MouseButton,
@@ -426,7 +411,7 @@ fn apply_mouse_button(
         INFO.call_once(|| logger::info!("Pointer press received before keyboard focus"));
     }
     if let WindowEvent::PointerButton { position, .. } = event {
-        acc.set_cursor_from_physical(*position, scale_factor);
+        acc.set_cursor(*position);
         acc.mouse_active = true;
     }
     let Some(transition) = mouse_button_transition(state, button) else {
@@ -561,7 +546,7 @@ mod tests {
             *primary = !matches!(&source, ButtonSource::Touch { finger_id, .. } if *finger_id == FingerId::from_raw(2));
             *button = source;
         }
-        super::apply_pointer(acc, 2.0, &event, true);
+        super::apply_pointer(acc, &event, true);
     }
 
     #[test]
@@ -586,11 +571,11 @@ mod tests {
             finger_id,
             force: Some(Force::Normalized(0.25)),
         });
-        super::apply_pointer(&mut acc, 2., &motion, true);
+        super::apply_pointer(&mut acc, &motion, true);
         let moved = acc.take_input_state();
         let t = &moved.touches[0];
         assert_eq!(t.touch_id, id);
-        assert_eq!(t.position, Vec2::new(10., 5.));
+        assert_eq!(t.position, Vec2::new(20., 10.));
         assert_eq!(t.pressure, 0.25);
         assert!(t.is_pressing);
         round_trip_touch(t.clone());
@@ -600,7 +585,7 @@ mod tests {
             position: None,
             kind: PointerKind::Touch(finger_id),
         };
-        super::apply_pointer(&mut acc, 2., &cancel, true);
+        super::apply_pointer(&mut acc, &cancel, true);
         let unsent = UnsentInput::capture(&acc.take_input_state());
         native_button(&mut acc, Pressed, touch(1));
         native_button(&mut acc, Released, touch(2));
@@ -617,7 +602,7 @@ mod tests {
         assert!(retry[2].is_pressing);
         assert_ne!(retry[2].touch_id, id);
         acc.set_window_focused(false);
-        super::apply_pointer(&mut acc, 2., &motion, true);
+        super::apply_pointer(&mut acc, &motion, true);
         let lost = acc.take_input_state().touches;
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].touch_id, retry[2].touch_id);
@@ -637,10 +622,10 @@ mod tests {
             finger_id: FingerId::from_raw(1),
             force: None,
         });
-        assert!(acc.coalesce_x11(&mouse, 1.));
-        assert!(!acc.coalesce_x11(&touch, 1.));
+        assert!(acc.coalesce_x11(&mouse));
+        assert!(!acc.coalesce_x11(&touch));
         assert!(!acc.take_input_state().mouse.unwrap().is_active);
-        assert!(acc.coalesce_x11(&mouse, 1.));
+        assert!(acc.coalesce_x11(&mouse));
         assert!(acc.take_input_state().mouse.unwrap().is_active);
         assert_eq!(acc.window_position, Vec2::new(20., 10.));
     }
@@ -700,10 +685,10 @@ mod tests {
             kind,
             data: Default::default(),
         });
-        super::apply_pointer(&mut acc, 2., &hover, true);
+        super::apply_pointer(&mut acc, &hover, true);
         let mouse = acc.take_input_state().mouse.unwrap();
         assert!(mouse.is_active && !mouse.left_button_state);
-        assert_eq!(mouse.window_position, Vec2::new(10., 5.));
+        assert_eq!(mouse.window_position, Vec2::new(20., 10.));
         let pen = || ButtonSource::TabletTool {
             kind,
             data: Default::default(),
@@ -724,7 +709,7 @@ mod tests {
             position: None,
             kind: PointerKind::TabletTool(kind),
         };
-        super::apply_pointer(&mut acc, 2., &leave, true);
+        super::apply_pointer(&mut acc, &leave, true);
         assert!(!acc.left_pressed());
         native_button(&mut acc, Pressed, pen());
         acc.set_window_focused(false);
@@ -736,8 +721,8 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let event = pointer_moved(PointerSource::Mouse);
 
-        assert!(apply_mouse_pointer_move(&mut acc, 2.0, &event));
-        assert_eq!(acc.window_position, Vec2::new(10.0, 5.0));
+        assert!(apply_mouse_pointer_move(&mut acc, &event));
+        assert_eq!(acc.window_position, Vec2::new(20.0, 10.0));
         assert!(acc.mouse_active);
     }
 
@@ -757,7 +742,7 @@ mod tests {
             acc.window_position = Vec2::new(3.0, 4.0);
             let event = pointer_moved(source);
 
-            assert!(!apply_mouse_pointer_move(&mut acc, 2.0, &event));
+            assert!(!apply_mouse_pointer_move(&mut acc, &event));
             assert_eq!(acc.window_position, Vec2::new(3.0, 4.0));
             assert!(!acc.mouse_active);
         }
@@ -768,8 +753,8 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let event = pointer_entered();
 
-        assert!(apply_mouse_pointer_enter(&mut acc, 2.0, &event));
-        assert_eq!(acc.window_position, Vec2::new(12.0, 6.0));
+        assert!(apply_mouse_pointer_enter(&mut acc, &event));
+        assert_eq!(acc.window_position, Vec2::new(24.0, 12.0));
         assert!(acc.mouse_active);
     }
 
@@ -778,15 +763,9 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let event = pointer_button(ElementState::Pressed, MouseButton::Left);
 
-        apply_mouse_button(
-            &mut acc,
-            2.0,
-            &event,
-            ElementState::Pressed,
-            MouseButton::Left,
-        );
+        apply_mouse_button(&mut acc, &event, ElementState::Pressed, MouseButton::Left);
 
-        assert_eq!(acc.window_position, Vec2::new(14.0, 7.0));
+        assert_eq!(acc.window_position, Vec2::new(28.0, 14.0));
         assert!(acc.mouse_active);
         assert!(acc.left_held);
     }
@@ -796,7 +775,7 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let button = MouseButton::Left;
         let press = ElementState::Pressed;
-        apply_mouse_button(&mut acc, 1., &pointer_button(press, button), press, button);
+        apply_mouse_button(&mut acc, &pointer_button(press, button), press, button);
         super::apply_mouse_wheel(&mut acc, &super::MouseScrollDelta::LineDelta(0., 1.), 2.);
         let mouse = acc.take_input_state().mouse.unwrap();
         assert!(mouse.is_active && mouse.left_button_state);
@@ -808,13 +787,7 @@ mod tests {
         let mouse = acc.take_input_state().mouse.unwrap();
         assert!(mouse.is_active && !mouse.left_button_state);
         let release = ElementState::Released;
-        apply_mouse_button(
-            &mut acc,
-            1.,
-            &pointer_button(release, button),
-            release,
-            button,
-        );
+        apply_mouse_button(&mut acc, &pointer_button(release, button), release, button);
         let mouse = acc.take_input_state().mouse.unwrap();
         assert!(!mouse.is_active && !mouse.left_button_state);
     }
@@ -827,7 +800,7 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let button = MouseButton::Right;
         for state in [ElementState::Pressed, ElementState::Released] {
-            apply_mouse_button(&mut acc, 1., &pointer_button(state, button), state, button);
+            apply_mouse_button(&mut acc, &pointer_button(state, button), state, button);
         }
         for held_key in [
             HeldKeyTransition::Press(Key::Delete),
@@ -861,14 +834,13 @@ mod tests {
             acc.cursor_captured = captured;
             acc.left_held = true;
             acc.mouse_delta = Vec2::ONE;
-            apply_mouse_pointer_left(&mut acc, 1., &pointer_left(None));
+            apply_mouse_pointer_left(&mut acc, &pointer_left(None));
             assert!(acc.left_held);
             assert_eq!(acc.mouse_delta, Vec2::ONE);
-            apply_mouse_pointer_move(&mut acc, 1., &pointer_moved(PointerSource::Mouse));
+            apply_mouse_pointer_move(&mut acc, &pointer_moved(PointerSource::Mouse));
             assert!(acc.left_held);
             apply_mouse_button(
                 &mut acc,
-                1.,
                 &pointer_button(ElementState::Released, MouseButton::Left),
                 ElementState::Released,
                 MouseButton::Left,
@@ -884,8 +856,8 @@ mod tests {
         acc.window_position = Vec2::new(1.0, 2.0);
         let event = pointer_left(Some(PhysicalPosition::new(30.0, 16.0)));
 
-        assert!(apply_mouse_pointer_left(&mut acc, 2.0, &event));
-        assert_eq!(acc.window_position, Vec2::new(15.0, 8.0));
+        assert!(apply_mouse_pointer_left(&mut acc, &event));
+        assert_eq!(acc.window_position, Vec2::new(30.0, 16.0));
         assert!(!acc.mouse_active);
     }
 
@@ -973,7 +945,7 @@ mod tests {
         let mut acc = WindowInputAccumulator::default();
         let paths = vec![PathBuf::from("first.txt"), PathBuf::from("second.txt")];
 
-        acc.set_cursor_from_physical(PhysicalPosition::new(40., 60.), 2.);
+        acc.set_cursor(PhysicalPosition::new(40., 60.));
         apply_drag_dropped_paths(&mut acc, &paths, IVec2::new(21, 43));
 
         let input = acc.take_input_state();
@@ -991,7 +963,7 @@ mod tests {
         assert_eq!(drag.drop_point, IVec2::new(21, 43));
         assert_eq!(
             input.mouse.expect("mouse state").window_position,
-            Vec2::new(20., 30.)
+            Vec2::new(40., 60.)
         );
     }
 }

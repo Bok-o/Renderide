@@ -1,6 +1,5 @@
 //! Typed frame phase helpers for [`super::AppDriver::drive_frame_phases`].
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use winit::event_loop::ActiveEventLoop;
@@ -143,15 +142,7 @@ impl AppDriver {
         event_loop: &dyn ActiveEventLoop,
         state: XrFrameBeginState,
     ) -> FrameTickOutcome {
-        let Some(window) = self
-            .target
-            .as_ref()
-            .map(|target| Arc::clone(target.window()))
-        else {
-            self.consume_unrendered_one_credit_submit(state.one_credit_begin_sent);
-            return FrameTickOutcome::MissingTarget;
-        };
-        let Some(render_outcome) = self.render_views(&window, state.xr_tick.as_ref()) else {
+        let Some(render_outcome) = self.render_views(state.xr_tick.as_ref()) else {
             self.consume_unrendered_one_credit_submit(state.one_credit_begin_sent);
             return FrameTickOutcome::MissingTarget;
         };
