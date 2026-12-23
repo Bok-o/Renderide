@@ -12,6 +12,7 @@ use crate::xr::{
 
 use super::types::{XrOwnedHmdTargets, XrSessionBundle};
 
+static COLOR_SWAPCHAIN_FAILURE_LOG: LogThrottle = LogThrottle::new();
 static DEPTH_SWAPCHAIN_FAILURE_LOG: LogThrottle = LogThrottle::new();
 static SWAPCHAIN_DRAIN_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
@@ -79,7 +80,9 @@ pub(super) fn ensure_stereo_swapchain(gpu: &GpuContext, bundle: &mut XrSessionBu
             if let XrSwapchainError::OpenXr(error) = &e {
                 bundle.handles.xr_session.observe_runtime_error(*error);
             }
-            logger::debug!("OpenXR swapchain not created: {e}");
+            if let Some(occurrence) = COLOR_SWAPCHAIN_FAILURE_LOG.should_log(4, 128) {
+                logger::warn!("OpenXR swapchain not created: {e} occurrence={occurrence}");
+            }
             false
         }
     }
