@@ -63,6 +63,22 @@ impl ChildLifetimeGroup {
         })
     }
 
+    /// Ends `pid` with this group although the launcher did not start it.
+    ///
+    /// The Host starts its helpers itself and names them with `KILLONSHUTDOWN`.
+    pub(crate) fn adopt(&self, pid: u32) -> io::Result<()> {
+        if pid <= 1 || pid == std::process::id() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        self.0.adopt(pid)
+    }
+
+    /// Forgets a registered child after it was reaped, because its PID can be reused.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn release(&self, pid: u32) {
+        self.0.release(pid);
+    }
+
     /// Sends `SIGINT`, then `SIGTERM`, then `SIGKILL` after grace periods, to every PID registered via [`Self::register_spawned`].
     ///
     /// `SIGINT` is sent first so children can run the same path as interactive Ctrl+C (e.g. flush
@@ -109,6 +125,26 @@ mod tests {
         .expect_err("registration should fail");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(terminated, Some(42));
+    }
+
+    #[test]
+    fn adopting_the_launcher_or_init_is_refused() {
+        let g = ChildLifetimeGroup::new().expect("group");
+        for pid in [0, 1, std::process::id()] {
+            assert!(g.adopt(pid).is_err(), "{pid}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adopted_process_ends_with_the_group() {
+        use std::os::unix::process::ExitStatusExt;
+        let g = ChildLifetimeGroup::new().expect("group");
+        let mut helper = Command::new("sleep").arg("60").spawn().expect("spawn");
+        g.adopt(helper.id()).expect("adopt");
+        assert!(helper.try_wait().expect("poll").is_none());
+        drop(g);
+        assert_eq!(helper.wait().expect("wait").signal(), Some(libc::SIGKILL));
     }
 
     #[cfg(unix)]

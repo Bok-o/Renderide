@@ -47,6 +47,10 @@ struct QueueLoopStats {
     set_text: u64,
     /// Number of renderer launch commands handled.
     start_renderer: u64,
+    /// Number of commands about helper processes handled.
+    helper_process: u64,
+    /// Number of unknown messages ignored.
+    unknown: u64,
 }
 
 impl QueueLoopStats {
@@ -61,6 +65,10 @@ impl QueueLoopStats {
             HostCommand::StartRenderer(_) => {
                 self.start_renderer = self.start_renderer.saturating_add(1);
             }
+            HostCommand::StartProcess | HostCommand::KillOnShutdown(_) => {
+                self.helper_process = self.helper_process.saturating_add(1);
+            }
+            HostCommand::Unknown(_) => self.unknown = self.unknown.saturating_add(1),
         }
     }
 }
@@ -180,7 +188,7 @@ fn process_messages(
         break;
     }
     logger::info!(
-        "Queue loop summary: reason={} elapsed_s={:.3} iterations={} messages={} invalid_utf8={} heartbeats={} shutdowns={} get_text={} set_text={} start_renderer={}",
+        "Queue loop summary: reason={} elapsed_s={:.3} iterations={} messages={} invalid_utf8={} heartbeats={} shutdowns={} get_text={} set_text={} start_renderer={} helper_process={} unknown={}",
         stop_reason,
         start.elapsed().as_secs_f64(),
         loop_iter,
@@ -191,6 +199,8 @@ fn process_messages(
         stats.get_text,
         stats.set_text,
         stats.start_renderer,
+        stats.helper_process,
+        stats.unknown,
     );
     result
 }

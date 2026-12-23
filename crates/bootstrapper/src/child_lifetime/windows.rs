@@ -72,6 +72,11 @@ impl PlatformGroup {
     /// No extra Win32 flags on the [`Command`] beyond job assignment after spawn.
     pub fn prepare_command(&self, _cmd: &mut Command) {}
 
+    /// The Host is in the job, and so is every process it starts.
+    pub fn adopt(&self, _pid: u32) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Assigns the child process to this job object.
     pub fn register_spawned(&self, child: &Child) -> io::Result<()> {
         let raw = child.as_raw_handle();

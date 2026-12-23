@@ -35,6 +35,29 @@ pub(super) fn handle_shutdown() -> LoopAction {
     LoopAction::Break
 }
 
+/// Answers a `STARTPROCESS` request, which the Host otherwise waits for without a time limit.
+///
+/// The Host only asks for this to run a Windows program through Proton, and there is no Proton
+/// around this launcher. A PID of 0 is the stock launcher's answer for a failed start.
+fn handle_start_process(outgoing: &mut Publisher) -> LoopAction {
+    logger::warn!(
+        "The Host asked for a helper program to run through Proton, which this launcher cannot do. Turn off \"Use Proton for MediaMTX\" in Resonite's debug settings."
+    );
+    if !outgoing.try_enqueue(b"PROCESS_STARTED:0") {
+        logger::warn!("Could not answer the Host: bootstrapper_out is full");
+    }
+    LoopAction::Continue
+}
+
+/// Takes over a process the Host started, so it ends with the session.
+fn handle_kill_on_shutdown(pid: u32, lifetime: &ChildLifetimeGroup) -> LoopAction {
+    match lifetime.adopt(pid) {
+        Ok(()) => logger::info!("Helper process {pid} ends with this session"),
+        Err(e) => logger::warn!("Cannot end helper process {pid} with this session: {e}"),
+    }
+    LoopAction::Continue
+}
+
 /// Dispatches one parsed [`HostCommand`].
 pub(crate) fn dispatch_command(
     cmd: HostCommand,
@@ -47,15 +70,14 @@ pub(crate) fn dispatch_command(
 ) -> Result<LoopAction, BootstrapError> {
     #[cfg(target_os = "linux")]
     {
-        if matches!(
+        // The Host reads answers in order, so earlier clipboard answers go out first.
+        let answers_after_clipboard = matches!(
             cmd,
-            HostCommand::GetText | HostCommand::SetText(_) | HostCommand::StartRenderer(_)
-        ) {
-            native::wait_for_space(
-                outgoing,
-                cancel,
-                matches!(cmd, HostCommand::StartRenderer(_)),
-            );
+            HostCommand::StartRenderer(_) | HostCommand::StartProcess
+        );
+        if answers_after_clipboard || matches!(cmd, HostCommand::GetText | HostCommand::SetText(_))
+        {
+            native::wait_for_space(outgoing, cancel, answers_after_clipboard);
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Ok(LoopAction::Break);
             }
@@ -81,6 +103,12 @@ pub(crate) fn dispatch_command(
             renderer_child,
             cancel,
         ),
+        HostCommand::StartProcess => Ok(handle_start_process(outgoing)),
+        HostCommand::KillOnShutdown(pid) => Ok(handle_kill_on_shutdown(pid, lifetime)),
+        HostCommand::Unknown(_) => {
+            logger::warn!("Ignored a message this launcher does not know");
+            Ok(LoopAction::Continue)
+        }
     }
 }
 

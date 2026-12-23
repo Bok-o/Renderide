@@ -36,6 +36,23 @@ impl PlatformGroup {
         Ok(())
     }
 
+    /// Tracks a process the Host started, so [`Self::shutdown`] ends it too.
+    pub fn adopt(&self, pid: u32) -> io::Result<()> {
+        self.tracked_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
+        Ok(())
+    }
+
+    /// Stops tracking a child that was reaped.
+    pub fn release(&self, pid: u32) {
+        self.tracked_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&tracked| tracked != pid);
+    }
+
     /// Sends `SIGINT`, then `SIGTERM`, then `SIGKILL` after grace periods, to every registered PID.
     ///
     /// Idempotent: clears the tracking list on first run.

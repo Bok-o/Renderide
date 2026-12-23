@@ -29,24 +29,46 @@ mod tests {
 
     #[test]
     fn parse_host_command_renderer_args() {
-        let cmd = parse_host_command("-QueueName q -QueueCapacity 4096");
-        assert!(matches!(
-            cmd,
-            HostCommand::StartRenderer(ref args)
-                if args
-                    == &vec!["-QueueName", "q", "-QueueCapacity", "4096"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect::<Vec<_>>()
-        ));
+        let expected = HostCommand::StartRenderer(
+            ["-QueueName", "q", "-QueueCapacity", "4096"]
+                .map(String::from)
+                .to_vec(),
+        );
+        for message in [
+            "STARTRENDERER /games/Steam Library/Renderer/Renderite.Renderer.exe ARGS=-QueueName q -QueueCapacity 4096",
+            "-QueueName q -QueueCapacity 4096",
+        ] {
+            assert_eq!(parse_host_command(message), expected, "{message}");
+        }
+    }
+
+    /// The Host sends the first one when it starts its video streaming server.
+    #[test]
+    fn helper_process_messages_never_start_a_renderer() {
+        assert_eq!(
+            parse_host_command("KILLONSHUTDOWN4321"),
+            HostCommand::KillOnShutdown(4321)
+        );
+        assert_eq!(
+            parse_host_command(r#"STARTPROCESS{"fileName":"/games/mediamtx.exe"}"#),
+            HostCommand::StartProcess
+        );
     }
 
     #[test]
-    fn parse_host_command_empty_message_is_start_renderer_empty() {
-        assert!(matches!(
-            parse_host_command(""),
-            HostCommand::StartRenderer(ref args) if args.is_empty()
-        ));
+    fn unknown_messages_never_start_a_renderer() {
+        for (message, keyword) in [
+            ("", ""),
+            ("   \t  ", ""),
+            ("CUSTOM opaque tail", "CUSTOM"),
+            ("KILLONSHUTDOWNsoon", "KILLONSHUTDOWN"),
+        ] {
+            assert_eq!(
+                parse_host_command(message),
+                HostCommand::Unknown(keyword.into()),
+                "{message:?}"
+            );
+        }
     }
 
     #[test]
@@ -63,24 +85,6 @@ mod tests {
         assert!(matches!(
             cmd,
             HostCommand::SetText(ref s) if s == "こんにちは"
-        ));
-    }
-
-    #[test]
-    fn parse_host_command_whitespace_only_yields_empty_start_renderer() {
-        assert!(matches!(
-            parse_host_command("   \t  "),
-            HostCommand::StartRenderer(ref args) if args.is_empty()
-        ));
-    }
-
-    #[test]
-    fn parse_host_command_unknown_token_becomes_start_renderer_argv() {
-        let cmd = parse_host_command("CUSTOM opaque tail");
-        assert!(matches!(
-            cmd,
-            HostCommand::StartRenderer(ref args)
-                if args == &vec!["CUSTOM".to_string(), "opaque".to_string(), "tail".to_string()]
         ));
     }
 
