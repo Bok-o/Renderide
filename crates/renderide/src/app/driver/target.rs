@@ -1,6 +1,7 @@
 //! Window, GPU, and OpenXR target creation for the winit driver.
 
 mod dispatch;
+mod window_memory;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::runtime::RendererRuntime;
 use crate::shared::{HeadOutputDevice, RendererInitData};
 use crate::xr::XrSessionBundle;
 
+use self::window_memory::{WindowMemory, WindowShape};
 use super::super::bootstrap::GpuStartupConfig;
 use super::super::exit::ExitReason;
 use super::shutdown::GracefulShutdown;
@@ -39,6 +41,7 @@ pub(super) struct RenderTarget {
     barrier: Option<dispatch::Barrier>,
     pending_fullscreen: Option<FullscreenRequest>,
     pending_size: Option<PhysicalSize<u32>>,
+    memory: WindowMemory,
     monitor_refresh: MonitorRefresh,
     gpu: GpuContext,
     output_device: HeadOutputDevice,
@@ -281,6 +284,7 @@ impl RenderTarget {
             barrier: dispatch::Barrier::for_backend(wayland),
             pending_fullscreen: None,
             pending_size: None,
+            memory: WindowMemory::default(),
             monitor_refresh: MonitorRefresh::default(),
             gpu,
             output_device,
@@ -376,17 +380,24 @@ impl RenderTarget {
             return;
         }
         self.pending_size = None;
+        let max = self.gpu.limits().max_texture_dimension_2d();
+        let size = PhysicalSize::new(
+            cfg.resolution.x.max(0).cast_unsigned().min(max),
+            cfg.resolution.y.max(0).cast_unsigned().min(max),
+        );
+        let request = WindowShape {
+            size,
+            fullscreen: cfg.fullscreen,
+        };
+        if !self.memory.request(request, Instant::now()) {
+            return;
+        }
         if self.desired_fullscreen() != cfg.fullscreen {
             self.set_borderless_fullscreen(cfg.fullscreen);
         }
-        if cfg.fullscreen || cfg.resolution.min_element() <= 0 {
+        if cfg.fullscreen || size.width == 0 || size.height == 0 {
             return;
         }
-        let max = self.gpu.limits().max_texture_dimension_2d();
-        let size = PhysicalSize::new(
-            (cfg.resolution.x as u32).min(max),
-            (cfg.resolution.y as u32).min(max),
-        );
         if self.wayland {
             self.pending_size = Some(size);
             self.retry_windowed_size();
@@ -400,12 +411,31 @@ impl RenderTarget {
             }
             return;
         }
-        if self.window.surface_size() != size
-            && let Some(actual) = self.window.request_surface_size(size.into())
-        {
+        if self.window.surface_size() == size {
+            return;
+        }
+        if cfg!(target_os = "linux") && self.window.is_maximized() {
+            // X11 window managers don't resize a maximized window.
+            self.window.set_maximized(false);
+        }
+        if let Some(actual) = self.window.request_surface_size(size.into()) {
             self.gpu
                 .request_surface_resize(Some((actual.width, actual.height)));
         }
+    }
+
+    /// Whether the user has changed the window to `size` and the host should remember that now.
+    pub(super) fn should_remember_window(&mut self, size: PhysicalSize<u32>, now: Instant) -> bool {
+        // The host's window size is not applied in VR, so it must not be replaced there either.
+        if head_output_device_wants_openxr(self.output_device) || self.pending_fullscreen.is_some()
+        {
+            return false;
+        }
+        let shape = WindowShape {
+            size,
+            fullscreen: self.is_fullscreen(),
+        };
+        self.memory.observe(shape, now)
     }
 
     /// Reconcile on resize, with a fallback for ignored or coalesced requests.

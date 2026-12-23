@@ -60,7 +60,7 @@ impl WindowInputAccumulator {
                 self.window_resolution.0 as i32,
                 self.window_resolution.1 as i32,
             ),
-            resolution_settings_applied: false,
+            resolution_settings_applied: std::mem::take(&mut self.resolution_applied),
             drag_and_drop_event,
         };
         let keyboard = Some(KeyboardState {
@@ -98,6 +98,7 @@ impl WindowInputAccumulator {
         if let Some(drop) = unsent.drag_and_drop_event {
             self.pending_drops.push_front(drop);
         }
+        self.resolution_applied |= unsent.resolution_applied;
     }
 }
 
@@ -109,6 +110,7 @@ pub struct UnsentInput {
     scroll_delta: Vec2,
     type_delta: Option<String>,
     drag_and_drop_event: Option<DragAndDropEvent>,
+    resolution_applied: bool,
 }
 
 impl UnsentInput {
@@ -129,6 +131,10 @@ impl UnsentInput {
                 .window
                 .as_ref()
                 .and_then(|w| w.drag_and_drop_event.clone()),
+            resolution_applied: input
+                .window
+                .as_ref()
+                .is_some_and(|w| w.resolution_settings_applied),
         }
     }
 

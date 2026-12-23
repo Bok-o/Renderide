@@ -78,9 +78,13 @@ impl AppDriver {
             self.poll_graceful_shutdown(event_loop);
             return;
         }
-        if let Some(target) = self.target.as_ref() {
+        if let Some(target) = self.target.as_mut() {
             self.input.set_fullscreen(target.is_fullscreen());
             self.input.sync_window_resolution(target.window().as_ref());
+            let size = self.input.window_resolution.into();
+            if target.should_remember_window(size, std::time::Instant::now()) {
+                self.input.confirm_resolution();
+            }
         }
         self.tick_frame(event_loop);
     }

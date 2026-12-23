@@ -80,6 +80,7 @@ pub struct WindowInputAccumulator {
         std::collections::HashMap<winit::data_transfer::DataTransferId, super::winit::FileDrag>,
     keyboard_modifiers: ModifiersState,
     fullscreen: bool,
+    resolution_applied: bool,
 }
 
 impl Default for WindowInputAccumulator {
@@ -117,6 +118,7 @@ impl Default for WindowInputAccumulator {
             drags: Default::default(),
             keyboard_modifiers: ModifiersState::empty(),
             fullscreen: false,
+            resolution_applied: false,
         }
     }
 }
@@ -169,6 +171,11 @@ impl WindowInputAccumulator {
     /// Records whether the renderer window is currently fullscreen.
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
+    }
+
+    /// Confirms the host's last window request, so that it remembers the current window instead.
+    pub fn confirm_resolution(&mut self) {
+        self.resolution_applied = true;
     }
 
     /// Records whether winit reports keyboard focus for the renderer window.
@@ -315,7 +322,7 @@ impl WindowInputAccumulator {
 #[cfg(test)]
 mod tests {
     use super::WindowInputAccumulator;
-    use crate::shared::Key;
+    use crate::shared::{InputState, Key};
     use glam::{IVec2, Vec2};
     use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::keyboard::ModifiersState;
@@ -416,6 +423,22 @@ mod tests {
         let s = w.take_input_state();
 
         assert!(s.window.expect("window").is_fullscreen);
+    }
+
+    #[test]
+    fn resolution_is_confirmed_once_even_if_a_snapshot_is_not_sent() {
+        let mut w = WindowInputAccumulator::default();
+        let confirmed = |input: &InputState| {
+            let window = input.window.as_ref().unwrap();
+            window.resolution_settings_applied
+        };
+        assert!(!confirmed(&w.take_input_state()));
+        w.confirm_resolution();
+        let not_sent = w.take_input_state();
+        assert!(confirmed(&not_sent));
+        w.requeue_unsent(super::UnsentInput::capture(&not_sent));
+        assert!(confirmed(&w.take_input_state()));
+        assert!(!confirmed(&w.take_input_state()));
     }
 
     #[test]
