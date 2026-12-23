@@ -312,6 +312,40 @@ fn shipped_valve_index_squeeze_uses_force_sensor() {
     }
 }
 
+/// A runtime rejects the whole profile for a single path it does not define, and with it every
+/// controller that only has this fallback.
+#[test]
+fn shipped_generic_controller_only_uses_paths_of_its_extension() {
+    let manifest = shipped_manifest();
+    let generic = manifest
+        .profiles
+        .iter()
+        .find(|profile| profile.profile == "/interaction_profiles/khr/generic_controller")
+        .expect("generic profile");
+    for binding in &generic.bindings {
+        let component = binding
+            .path
+            .strip_prefix("/user/hand/left/")
+            .or_else(|| binding.path.strip_prefix("/user/hand/right/"))
+            .expect("hand path");
+        assert!(
+            [
+                "input/primary/click",
+                "input/secondary/click",
+                "input/thumbstick",
+                "input/thumbstick/click",
+                "input/squeeze/value",
+                "input/trigger/value",
+                "input/grip/pose",
+                "output/haptic",
+            ]
+            .contains(&component),
+            "{} is not part of XR_KHR_generic_controller",
+            binding.path
+        );
+    }
+}
+
 #[test]
 fn shipped_vive_tracker_profile_is_body_pose_only() {
     let manifest = shipped_manifest();

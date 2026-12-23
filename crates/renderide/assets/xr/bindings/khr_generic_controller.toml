@@ -37,13 +37,20 @@ path = "/user/hand/right/input/thumbstick/click"
 
 [[binding]]
 action = "left_primary"
-path = "/user/hand/left/input/select/click"
+path = "/user/hand/left/input/primary/click"
 [[binding]]
 action = "right_primary"
-path = "/user/hand/right/input/select/click"
+path = "/user/hand/right/input/primary/click"
 [[binding]]
 action = "left_secondary"
-path = "/user/hand/left/input/menu/click"
+path = "/user/hand/left/input/secondary/click"
 [[binding]]
 action = "right_secondary"
-path = "/user/hand/right/input/menu/click"
+path = "/user/hand/right/input/secondary/click"
+
+[[binding]]
+action = "left_haptic"
+path = "/user/hand/left/output/haptic"
+[[binding]]
+action = "right_haptic"
+path = "/user/hand/right/output/haptic"
