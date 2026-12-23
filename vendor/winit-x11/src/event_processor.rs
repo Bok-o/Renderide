@@ -42,6 +42,7 @@ use crate::event_loop::{
     ScrollOrientation, mkdid, mkwid,
 };
 use crate::ime::{ImeEvent, ImeEventReceiver, ImeReceiver, ImeRequest};
+use crate::raw_motion::{RawMotion, RawMotionFilter};
 use crate::util;
 use crate::util::cookie::GenericEventCookie;
 use crate::window::UnownedWindow;
@@ -81,6 +82,7 @@ pub struct EventProcessor {
     pub xfiltered_modifiers: VecDeque<u8>,
     pub xmodmap: util::ModifierKeymap,
     pub is_composing: bool,
+    pub raw_motion_filter: RawMotionFilter,
 }
 
 impl EventProcessor {
@@ -1664,7 +1666,17 @@ impl EventProcessor {
         }
     }
 
-    fn xinput2_raw_mouse_motion(&self, xev: &XIRawEvent, app: &mut dyn ApplicationHandler) {
+    /// Whether this client confines the pointer to one of its windows.
+    fn is_cursor_grabbed(&self) -> bool {
+        self.target
+            .windows
+            .borrow()
+            .values()
+            .filter_map(|window| window.upgrade())
+            .any(|window| window.is_cursor_grabbed())
+    }
+
+    fn xinput2_raw_mouse_motion(&mut self, xev: &XIRawEvent, app: &mut dyn ApplicationHandler) {
         // Set the timestamp.
         self.target.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
@@ -1702,11 +1714,25 @@ impl EventProcessor {
             return;
         };
 
-        if let Some(mouse_delta) = mouse_delta.consume() {
+        let mouse_delta = mouse_delta.consume();
+        let scroll_delta = scroll_delta.consume();
+        let scroll = scroll_delta.unwrap_or_default();
+        let raw_motion = RawMotion {
+            time: xev.time as u64,
+            source: xev.sourceid,
+            motion: mouse_delta.unwrap_or_default(),
+            scroll: (scroll.0.into(), scroll.1.into()),
+        };
+        let grabbed = self.is_cursor_grabbed();
+        if !self.raw_motion_filter.accept(raw_motion, grabbed) {
+            return;
+        }
+
+        if let Some(mouse_delta) = mouse_delta {
             app.device_event(&self.target, did, DeviceEvent::PointerMotion { delta: mouse_delta });
         }
 
-        if let Some(scroll_delta) = scroll_delta.consume() {
+        if let Some(scroll_delta) = scroll_delta {
             let event = DeviceEvent::MouseWheel {
                 delta: MouseScrollDelta::LineDelta(scroll_delta.0, scroll_delta.1),
             };

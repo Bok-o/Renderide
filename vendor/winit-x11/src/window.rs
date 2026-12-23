@@ -1943,6 +1943,10 @@ impl UnownedWindow {
         result
     }
 
+    pub(crate) fn is_cursor_grabbed(&self) -> bool {
+        *self.cursor_grabbed_mode.lock().unwrap() != CursorGrabMode::None
+    }
+
     #[inline]
     pub fn set_cursor_visible(&self, visible: bool) {
         #[allow(clippy::mutex_atomic)]

@@ -5928,8 +5928,6 @@ dependencies = [
 [[package]]
 name = "winit-x11"
 version = "0.31.0-beta.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c013e4f7f2bea71dac0a2267f0540135fd14311dded46c42d72b14a7d784049"
 dependencies = [
  "bitflags 2.13.0",
  "bytemuck",

@@ -418,6 +418,7 @@ impl EventLoop {
             active_window: None,
             modifiers: Default::default(),
             is_composing: false,
+            raw_motion_filter: Default::default(),
         };
 
         // Register for device hotplug events

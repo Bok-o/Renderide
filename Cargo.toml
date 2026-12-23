@@ -264,3 +264,5 @@ unused_result_ok = "warn"
 [patch.crates-io]
 # Bound Wayland clipboard reads at the pipe until winit exposes cancellation.
 winit-wayland = { path = "vendor/winit-wayland" }
+# Count raw mouse motion once while the cursor is confined on X11.
+winit-x11 = { path = "vendor/winit-x11" }

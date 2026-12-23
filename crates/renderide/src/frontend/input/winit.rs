@@ -500,6 +500,10 @@ pub fn apply_device_event(acc: &mut WindowInputAccumulator, event: &DeviceEvent)
 }
 
 #[cfg(test)]
+#[path = "../../../../../vendor/winit-x11/src/raw_motion.rs"]
+mod raw_motion;
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -891,6 +895,27 @@ mod tests {
                 .type_delta
                 .is_none()
         );
+    }
+
+    #[test]
+    fn confined_x11_motion_counts_once() {
+        use super::raw_motion::{RawMotion, RawMotionFilter};
+        let motion = |time, x| RawMotion {
+            time,
+            source: 4,
+            motion: (x, 0.),
+            scroll: (0., 0.),
+        };
+        let mut filter = RawMotionFilter::default();
+        // The server repeats every event while the cursor is confined.
+        for (time, x) in [(1, 7.), (2, 7.), (2, 7.), (3, -1.)] {
+            assert!(filter.accept(motion(time, x), true));
+            assert!(!filter.accept(motion(time, x), true));
+        }
+        // Otherwise equal motion within the same millisecond is real.
+        for _ in 0..2 {
+            assert!(filter.accept(motion(4, 1.), false));
+        }
     }
 
     #[test]
