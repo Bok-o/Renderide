@@ -712,25 +712,37 @@ fn create_main_window(
     let attrs = attrs.with_platform_attributes(Box::new(
         WindowAttributesWindows::default().with_use_system_scroll_speed(false),
     ));
-
     #[cfg(target_os = "linux")]
-    let attrs = {
-        use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
-        if event_loop.is_wayland() {
-            const APP_ID: &str = "renderide";
-            static INFO: std::sync::Once = std::sync::Once::new();
-            INFO.call_once(|| logger::info!("Wayland app_id={APP_ID}"));
-            attrs.with_platform_attributes(Box::new(
-                WindowAttributesWayland::default().with_name(APP_ID, APP_ID),
-            ))
-        } else {
-            attrs
-        }
-    };
+    let attrs = linux_window_attributes(attrs, event_loop);
     event_loop
         .create_window(attrs)
         .map(Arc::from)
         .map_err(|error| TargetInitError::WindowCreate(error.to_string()))
+}
+
+/// Adds the name by which the desktop recognizes the window.
+#[cfg(target_os = "linux")]
+fn linux_window_attributes(
+    attrs: WindowAttributes,
+    event_loop: &dyn ActiveEventLoop,
+) -> WindowAttributes {
+    use winit::platform::wayland::{ActiveEventLoopExtWayland, WindowAttributesWayland};
+    use winit::platform::x11::WindowAttributesX11;
+
+    /// Name for window rules and icons. The file name of the renderer differs in every session.
+    const APP_ID: &str = "renderide";
+    let wayland = event_loop.is_wayland();
+    static INFO: std::sync::Once = std::sync::Once::new();
+    INFO.call_once(|| logger::info!("Window name={APP_ID} wayland={wayland}"));
+    if wayland {
+        attrs.with_platform_attributes(Box::new(
+            WindowAttributesWayland::default().with_name(APP_ID, APP_ID),
+        ))
+    } else {
+        attrs.with_platform_attributes(Box::new(
+            WindowAttributesX11::default().with_name(APP_ID, APP_ID),
+        ))
+    }
 }
 
 fn create_desktop_target(
