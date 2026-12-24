@@ -14,6 +14,7 @@ use crate::frontend::input::{
     UnsentInput, apply_output_state_to_window, apply_per_frame_cursor_lock_when_locked,
 };
 use crate::frontend::{HostWaitReason, LockstepPipelineAction};
+use crate::log_throttle::LogThrottle;
 use crate::present::present_clear_frame;
 use crate::render_graph::GraphExecuteError;
 use crate::xr::{HmdSubmitOutcome, OpenxrFrameTick};
@@ -27,6 +28,9 @@ const UNSEEN_FRAME_RENDER_MODE: u8 = u8::MAX;
 
 /// Last render mode logged by the app driver.
 static LAST_FRAME_RENDER_MODE: AtomicU8 = AtomicU8::new(UNSEEN_FRAME_RENDER_MODE);
+
+/// A lasting fault fails every frame.
+static FRAME_GRAPH_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameTickOutcome {
@@ -650,7 +654,9 @@ impl AppDriver {
                 target.gpu_mut().request_surface_resize(None);
             }
         } else {
-            logger::warn!("frame graph failed: {error:?}");
+            if let Some(occurrence) = FRAME_GRAPH_FAILURE_LOG.should_log(8, 1024) {
+                logger::warn!("frame graph failed (occurrence {occurrence}): {error:?}");
+            }
             if target.gpu().can_present() {
                 target.gpu_mut().request_surface_resize(None);
             }

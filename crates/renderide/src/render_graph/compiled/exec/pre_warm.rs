@@ -14,8 +14,12 @@ use crate::frame_upload_batch::{FrameUploadBatch, GraphUploadSink};
 use crate::gpu::OutputDepthMode;
 use crate::graph_inputs::PreRecordViewResourceLayout;
 use crate::hi_z_cpu::{hi_z_pyramid_dimensions, mip_levels_for_extent};
+use crate::log_throttle::LogThrottle;
 use crate::occlusion::gpu::HIZ_MAX_MIPS;
 use crate::render_graph::HistorySlotId;
+
+/// A lasting fault fails every frame.
+static PRE_WARM_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 impl CompiledRenderGraph {
     /// Prepares shared frame resources, per-view resource slots, mesh streams, and material
@@ -66,9 +70,11 @@ impl CompiledRenderGraph {
                 .frame_resources_mut()
                 .ensure_per_view_frame_resources(view_id, mv_ctx.device, layout)
             {
-                logger::warn!(
-                    "graph pre-warm: per-view frame resources unavailable for view {view_id:?} layout={layout:?}"
-                );
+                if PRE_WARM_FAILURE_LOG.should_log(8, 1024).is_some() {
+                    logger::warn!(
+                        "graph pre-warm: per-view frame resources unavailable for view {view_id:?} layout={layout:?}"
+                    );
+                }
                 return Err(GraphExecuteError::MissingPerViewResources {
                     view_id,
                     resource: "frame",
@@ -81,9 +87,11 @@ impl CompiledRenderGraph {
                 .frame_resources_mut()
                 .ensure_per_view_per_draw_resources(view_id, mv_ctx.device)
             {
-                logger::warn!(
-                    "graph pre-warm: per-draw resources unavailable for view {view_id:?}"
-                );
+                if PRE_WARM_FAILURE_LOG.should_log(8, 1024).is_some() {
+                    logger::warn!(
+                        "graph pre-warm: per-draw resources unavailable for view {view_id:?}"
+                    );
+                }
                 return Err(GraphExecuteError::MissingPerViewResources {
                     view_id,
                     resource: "per-draw",
@@ -100,9 +108,11 @@ impl CompiledRenderGraph {
                 .frame_resources_mut()
                 .ensure_per_view_frame_resources(view_id, mv_ctx.device, layout)
             {
-                logger::warn!(
-                    "graph pre-warm: per-view frame resources became stale for view {view_id:?} layout={layout:?}"
-                );
+                if PRE_WARM_FAILURE_LOG.should_log(8, 1024).is_some() {
+                    logger::warn!(
+                        "graph pre-warm: per-view frame resources became stale for view {view_id:?} layout={layout:?}"
+                    );
+                }
                 return Err(GraphExecuteError::MissingPerViewResources {
                     view_id,
                     resource: "frame",

@@ -5,12 +5,16 @@ use std::fmt::Write as _;
 use crate::crash_context;
 use crate::gpu::GpuContext;
 use crate::graph_inputs::GraphSceneView;
+use crate::log_throttle::LogThrottle;
 use crate::render_graph::{
     FrameGlobalView, FrameView, FrameViewTarget, GraphExecuteError, ViewFamilyGraphRequirements,
 };
 use crate::scene::SceneCoordinator;
 
 use super::RenderBackend;
+
+/// A lasting fault fails every frame.
+static GRAPH_FAILURE_LOG: LogThrottle = LogThrottle::new();
 
 impl RenderBackend {
     /// Drop cache references only. Queued submits retain their own resources.
@@ -107,8 +111,11 @@ impl RenderBackend {
             crash_context::set_last_graph_error(kind);
             let metrics = self.graph_state.transient_pool().metrics();
             let (surface_w, surface_h) = gpu.surface_extent_px();
+            let Some(occurrence) = GRAPH_FAILURE_LOG.should_log(8, 1024) else {
+                return res;
+            };
             logger::error!(
-                "render graph execution failed: error={error} kind={kind:?} views={} view_summary=[{}] surface_extent={}x{} graph_passes={} graph_topo_levels={} transient_retained_textures={} transient_retained_buffers={} texture_hits={} texture_misses={} buffer_hits={} buffer_misses={}\n{}",
+                "render graph execution failed (occurrence {occurrence}): error={error} kind={kind:?} views={} view_summary=[{}] surface_extent={}x{} graph_passes={} graph_topo_levels={} transient_retained_textures={} transient_retained_buffers={} texture_hits={} texture_misses={} buffer_hits={} buffer_misses={}\n{}",
                 views.len(),
                 summarize_frame_views(gpu, views.as_slice()),
                 surface_w,
