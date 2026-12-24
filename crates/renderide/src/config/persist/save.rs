@@ -46,7 +46,7 @@ pub(super) fn save_migrated_renderer_config(path: &Path, contents: &str) -> io::
     atomic_write_toml(path, contents)
 }
 
-fn serialized_settings_document(settings: &RendererSettings) -> io::Result<DocumentMut> {
+pub(super) fn serialized_settings_document(settings: &RendererSettings) -> io::Result<DocumentMut> {
     let contents = toml::to_string_pretty(settings).map_err(toml_serialize_error)?;
     contents.parse::<DocumentMut>().map_err(|e| {
         io::Error::new(

@@ -545,6 +545,37 @@ mod tests {
     }
 
     #[test]
+    fn leaves_the_config_of_another_program_alone() {
+        let _state_guard = RESOLVE_STATE_TEST_LOCK.lock();
+        let _env_guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");
+        // SAFETY: env mutation in test; serialized via CONFIG_ENV_TEST_LOCK.
+        unsafe {
+            std::env::remove_var(ENV_OVERRIDE);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cargo_home = dir.path().join("cargo");
+        fs::create_dir_all(cargo_home.join("bin")).expect("cargo dir");
+        let cargo_config = cargo_home.join(FILE_NAME_TOML);
+        let contents = "[build]\njobs = 4\n\n[display]\nbrightness = 2\n";
+        fs::write(&cargo_config, contents).expect("cargo config");
+
+        let user_config = dir.path().join("user-config").join(FILE_NAME_TOML);
+        let _iso = UserConfigOverride::new_with_legacy_binary_dir(
+            user_config.clone(),
+            cargo_home.join("bin"),
+        );
+        std::env::set_current_dir(dir.path()).expect("set cwd");
+
+        let load = crate::config::load_renderer_settings(crate::config::ConfigFilePolicy::Load);
+
+        assert_eq!(load.resolve.source, ConfigSource::Generated);
+        assert_eq!(fs::read_to_string(&cargo_config).expect("kept"), contents);
+        let created = fs::read_to_string(&user_config).expect("user config");
+        assert!(!created.contains("jobs"), "got:\n{created}");
+    }
+
+    #[test]
     fn load_migrates_legacy_config_from_binary_dir() {
         let _state_guard = RESOLVE_STATE_TEST_LOCK.lock();
         let _env_guard = crate::config::CONFIG_ENV_TEST_LOCK.lock().expect("lock");

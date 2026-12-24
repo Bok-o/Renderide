@@ -2,13 +2,15 @@
 
 use std::path::{Path, PathBuf};
 
+use toml_edit::{DocumentMut, Item};
+
 use crate::config::types::RendererSettings;
 
 use super::super::resolve::{
     ConfigResolveOutcome, LEGACY_MIGRATED_SUFFIX, apply_migrated_config, legacy_search_candidates,
     read_config_file, record_attempted_path, user_config_path,
 };
-use super::super::save::save_migrated_renderer_config;
+use super::super::save::{save_migrated_renderer_config, serialized_settings_document};
 use super::migrate::{log_compatibility_drops, run_pipeline_tolerating_toml};
 use super::persist_migrated_toml;
 
@@ -31,7 +33,7 @@ pub(super) fn migrate_legacy_config_if_present(
 
     for legacy in legacy_search_candidates() {
         record_attempted_path(resolve, legacy.clone());
-        if !legacy.is_file() {
+        if !legacy.is_file() || !is_renderer_config(&legacy) {
             continue;
         }
 
@@ -57,6 +59,29 @@ pub(super) fn migrate_legacy_config_if_present(
     }
 
     false
+}
+
+/// Whether `path` has any setting of the renderer. Other programs also use the name `config.toml`,
+/// for example Cargo next to its folder for installed programs.
+fn is_renderer_config(path: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let (Ok(file), Ok(known)) = (
+        contents.parse::<DocumentMut>(),
+        serialized_settings_document(&RendererSettings::from_defaults()),
+    ) else {
+        return false;
+    };
+    known.iter().any(|(name, item)| {
+        let found = file.get(name);
+        let Some(settings) = item.as_table() else {
+            return found.is_some();
+        };
+        found
+            .and_then(Item::as_table_like)
+            .is_some_and(|table| table.iter().any(|(key, _)| settings.contains_key(key)))
+    })
 }
 
 fn migrate_one_legacy_config(legacy: &Path, target: &Path) -> std::io::Result<()> {
