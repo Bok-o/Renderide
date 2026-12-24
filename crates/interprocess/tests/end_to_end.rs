@@ -119,10 +119,19 @@ fn destroy_on_dispose_unlinks_qu_file() {
     let (_dir, opts) =
         queue_options_with_destroy("e2e_destroy", 4096, true).expect("queue options");
     let path = opts.file_path();
+    #[cfg(target_os = "linux")]
+    let semaphore = std::path::PathBuf::from(format!(
+        "/dev/shm/sem.{}",
+        opts.posix_semaphore_name().trim_start_matches('/')
+    ));
     let _publisher = Publisher::new(opts).expect("publisher");
     assert!(path.exists());
+    #[cfg(target_os = "linux")]
+    assert!(semaphore.exists());
     drop(_publisher);
     assert!(!path.exists());
+    #[cfg(target_os = "linux")]
+    assert!(!semaphore.exists());
 }
 
 #[test]

@@ -3,12 +3,6 @@
 use renderide_shared::VideoTextureUpdate;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum tolerated seek drift while video is actively playing.
-const PLAYING_SEEK_DRIFT_SECONDS: f64 = 1.0;
-
-/// Maximum tolerated seek drift while video is paused.
-const PAUSED_SEEK_DRIFT_SECONDS: f64 = 0.01;
-
 /// Host-visible interpretation of the current media duration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum MediaDuration {
@@ -58,23 +52,6 @@ pub(super) fn target_state_for_update(update: &VideoTextureUpdate) -> gstreamer:
     } else {
         gstreamer::State::Paused
     }
-}
-
-/// Returns how far the current playback position may drift before seeking.
-pub(super) fn max_seek_drift_seconds(update: &VideoTextureUpdate) -> f64 {
-    if update.play {
-        PLAYING_SEEK_DRIFT_SECONDS
-    } else {
-        PAUSED_SEEK_DRIFT_SECONDS
-    }
-}
-
-/// Returns `true` when GStreamer should seek to the host clock position.
-pub(super) fn should_seek_to_host_position(
-    current_seconds: f64,
-    update: &VideoTextureUpdate,
-) -> bool {
-    (current_seconds - update.position).abs() > max_seek_drift_seconds(update)
 }
 
 /// Converts host seconds to a bounded GStreamer clock time.

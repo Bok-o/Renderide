@@ -71,6 +71,12 @@ impl Semaphore {
         self.inner.post();
     }
 
+    /// Removes the name of the semaphore. Windows does that with the last handle.
+    #[cfg(unix)]
+    pub(crate) fn unlink(&self) {
+        self.inner.unlink();
+    }
+
     /// Blocks up to `timeout` waiting for a signal; returns `true` if a token was acquired.
     pub(crate) fn wait_timeout(&self, timeout: Duration) -> bool {
         self.inner.wait_timeout(timeout)

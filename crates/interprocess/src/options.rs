@@ -43,7 +43,7 @@ pub struct QueueOptions {
     pub path: PathBuf,
     /// Ring buffer capacity in bytes (user data only; excludes [`crate::layout::QueueHeader`]).
     pub capacity: i64,
-    /// When `true`, remove the backing file (Unix) when the handle is dropped.
+    /// When `true`, remove the backing file and the semaphore name (Unix) when the handle is dropped.
     pub destroy_on_dispose: bool,
 }
 

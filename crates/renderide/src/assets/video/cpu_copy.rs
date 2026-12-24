@@ -198,9 +198,18 @@ fn install_sample_callback(
     state: Arc<Mutex<SinkState>>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let (preroll_state, preroll_shutdown) = (Arc::clone(&state), Arc::clone(&shutdown));
     sink.set_callbacks(
         AppSinkCallbacks::builder()
-            .new_sample(move |appsink| handle_sample(asset_id, &state, &shutdown, appsink))
+            // The only frame that a paused video gets after a jump.
+            .new_preroll(move |appsink| {
+                handle_sample(asset_id, &preroll_state, &preroll_shutdown, || {
+                    appsink.pull_preroll()
+                })
+            })
+            .new_sample(move |appsink| {
+                handle_sample(asset_id, &state, &shutdown, || appsink.pull_sample())
+            })
             .build(),
     );
 }
@@ -210,7 +219,7 @@ fn handle_sample(
     asset_id: i32,
     state: &Arc<Mutex<SinkState>>,
     shutdown: &AtomicBool,
-    appsink: &AppSink,
+    pull: impl FnOnce() -> Result<gstreamer::Sample, gstreamer::glib::BoolError>,
 ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
     profiling::scope!("video::cpu_copy_sample");
     if shutdown.load(Ordering::Acquire) {
@@ -218,7 +227,7 @@ fn handle_sample(
     }
     let sample = {
         profiling::scope!("video::pull_sample");
-        match appsink.pull_sample() {
+        match pull() {
             Ok(sample) => sample,
             Err(e) => {
                 logger::warn!("CpuCopyVideoSink {asset_id}: failed to pull sample: {e}");

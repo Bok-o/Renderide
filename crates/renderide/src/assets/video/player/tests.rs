@@ -2,7 +2,6 @@
 
 use super::*;
 
-use super::super::clock::max_seek_drift_seconds;
 use super::super::source::is_uri_source;
 fn update(position: f64, play: bool) -> VideoTextureUpdate {
     VideoTextureUpdate {
@@ -66,18 +65,6 @@ fn ready_message_comparison_rejects_playback_engine_changes() {
     second.playback_engine = Some(String::from("Other engine"));
 
     assert!(!video_texture_ready_eq(&first, &second));
-}
-
-#[test]
-fn seek_threshold_is_tighter_when_paused() {
-    assert!(!should_seek_to_host_position(10.5, &update(10.0, true)));
-    assert!(should_seek_to_host_position(10.5, &update(10.0, false)));
-}
-
-#[test]
-fn max_seek_drift_tracks_play_state() {
-    assert_eq!(max_seek_drift_seconds(&update(0.0, true)), 1.0);
-    assert_eq!(max_seek_drift_seconds(&update(0.0, false)), 0.01);
 }
 
 #[test]

@@ -30,6 +30,12 @@ pub(super) fn poll_video_texture_events(
         profiling::scope!("video::sample_clock_errors");
         for player in video_textures.values_mut() {
             player.process_events(asset, ipc, queue_access_mode);
+            #[cfg(feature = "video-textures")]
+            if let Some(successor) = player.take_successor() {
+                asset
+                    .video
+                    .retire_player(std::mem::replace(player, successor));
+            }
             if let Some(state) = player.sample_clock_error() {
                 asset.video.record_pending_clock_error(state);
             }

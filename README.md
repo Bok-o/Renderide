@@ -208,7 +208,8 @@ GStreamer-backed video texture playback. With the feature off (the default), vid
 
 System dependencies:
 
-- **Linux**: `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, and `gstreamer1.0-plugins-good` on Debian/Ubuntu, or the equivalent GStreamer core/base development packages plus Good Plugins package on other distros. The Good Plugins package provides `videoflip`, which Renderide uses to match the renderer's texture orientation.
+- **Linux, to build**: `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev` on Debian/Ubuntu, or `gstreamer1-devel` and `gstreamer1-plugins-base-devel` on Fedora.
+- **Linux, to play**: `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, and `gstreamer1.0-libav` on Debian/Ubuntu, or `gstreamer1-plugins-good`, `gstreamer1-plugins-bad-free`, and `gstreamer1-plugin-openh264` on Fedora. The Good Plugins package provides `videoflip`, which Renderide uses to match the renderer's texture orientation. MP4 files and live streams need the others. If something is missing, the renderer log names it, for example `GStreamer has no H.264 (High Profile) decoder`.
 - **macOS**: `brew install gstreamer`.
 - **Windows**: the official GStreamer MSVC SDK plus a working `pkg-config` (`pkgconf` rather than `pkgconfiglite`).
 

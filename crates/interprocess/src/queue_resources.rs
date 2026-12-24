@@ -85,6 +85,10 @@ impl QueueResources {
 
 impl Drop for QueueResources {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if self.destroy_on_dispose {
+            self.sem.unlink();
+        }
         if self.destroy_on_dispose
             && let Some(path) = self.mapping.backing_file_path()
         {

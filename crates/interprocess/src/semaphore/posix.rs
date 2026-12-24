@@ -81,6 +81,26 @@ impl PosixSemaphore {
         }
     }
 
+    /// Removes the names, so that nothing stays in memory. Open handles keep working.
+    pub(super) fn unlink(&self) {
+        for handle in &self.handles {
+            let Ok(name) = CString::new(handle.name.as_str()) else {
+                continue;
+            };
+            // SAFETY: `name` is a NUL-terminated C string.
+            if unsafe { libc::sem_unlink(name.as_ptr()) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::NotFound {
+                    logger::warn!(
+                        "interprocess: failed to unlink semaphore '{}': {}",
+                        handle.name,
+                        err
+                    );
+                }
+            }
+        }
+    }
+
     /// Waits for a post, using `sem_timedwait` on non-Apple Unix and polling on Apple platforms.
     pub(super) fn wait_timeout(&self, timeout: Duration) -> bool {
         if timeout.is_zero() {

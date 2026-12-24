@@ -1,18 +1,22 @@
 //! The [`VideoPlayer`] holds the GStreamer pipeline and handles incoming updates from host.
 
 use super::WgpuGstVideoSink;
-use super::audio_sink::ResoniteAudioSink;
+use super::audio_sink::{AUDIO_CHANNELS, ResoniteAudioSink};
 use super::clock::{
-    MediaDuration, adjusted_host_position, clock_time_from_seconds, should_seek_to_host_position,
-    target_state_for_update, unix_nanos_now,
+    MediaDuration, adjusted_host_position, clock_time_from_seconds, target_state_for_update,
+    unix_nanos_now,
 };
 use super::cpu_copy::CpuCopyVideoSink;
+use super::follow::HostFollower;
 use super::ready::{video_audio_track_eq, video_texture_ready_eq};
+use super::recovery::Recovery;
 use super::source::source_uri;
 use crate::assets::video::VideoTextureFrameSink;
 use crate::gpu::{GpuQueueAccessGate, GpuQueueAccessMode};
 use glam::IVec2;
-use gstreamer::prelude::{ElementExt, ElementExtManual};
+use gstreamer::prelude::{
+    Cast, ElementExt, ElementExtManual, GObjectExtManualGst, GstBinExt, URIHandlerExt,
+};
 
 use gstreamer::StreamCollection;
 use renderide_shared::ipc::DualQueueIpc;
@@ -23,6 +27,7 @@ use renderide_shared::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 /// Fallback audio rate used when the host sends an invalid sample rate.
 const DEFAULT_AUDIO_SAMPLE_RATE: i32 = 48_000;
@@ -36,12 +41,22 @@ pub struct VideoPlayer {
     asset_id: i32,
     /// GStreamer playbin pipeline for this video texture.
     pipeline: gstreamer::Element,
+    /// What the player was started with. The next one needs it after an error.
+    setup: PlayerSetup,
+    /// Plans the next player after an error.
+    recovery: Recovery,
+    /// Whether the video could be opened.
+    opened: bool,
+    /// Sources that have failed.
+    failed_uris: Vec<String>,
     /// AppSink used to forward decoded audio samples to the host.
     audio_sink: ResoniteAudioSink,
     /// Active decoded-video sink backend.
     video_sink: Box<dyn WgpuGstVideoSink + Send>,
     /// Audio sample rate requested by the host audio system.
     audio_sample_rate: i32,
+    /// Audio track requested by the host.
+    audio_track_index: Option<usize>,
     /// Stream metadata discovered from GStreamer stream-collection messages.
     streams: VideoStreamCatalog,
     /// Stores the latest [`VideoTextureUpdate`] until it gets processed by the update thread.
@@ -57,6 +72,33 @@ pub struct VideoPlayer {
     shutdown: Arc<AtomicBool>,
     /// Worker applying GStreamer playback updates and driving the pipeline to `Null` on shutdown.
     update_thread: Option<JoinHandle<()>>,
+}
+
+/// What a player is started with.
+#[derive(Clone)]
+struct PlayerSetup {
+    /// Load request of the host.
+    load: VideoTextureLoad,
+    /// Device for the video texture.
+    device: Arc<wgpu::Device>,
+    /// Queue for the frame uploads.
+    queue: Arc<wgpu::Queue>,
+    /// Gate for access to the queue.
+    queue_access_gate: GpuQueueAccessGate,
+    /// Whether the player may jump. Some servers send only whole files.
+    can_jump: bool,
+}
+
+impl PlayerSetup {
+    /// Whether the video comes from a server, which may work again later.
+    fn is_remote(&self) -> bool {
+        [&self.load.source, &self.load.additional_source]
+            .into_iter()
+            .any(|source| {
+                source_uri(source.as_deref())
+                    .is_ok_and(|uri| uri.is_some_and(|uri| !uri.starts_with("file:")))
+            })
+    }
 }
 
 /// Selectable audio stream metadata paired with the host-facing track descriptor.
@@ -156,7 +198,8 @@ impl AudioStreamMetadata {
             stream_id,
             track: VideoAudioTrack {
                 index: track_index,
-                channel_count: channel_count_from_stream(stream),
+                // The sink mixes every track to this layout.
+                channel_count: AUDIO_CHANNELS,
                 sample_rate: normalized_audio_sample_rate(sample_rate),
                 language_code: tags
                     .as_ref()
@@ -205,18 +248,41 @@ impl VideoPlayer {
         queue: Arc<wgpu::Queue>,
         queue_access_gate: GpuQueueAccessGate,
     ) -> Option<Self> {
-        let id = l.asset_id;
-        let audio_sample_rate = normalized_audio_sample_rate(l.audio_system_sample_rate);
-
         if let Err(e) = gstreamer::init() {
             logger::error!("gstreamer init failed: {e}");
             return None;
         }
+        let audio_sample_rate = normalized_audio_sample_rate(l.audio_system_sample_rate);
+        Self::start(
+            PlayerSetup {
+                load: l,
+                device,
+                queue,
+                queue_access_gate,
+                can_jump: true,
+            },
+            Recovery::new(Instant::now()),
+            ResoniteAudioSink::new(audio_sample_rate),
+        )
+    }
 
-        let audio_sink = ResoniteAudioSink::new(audio_sample_rate);
+    /// Builds the pipeline and starts it.
+    fn start(
+        setup: PlayerSetup,
+        recovery: Recovery,
+        audio_sink: ResoniteAudioSink,
+    ) -> Option<Self> {
+        let l = &setup.load;
+        let id = l.asset_id;
+        let audio_sample_rate = normalized_audio_sample_rate(l.audio_system_sample_rate);
 
         // GStreamer-backed video textures currently use the CPU-copy sink on all platforms.
-        let video_sink = Box::new(CpuCopyVideoSink::new(id, device, queue, queue_access_gate));
+        let video_sink = Box::new(CpuCopyVideoSink::new(
+            id,
+            Arc::clone(&setup.device),
+            Arc::clone(&setup.queue),
+            setup.queue_access_gate.clone(),
+        ));
 
         let uri = match source_uri(l.source.as_deref()) {
             Ok(Some(uri)) => uri,
@@ -238,6 +304,12 @@ impl VideoPlayer {
         if let Some(flip) = video_filter.as_ref() {
             pipeline_builder = pipeline_builder.property("video-filter", flip);
         }
+        // Services such as YouTube keep picture and sound in separate files.
+        match source_uri(l.additional_source.as_deref().filter(|s| !s.is_empty())) {
+            Ok(Some(uri)) => pipeline_builder = pipeline_builder.property("suburi", uri),
+            Ok(None) => {}
+            Err(e) => logger::warn!("video texture {id}: failed to use additional source: {e}"),
+        }
         let pipeline = match pipeline_builder.build() {
             Ok(p) => p,
             Err(e) => {
@@ -246,9 +318,17 @@ impl VideoPlayer {
             }
         };
 
+        // playbin3 sends a jump only to the picture. Sound from its own file would not follow.
+        if let Some(playsink) = pipeline
+            .downcast_ref::<gstreamer::Bin>()
+            .and_then(|bin| bin.by_name("playsink"))
+        {
+            playsink.set_property_from_str("send-event-mode", "default");
+        }
+
         if let Err(e) = pipeline.set_state(gstreamer::State::Playing) {
+            // The messages of the pipeline tell the reason.
             logger::error!("video texture {}: failed to start playbin: {e}", id);
-            return None;
         }
 
         let pending_update: Arc<Mutex<Option<VideoTextureUpdate>>> = Arc::new(Mutex::new(None));
@@ -257,6 +337,7 @@ impl VideoPlayer {
 
         let update_thread = Some(Self::spawn_update_thread(
             pipeline.clone(),
+            setup.can_jump,
             Arc::clone(&pending_update),
             Arc::clone(&shutdown),
         ));
@@ -264,9 +345,14 @@ impl VideoPlayer {
         Some(Self {
             asset_id: id,
             pipeline,
+            setup,
+            recovery,
+            opened: false,
+            failed_uris: Vec::new(),
             audio_sink,
             video_sink,
             audio_sample_rate,
+            audio_track_index: None,
             streams: VideoStreamCatalog::default(),
             pending_update,
             last_update,
@@ -276,9 +362,39 @@ impl VideoPlayer {
         })
     }
 
+    /// Returns the player that goes on with the video once this one has failed.
+    ///
+    /// GStreamer cannot start a failed playbin again.
+    pub fn take_successor(&mut self) -> Option<Self> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let recovery = self.recovery.take_due(Instant::now())?;
+        logger::info!("video texture {}: starting again", self.asset_id);
+
+        let mut setup = self.setup.clone();
+        let load = &setup.load;
+        let has_failed = |source: &Option<String>| {
+            source_uri(source.as_deref())
+                .is_ok_and(|uri| uri.is_some_and(|uri| self.failed_uris.contains(&uri)))
+        };
+        if !self.opened && has_failed(&load.additional_source) && !has_failed(&load.source) {
+            logger::warn!(
+                "video texture {}: playing without the additional source",
+                self.asset_id
+            );
+            setup.load.additional_source = None;
+        }
+
+        let mut next = Self::start(setup, recovery, self.audio_sink.successor())?;
+        next.audio_track_index = self.audio_track_index;
+        next.last_ready_message = self.last_ready_message.take();
+        Some(next)
+    }
+
     /// Handles [`VideoTextureStartAudioTrack`].
     /// Opens a shared memory queue to send audio back to host, and assigns the callback to the sink.
-    pub fn handle_start_audio_track(&self, s: VideoTextureStartAudioTrack) {
+    pub fn handle_start_audio_track(&mut self, s: VideoTextureStartAudioTrack) {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -291,15 +407,8 @@ impl VideoPlayer {
             return;
         };
 
-        let Some(stream_ids) = self.streams.selected_stream_ids(index) else {
-            logger::warn!("video texture {id}: audio track index {index} out of range");
-            return;
-        };
-
-        let event = gstreamer::event::SelectStreams::new(stream_ids);
-        if !self.pipeline.send_event(event) {
-            logger::warn!("video texture {id}: failed to select audio track {index}");
-        }
+        self.audio_track_index = Some(index);
+        self.select_audio_track();
 
         let Some(queue_name) = s.queue_name else {
             return;
@@ -310,6 +419,23 @@ impl VideoPlayer {
         }
     }
 
+    /// Selects the audio track that the host asked for.
+    fn select_audio_track(&self) {
+        let id = self.asset_id;
+        let Some(index) = self.audio_track_index else {
+            return;
+        };
+        let Some(stream_ids) = self.streams.selected_stream_ids(index) else {
+            logger::warn!("video texture {id}: audio track index {index} out of range");
+            return;
+        };
+
+        let event = gstreamer::event::SelectStreams::new(stream_ids);
+        if !self.pipeline.send_event(event) {
+            logger::warn!("video texture {id}: failed to select audio track {index}");
+        }
+    }
+
     /// Schedules a video player state update from [`VideoTextureUpdate`].
     ///
     /// Also stores the update as the latest snapshot for [`Self::sample_clock_error`]. The
@@ -317,7 +443,7 @@ impl VideoPlayer {
     /// update across multiple frames is correct: `(now - decoded_time)` keeps growing until the
     /// host sends a fresh update, matching the host video-clock contract.
     pub fn handle_update(&self, u: VideoTextureUpdate) {
-        if self.shutdown.load(Ordering::Acquire) {
+        if self.shutdown.load(Ordering::Acquire) || self.recovery.is_waiting() {
             return;
         }
         match self.last_update.lock() {
@@ -367,20 +493,52 @@ impl VideoPlayer {
                 gstreamer::MessageView::StreamCollection(sc) => {
                     self.handle_stream_collection(sc.stream_collection(), ipc);
                 }
-                gstreamer::MessageView::Error(e) => {
-                    logger::error!(
-                        "video texture {}: gstreamer error: {}",
-                        self.asset_id,
-                        e.error()
-                    );
+                gstreamer::MessageView::Error(e) => self.handle_error(&e.error(), msg.src()),
+                gstreamer::MessageView::Element(element) => {
+                    if let Some(name) = missing_plugin_name(element.structure()) {
+                        logger::error!("video texture {id}: GStreamer has no {name}");
+                    }
+                }
+                gstreamer::MessageView::Eos(_)
+                    if matches!(query_media_duration(&self.pipeline), MediaDuration::Stream) =>
+                {
+                    logger::info!("video texture {id}: the stream has ended");
+                    self.recovery.plan(Instant::now());
                 }
                 _ => {}
             }
         }
     }
 
+    /// Gets called when the pipeline has failed.
+    fn handle_error(
+        &mut self,
+        error: &gstreamer::glib::Error,
+        element: Option<&gstreamer::Object>,
+    ) {
+        logger::error!("video texture {}: gstreamer error: {error}", self.asset_id);
+        if let Some(uri) = element
+            .and_then(|element| element.dynamic_cast_ref::<gstreamer::URIHandler>())
+            .and_then(URIHandlerExt::uri)
+        {
+            self.failed_uris.push(uri.to_string());
+        }
+        if error.matches(gstreamer::ResourceError::Seek) {
+            logger::warn!(
+                "video texture {}: the server cannot send parts of the file, so the video plays from the start",
+                self.asset_id
+            );
+            self.setup.can_jump = false;
+        }
+        // A local file that cannot be opened stays that way.
+        if self.opened || self.setup.is_remote() {
+            self.recovery.plan(Instant::now());
+        }
+    }
+
     /// Gets called when the pipeline is done prerolling and we have caps available.
     fn handle_async_done(&mut self, ipc: &mut Option<&mut DualQueueIpc>) {
+        self.opened = true;
         let size = self.video_sink.size();
         let duration = query_media_duration(&self.pipeline);
 
@@ -409,19 +567,21 @@ impl VideoPlayer {
             "video texture {id}: discovered {} audio tracks",
             self.streams.audio_track_count()
         );
+        self.select_audio_track();
         self.refresh_ready_if_already_sent(ipc);
     }
 
     /// Spawns the worker that applies playback state updates off the render thread.
     fn spawn_update_thread(
         pipeline: gstreamer::Element,
+        can_jump: bool,
         pending_update: Arc<Mutex<Option<VideoTextureUpdate>>>,
         shutdown: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
         thread::spawn(move || {
+            let mut follower = can_jump.then(HostFollower::default);
             while !shutdown.load(Ordering::Acquire) {
                 thread::sleep(UPDATE_POLL_INTERVAL);
-
                 let update = if let Ok(mut pending_update) = pending_update.lock() {
                     match pending_update.take() {
                         Some(update) => update,
@@ -431,7 +591,7 @@ impl VideoPlayer {
                     logger::warn!("video texture update thread: update lock poisoned");
                     break;
                 };
-                apply_update_to_pipeline(&pipeline, &update);
+                apply_update_to_pipeline(&pipeline, &update, follower.as_mut());
             }
 
             // GStreamer shutdown can block on damaged media; this work stays off the render thread.
@@ -518,7 +678,8 @@ impl VideoPlayer {
 
     /// Resends readiness after metadata changes when the host has already seen an initial ready.
     fn refresh_ready_if_already_sent(&mut self, ipc: &mut Option<&mut DualQueueIpc>) {
-        if self.last_ready_message.is_none() {
+        // Before that, the size of the video is unknown.
+        if !self.opened {
             return;
         }
 
@@ -588,6 +749,14 @@ fn validated_audio_track_index(index: i32) -> Option<usize> {
     usize::try_from(index).ok()
 }
 
+/// Returns the description of a plugin that GStreamer misses, such as "H.264 (High Profile) decoder".
+fn missing_plugin_name(message: Option<&gstreamer::StructureRef>) -> Option<&str> {
+    message
+        .filter(|message| message.name() == "missing-plugin")?
+        .get("name")
+        .ok()
+}
+
 /// Queries current playback position in seconds.
 fn query_position_seconds(pipeline: &gstreamer::Element) -> Option<f64> {
     let mut query = gstreamer::query::Position::new(gstreamer::Format::Time);
@@ -603,25 +772,37 @@ fn query_position_seconds(pipeline: &gstreamer::Element) -> Option<f64> {
 }
 
 /// Applies one host playback update to the GStreamer pipeline.
-fn apply_update_to_pipeline(pipeline: &gstreamer::Element, update: &VideoTextureUpdate) {
+///
+/// Without a `follower`, the video only starts and stops with the host.
+fn apply_update_to_pipeline(
+    pipeline: &gstreamer::Element,
+    update: &VideoTextureUpdate,
+    follower: Option<&mut HostFollower>,
+) {
     profiling::scope!("video::apply_update");
     if let Err(e) = pipeline.set_state(target_state_for_update(update)) {
         logger::warn!("video texture update: failed to set pipeline state: {e}");
     }
-    if !query_media_duration(pipeline).supports_timeline_seeking() {
-        return;
-    }
-    let Some(current_seconds) = query_position_seconds(pipeline) else {
+    let Some(follower) = follower else {
         return;
     };
-    if should_seek_to_host_position(current_seconds, update) {
-        let target = clock_time_from_seconds(update.position);
-        if let Err(e) = pipeline.seek_simple(
-            gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::KEY_UNIT,
-            target,
-        ) {
-            logger::warn!("video texture update: failed to seek pipeline: {e}");
-        }
+    let MediaDuration::Finite { seconds: length } = query_media_duration(pipeline) else {
+        return;
+    };
+    let (state, _, _) = pipeline.state(gstreamer::ClockTime::ZERO);
+    let position = match state {
+        // The last jump is still on its way.
+        Ok(gstreamer::StateChangeSuccess::Async) => None,
+        _ => query_position_seconds(pipeline),
+    };
+    if let Some(target) = follower.next_jump(update, position, length, Instant::now())
+        && let Err(e) = pipeline.seek_simple(
+            // Key frames can be ten seconds apart.
+            gstreamer::SeekFlags::FLUSH | gstreamer::SeekFlags::ACCURATE,
+            clock_time_from_seconds(target),
+        )
+    {
+        logger::warn!("video texture update: failed to seek pipeline: {e}");
     }
 }
 
@@ -637,17 +818,6 @@ fn query_media_duration(pipeline: &gstreamer::Element) -> MediaDuration {
         }
         _ => MediaDuration::Stream,
     }
-}
-
-/// Extracts the channel count out of a stream.
-fn channel_count_from_stream(stream: &gstreamer::Stream) -> i32 {
-    stream
-        .caps()
-        .and_then(|caps| {
-            caps.structure(0)
-                .and_then(|s| s.get::<i32>("channels").ok())
-        })
-        .unwrap_or(2)
 }
 
 /// Compares selectable audio stream metadata slices.
