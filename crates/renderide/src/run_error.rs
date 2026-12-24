@@ -7,6 +7,7 @@ use winit::error::EventLoopError;
 
 use crate::connection::InitError as ConnectionInitError;
 use crate::gpu::GpuError;
+use crate::materials::shader_package::ShaderPackageError;
 
 /// Startup or early abort before the winit loop returns an optional process exit code.
 #[derive(Debug, Error)]
@@ -33,6 +34,11 @@ enum RunErrorKind {
     /// [`crate::gpu::GpuContext`] initialization (desktop or headless) failed.
     #[error("GPU init: {0}")]
     Gpu(GpuError),
+    /// The shader files next to the program are missing or damaged.
+    #[error(
+        "The shaders could not be loaded: {0}. Keep all files of Renderide together, or unpack it again."
+    )]
+    Shaders(&'static ShaderPackageError),
 }
 
 impl RunError {
@@ -59,6 +65,11 @@ impl RunError {
     /// Wraps winit event-loop creation failure.
     pub(crate) fn event_loop_create(source: EventLoopError) -> Self {
         Self(RunErrorKind::EventLoopCreate(source))
+    }
+
+    /// Wraps a missing or damaged shader package.
+    pub(crate) const fn shaders(source: &'static ShaderPackageError) -> Self {
+        Self(RunErrorKind::Shaders(source))
     }
 
     /// Wraps GPU initialization failure.

@@ -364,9 +364,18 @@ fn material_default_value(
     }
 }
 
-fn global_package() -> Option<&'static ShaderPackage> {
+fn loaded_package() -> &'static Result<ShaderPackage, ShaderPackageError> {
     static PACKAGE: OnceLock<Result<ShaderPackage, ShaderPackageError>> = OnceLock::new();
-    match PACKAGE.get_or_init(load_default_package) {
+    PACKAGE.get_or_init(load_default_package)
+}
+
+/// Loads the shader package now. Nothing can be drawn without it.
+pub(crate) fn ensure_loaded() -> Result<(), &'static ShaderPackageError> {
+    loaded_package().as_ref().map(|_| ())
+}
+
+fn global_package() -> Option<&'static ShaderPackage> {
+    match loaded_package() {
         Ok(package) => Some(package),
         Err(error) => {
             logger::error!("shader package load failed: {error}");

@@ -35,6 +35,8 @@ pub fn run() -> Result<RunExit, RunError> {
     let logging = logging::init_logging()?;
     let app_config = config::load_app_config(logging.log_level_cli);
     let headless_params = get_headless_params();
+    // Without shaders the window would stay black.
+    crate::materials::shader_package::ensure_loaded().map_err(RunError::shaders)?;
     let mut runtime = runtime::build_runtime(&app_config.load, headless_params.is_some())?;
     if runtime.shutdown_requested() {
         logger::info!("Host requested shutdown during IPC initialization");
