@@ -104,7 +104,7 @@ pub(crate) fn build_wgpu_instance(
 /// Enumerates adapters, logs all candidates, and returns the best match for `power_preference`.
 ///
 /// When `surface` is [`Some`], adapters that cannot present to it are filtered out. Errors are
-/// returned as [`GpuError::Adapter`] with messages distinguishing the windowed and headless paths.
+/// returned as [`GpuError::NoDriver`] for a window and [`GpuError::Adapter`] without one.
 pub(crate) async fn select_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -179,7 +179,7 @@ fn adapter_not_found_error(
     active_backends: wgpu::Backends,
 ) -> GpuError {
     if surface.is_some() {
-        GpuError::Adapter(format!(
+        GpuError::NoDriver(format!(
             "no surface-compatible adapter found among {candidate_count} candidate(s) for {active_backends:?}"
         ))
     } else {

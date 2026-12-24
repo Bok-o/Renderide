@@ -17,11 +17,11 @@ Experimental: performance, stability, and platform support are still evolving.
 
 Resonite ships with a Unity-based renderer driven by the FrooxEngine host. Renderide is a drop-in replacement for that renderer, written in Rust on top of [wgpu](https://wgpu.rs/) and [OpenXR](https://www.khronos.org/openxr/). The host process is unchanged; Renderide attaches to it over shared-memory queues and takes over rendering, windowing, and XR.
 
-The split lets the engine and renderer evolve independently and lets the renderer target Vulkan, Metal, and DirectX 12 from a single Rust codebase. OpenGL can also be selected as a fallback backend in the renderer config.
+The split lets the engine and renderer evolve independently and lets the renderer target Vulkan, Metal, and DirectX 12 from a single Rust codebase. OpenGL can be selected in the renderer config, but it does not draw the world yet.
 
 ## Building and Running
 
-Prerequisites: a GPU with a wgpu-supported desktop backend (Vulkan, Metal, DirectX 12, or OpenGL fallback) and a Steam installation of [Resonite](https://store.steampowered.com/app/2519830/Resonite/). OpenXR VR startup currently uses Vulkan regardless of the configured desktop graphics API.
+Prerequisites: a GPU with a wgpu-supported desktop backend (Vulkan, Metal, or DirectX 12) and a Steam installation of [Resonite](https://store.steampowered.com/app/2519830/Resonite/). OpenXR VR startup currently uses Vulkan regardless of the configured desktop graphics API.
 
 1. Clone this repository and switch to the `Renderide/` directory:
 

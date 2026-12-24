@@ -86,6 +86,8 @@ pub struct DebugHud {
     imgui: Context,
     renderer: ImguiWgpuRenderer,
     renderer_format: wgpu::TextureFormat,
+    /// Whether the processor draws the picture because no graphics card can.
+    software_rendering: bool,
     last_frame_at: Instant,
     /// Lightweight FPS / wall / CPU-submit / GPU-idle metrics ([`FrameTimingHudSnapshot`]).
     frame_timing: Option<FrameTimingHudSnapshot>,
@@ -155,6 +157,7 @@ impl DebugHud {
             imgui,
             renderer,
             renderer_format: surface_format,
+            software_rendering: device.adapter_info().device_type == wgpu::DeviceType::Cpu,
             last_frame_at: Instant::now(),
             frame_timing: None,
             latest: None,
@@ -446,6 +449,7 @@ impl DebugHud {
         let renderer_settings = &self.renderer_settings;
         let config_save_path = self.config_save_path.as_path();
         let suppress_renderer_config_disk_writes = self.suppress_renderer_config_disk_writes;
+        let software_rendering = self.software_rendering;
 
         for &window in DebugWindow::ALL {
             if !window.enabled(flags) {
@@ -456,7 +460,7 @@ impl DebugHud {
                     render_window(ui, viewport, &FrameTimingWindow, frame_timing, ui_state);
                 }
                 DebugWindow::Feedback => {
-                    render_window(ui, viewport, &FeedbackWindow, (), ui_state);
+                    render_window(ui, viewport, &FeedbackWindow, software_rendering, ui_state);
                 }
                 DebugWindow::Main => render_window(
                     ui,

@@ -3,7 +3,9 @@
 use std::io;
 use std::process::Command;
 
-use imgui::WindowFlags;
+use imgui::{StyleColor, WindowFlags};
+
+use crate::gpu::DRIVER_ADVICE;
 
 use super::super::layout::{self, Viewport, WindowSlot};
 use super::super::state::HudUiState;
@@ -11,12 +13,14 @@ use super::super::view::HudWindow;
 
 const CONTENT_WIDTH: f32 = 268.0;
 const FORK_URL: &str = "https://github.com/Bok-o/Renderide";
+const WARNING_COLOR: [f32; 4] = [1.0, 0.75, 0.3, 1.0];
 
 /// Tiny always-visible feedback panel anchored in the upper-right corner.
 pub struct FeedbackWindow;
 
 impl HudWindow for FeedbackWindow {
-    type Data<'a> = ();
+    /// Whether the processor draws the picture.
+    type Data<'a> = bool;
     type State = HudUiState;
 
     fn title(&self) -> &str {
@@ -35,11 +39,17 @@ impl HudWindow for FeedbackWindow {
         0.82
     }
 
-    fn body(&self, ui: &imgui::Ui, _data: Self::Data<'_>, _state: &mut Self::State) {
+    fn body(&self, ui: &imgui::Ui, software_rendering: Self::Data<'_>, _state: &mut Self::State) {
         ui.dummy([CONTENT_WIDTH, 0.0]);
         link_button(ui, "Bok-o/Renderide", FORK_URL);
         let commit = option_env!("RENDERIDE_BUILD_ID").unwrap_or("local");
         ui.text(format!("Build {}", commit.get(..8).unwrap_or(commit)));
+        if software_rendering {
+            let _color = ui.push_style_color(StyleColor::Text, WARNING_COLOR);
+            ui.text_wrapped(format!(
+                "The processor draws the picture, which is very slow. {DRIVER_ADVICE}"
+            ));
+        }
     }
 }
 

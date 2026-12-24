@@ -89,9 +89,20 @@ pub struct GpuContext {
     primary_offscreen: Option<PrimaryOffscreenTargets>,
 }
 
+/// What a player can do when no graphics card can draw the picture.
+pub(crate) const DRIVER_ADVICE: &str = if cfg!(target_os = "linux") {
+    "Install the Vulkan driver of your graphics card (AMD and Intel: mesa-vulkan-drivers, on Arch \
+     vulkan-radeon or vulkan-intel; NVIDIA: the NVIDIA driver), then restart the computer."
+} else {
+    "Install or update the driver of your graphics card, then restart the computer."
+};
+
 /// GPU initialization or resize failure.
 #[derive(Debug, Error)]
 pub enum GpuError {
+    /// No graphics card can draw to the window.
+    #[error("no graphics card with a working driver was found. {advice} Details: {0}", advice = DRIVER_ADVICE)]
+    NoDriver(String),
     /// No suitable adapter was found.
     #[error("request_adapter failed: {0}")]
     Adapter(String),

@@ -21,7 +21,7 @@ impl GpuContext {
     /// Builds a GPU stack with **no surface** for headless offscreen rendering (CI / golden tests).
     ///
     /// `--headless` means no window and no swapchain; adapter selection follows normal wgpu rules
-    /// (`Backends::all()`, no forced fallback). Developer machines typically use a discrete or
+    /// (no forced fallback). Developer machines typically use a discrete or
     /// integrated GPU; CI runners with only Mesa lavapipe installed still pick the software Vulkan
     /// ICD automatically.
     ///

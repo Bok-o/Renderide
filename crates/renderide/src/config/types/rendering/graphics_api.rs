@@ -5,14 +5,14 @@ use crate::labeled_enum;
 labeled_enum! {
     /// Startup graphics API preference persisted in `config.toml` as `[rendering] graphics_api`.
     ///
-    /// `Auto` preserves wgpu's normal backend discovery. Explicit API choices constrain the first
-    /// adapter-selection attempt to that backend; if no compatible adapter exists, startup retries
-    /// automatic backend discovery. The setting is read only when the GPU stack is created, so
+    /// `Auto` lets wgpu choose between Vulkan, Direct3D 12 and Metal. Explicit API choices constrain
+    /// the first adapter-selection attempt to that backend; if no compatible adapter exists, startup
+    /// retries automatic backend discovery. The setting is read only when the GPU stack is created, so
     /// changes made through the config HUD apply on the next renderer restart.
     pub enum GraphicsApiSetting: "graphics API (`auto` / `vulkan` / `dx12` / `metal` / `gl`)" {
         default => Auto;
 
-        /// Let wgpu enumerate every enabled backend.
+        /// Let wgpu enumerate every backend that can draw the world.
         Auto => {
             persist: "auto",
             label: "Auto",
@@ -39,7 +39,7 @@ labeled_enum! {
         /// Prefer OpenGL / OpenGL ES.
         Gl => {
             persist: "gl",
-            label: "OpenGL",
+            label: "OpenGL (no world picture yet)",
             aliases: ["opengl", "gles"],
         },
     }
@@ -61,7 +61,8 @@ impl GraphicsApiSetting {
     /// Initial backend set requested from wgpu before `WGPU_BACKEND` environment overrides apply.
     pub fn requested_backends(self) -> wgpu::Backends {
         match self {
-            Self::Auto => wgpu::Backends::all(),
+            // The world stays black on OpenGL, so only an explicit choice uses it.
+            Self::Auto => wgpu::Backends::PRIMARY,
             Self::Vulkan => wgpu::Backends::VULKAN,
             Self::Dx12 => wgpu::Backends::DX12,
             Self::Metal => wgpu::Backends::METAL,
@@ -115,8 +116,9 @@ mod tests {
     fn maps_to_expected_wgpu_backend_sets() {
         assert_eq!(
             GraphicsApiSetting::Auto.requested_backends(),
-            wgpu::Backends::all()
+            wgpu::Backends::PRIMARY
         );
+        assert!(!wgpu::Backends::PRIMARY.contains(wgpu::Backends::GL));
         assert_eq!(
             GraphicsApiSetting::Vulkan.requested_backends(),
             wgpu::Backends::VULKAN

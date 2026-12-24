@@ -194,6 +194,12 @@ pub(super) fn log_windowed_gpu_selection_summary(
         &msaa.stereo,
         msaa.stereo_max()
     );
+    if adapter_info.device_type == wgpu::DeviceType::Cpu {
+        logger::warn!(
+            "The processor draws the picture, which is very slow. {}",
+            super::super::DRIVER_ADVICE
+        );
+    }
 }
 
 /// Returns a stable placeholder when wgpu reports an empty adapter identity field.
@@ -281,7 +287,7 @@ async fn select_window_adapters(
     // already `'static` -- no `transmute` is required to extend the borrow.
     let surface: wgpu::Surface<'static> = instance
         .create_surface(Arc::clone(window))
-        .map_err(|e| GpuError::Surface(format!("{e:?}")))?;
+        .map_err(|e| GpuError::NoDriver(format!("{e:?}")))?;
 
     let adapters =
         select_adapters(&instance, Some(&surface), power_preference, active_backends).await?;
