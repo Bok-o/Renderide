@@ -127,12 +127,14 @@ pub(crate) fn keyboard_transition_from_parts(
     KeyboardEventTransition { held_key, text }
 }
 
-/// Whether a key pressed with `modifiers` is a command. AltGr and the macOS Option key type
-/// characters.
+/// Whether a key pressed with `modifiers` is a command. AltGr, its Windows equivalent Ctrl+Alt and
+/// the macOS Option key type characters.
 fn is_key_combination(modifiers: ModifiersState) -> bool {
-    modifiers.control_key()
-        || modifiers.meta_key()
-        || (modifiers.alt_key() && !cfg!(target_os = "macos"))
+    let (control, alt) = (modifiers.control_key(), modifiers.alt_key());
+    if cfg!(windows) && control && alt {
+        return false;
+    }
+    control || modifiers.meta_key() || (alt && !cfg!(target_os = "macos"))
 }
 
 /// Host key for a key that the player gave another meaning in the Linux desktop settings.
@@ -238,6 +240,10 @@ mod tests {
         assert_eq!(shifted.text.as_deref(), Some("Z"));
         let alt = press(Key::Z, false, "z", ModifiersState::ALT);
         assert_eq!(alt.text.is_some(), cfg!(target_os = "macos"));
+        // On a German keyboard, Windows sends this character only where the layout has one.
+        let both = ModifiersState::CONTROL | ModifiersState::ALT;
+        let at_sign = press(Key::Q, false, "@", both);
+        assert_eq!(at_sign.text.is_some(), cfg!(windows));
     }
 
     #[test]
