@@ -5,6 +5,9 @@ use openxr as xr;
 
 use super::types::XrBootstrapError;
 
+/// Lowest Vulkan version that wgpu-hal can use without the timeline semaphore extension.
+pub(super) const WGPU_MIN_VULKAN: u32 = vk::API_VERSION_1_2;
+
 /// Converts an OpenXR [`xr::Version`] to a Vulkan `VkApplicationInfo::apiVersion` value.
 fn xr_version_to_vulkan_api_version(xr: xr::Version) -> u32 {
     vk::make_api_version(0, u32::from(xr.major()), u32::from(xr.minor()), xr.patch())
@@ -30,7 +33,6 @@ pub(super) fn choose_vulkan_api_version_for_wgpu(
     loader_instance_version: u32,
     reqs: &<xr::Vulkan as xr::Graphics>::Requirements,
 ) -> Result<u32, XrBootstrapError> {
-    const WGPU_MIN_VULKAN: u32 = vk::API_VERSION_1_2;
     const PROJECT_CAP_VULKAN: u32 = vk::API_VERSION_1_3;
 
     let xr_min_vk = xr_version_to_vulkan_api_version(reqs.min_api_version_supported);

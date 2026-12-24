@@ -13,7 +13,7 @@ use crate::frontend::input::HeadsetMetadata;
 use super::super::input::OpenxrInput;
 use super::super::session::XrSessionState;
 use super::types::{XrBootstrapError, XrWgpuHandles};
-use super::version::format_vk_api_version;
+use super::version::{WGPU_MIN_VULKAN, format_vk_api_version};
 use super::vulkan::OpenxrAshVkInstance;
 
 /// `wgpu`-hal Vulkan instance plus exposed adapter, validated physical device properties, graphics queue index.
@@ -41,11 +41,12 @@ pub(super) fn build_wgpu_hal_and_queue_family(
     // a valid physical device owned by that instance.
     let vk_device_properties =
         unsafe { vk_instance.get_physical_device_properties(vk_physical_device) };
-    if vk_device_properties.api_version < vk_target_version {
+    // The instance may be newer than the device.
+    if vk_device_properties.api_version < WGPU_MIN_VULKAN {
         return Err(XrBootstrapError::Message(format!(
-            "Vulkan physical device does not support API version {} (need at least {}).",
+            "The graphics driver supports Vulkan {}, but VR needs {} or newer.",
             format_vk_api_version(vk_device_properties.api_version),
-            format_vk_api_version(vk_target_version)
+            format_vk_api_version(WGPU_MIN_VULKAN)
         )));
     }
 
