@@ -9,6 +9,12 @@ use std::process::ExitStatus;
 /// Exit code after the player closed a session whose Host did not answer.
 const CLOSED_WITHOUT_HOST: i32 = 5;
 
+/// Exit code after VR could not start.
+const VR_START_FAILED: i32 = 2;
+
+/// Most errors behind [`VR_START_FAILED`] come from a missing headset or runtime.
+const VR_HINT: &str = "VR could not start. Check that the headset is connected and that its software (such as SteamVR, Monado or WiVRn) is running and set as the OpenXR runtime.\n\n";
+
 /// What to tell the player about a renderer that ended with `status`, unless they ended it.
 pub(crate) fn describe(status: ExitStatus, pid: Option<u32>) -> Option<String> {
     if status.success() || status.code() == Some(CLOSED_WITHOUT_HOST) {
@@ -22,8 +28,13 @@ pub(crate) fn describe(status: ExitStatus, pid: Option<u32>) -> Option<String> {
         .filter(|_| status.code().is_some_and(|code| (1..5).contains(&code)))
         .and_then(last_error)
         .unwrap_or_else(|| format!("It ended unexpectedly ({status})."));
+    let hint = if status.code() == Some(VR_START_FAILED) {
+        VR_HINT
+    } else {
+        ""
+    };
     Some(format!(
-        "{reason}\n\nRenderer log\n{}",
+        "{hint}{reason}\n\nRenderer log\n{}",
         log.unwrap_or(folder).display()
     ))
 }
@@ -77,7 +88,12 @@ mod tests {
         let exited = |code: i32| ExitStatus::from_raw(code << 8);
         assert_eq!(describe(exited(0), None), None);
         assert_eq!(describe(exited(CLOSED_WITHOUT_HOST), None), None);
-        assert!(describe(exited(2), None).is_some());
+        assert!(!describe(exited(1), None).unwrap().contains(VR_HINT));
+        assert!(
+            describe(exited(VR_START_FAILED), None)
+                .unwrap()
+                .contains(VR_HINT)
+        );
         let crashed = describe(ExitStatus::from_raw(libc::SIGSEGV), None).unwrap();
         assert!(crashed.contains("signal: 11"), "{crashed}");
     }
