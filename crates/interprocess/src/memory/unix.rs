@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::OpenError;
 use crate::options::QueueOptions;
@@ -38,11 +38,47 @@ impl UnixMapping {
     }
 }
 
+/// Creates the folder for the queue files.
+fn create_queue_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(target_os = "linux")]
+    if dir == Path::new(crate::options::LINUX_SHM_MEMORY_DIR) {
+        share_queue_dir(dir);
+    }
+    Ok(())
+}
+
+/// Gives every account of the computer access to `.cloudtoid/interprocess/mmf`, like `/tmp`.
+///
+/// The folder stays until the next restart, and the name cannot be changed because the Host
+/// uses the same one. Without this, only the account that played first could use it.
+#[cfg(target_os = "linux")]
+fn share_queue_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let outermost_first = [2, 1, 0];
+    for folder in outermost_first
+        .into_iter()
+        .filter_map(|up| dir.ancestors().nth(up))
+    {
+        // Never follow a link that another account may have placed here.
+        let shared = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(folder)
+            .and_then(|opened| opened.set_permissions(fs::Permissions::from_mode(0o1777)));
+        if shared.is_err() {
+            // Only the owner can change it.
+            return;
+        }
+    }
+}
+
 /// Opens or creates the `.qu` file, sets its length, maps it read/write, and opens the POSIX semaphore.
 pub(super) fn open_queue(options: &QueueOptions) -> Result<(UnixMapping, Semaphore), OpenError> {
     let path = options.file_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(OpenError)?;
+        create_queue_dir(parent).map_err(OpenError)?;
     }
 
     let storage_size_u64 =
@@ -118,6 +154,35 @@ mod tests {
             0o600,
             "queue backing file must be owner-only (got {mode:o})",
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shares_the_queue_folder_but_never_a_linked_one() {
+        use std::fs::{Permissions, create_dir_all, metadata, set_permissions};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::Path;
+
+        let mode = |path: &Path| metadata(path).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        let mmf = root.path().join("shm/.cloudtoid/interprocess/mmf");
+        create_dir_all(&mmf).unwrap();
+        let shm = root.path().join("shm");
+        set_permissions(&shm, Permissions::from_mode(0o755)).unwrap();
+        super::share_queue_dir(&mmf);
+        for folder in mmf.ancestors().take(3) {
+            assert_eq!(mode(folder), 0o1777, "{}", folder.display());
+        }
+        assert_eq!(mode(&shm), 0o755);
+
+        let private = root.path().join("private");
+        create_dir_all(private.join("interprocess/mmf")).unwrap();
+        set_permissions(&private, Permissions::from_mode(0o700)).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&private, &linked).unwrap();
+        super::share_queue_dir(&linked.join("interprocess/mmf"));
+        assert_eq!(mode(&private), 0o700);
+        assert_ne!(mode(&private.join("interprocess/mmf")), 0o1777);
     }
 
     #[test]

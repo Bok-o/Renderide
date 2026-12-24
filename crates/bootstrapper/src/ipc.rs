@@ -9,7 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use interprocess::{Publisher, QueueFactory, QueueOptions, Subscriber, default_memory_dir};
+use interprocess::{
+    OpenError, Publisher, QueueFactory, QueueOptions, Subscriber, default_memory_dir,
+};
 
 use crate::BootstrapError;
 
@@ -46,6 +48,26 @@ fn make_queue_options(name: &str, dir: &Path) -> Result<QueueOptions, BootstrapE
         .map_err(BootstrapError::QueueOptionsInvalid)
 }
 
+/// Names the folder of the queues that could not be opened, and the way out if it is known.
+fn queue_open_error(dir: &Path, OpenError(error): OpenError) -> OpenError {
+    if !cfg!(unix) {
+        return OpenError(error);
+    }
+    let hint = if error.kind() == std::io::ErrorKind::PermissionDenied && cfg!(target_os = "linux")
+    {
+        " Another account of this computer may have used Resonite before. Restart the computer, then try again."
+    } else {
+        ""
+    };
+    OpenError(std::io::Error::new(
+        error.kind(),
+        format!(
+            "Could not open the shared memory in {}: {error}.{hint}",
+            dir.display()
+        ),
+    ))
+}
+
 /// Subscriber + publisher pair used for Host <-> bootstrapper messaging.
 pub struct BootstrapQueues {
     /// Host -> bootstrapper (`*_in` from Host's perspective).
@@ -67,8 +89,12 @@ impl BootstrapQueues {
         let outgoing_opts = make_queue_options(&outgoing_name, &dir)?;
 
         let factory = QueueFactory::new();
-        let incoming = factory.create_subscriber(incoming_opts)?;
-        let outgoing = factory.create_publisher(outgoing_opts)?;
+        let incoming = factory
+            .create_subscriber(incoming_opts)
+            .map_err(|error| queue_open_error(&dir, error))?;
+        let outgoing = factory
+            .create_publisher(outgoing_opts)
+            .map_err(|error| queue_open_error(&dir, error))?;
 
         Ok(Self { incoming, outgoing })
     }
@@ -118,6 +144,19 @@ pub(crate) fn open_bootstrap_queues_with_host_endpoints(
 mod tests {
     use super::*;
     use crate::test_env::lock_interprocess_env;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_of_another_account_is_explained() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = queue_open_error(Path::new("/dev/shm/x"), OpenError(denied)).to_string();
+        assert!(message.contains("/dev/shm/x"));
+        assert!(message.contains("Restart the computer"));
+
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        let message = queue_open_error(Path::new("/dev/shm/x"), OpenError(full)).to_string();
+        assert!(!message.contains("Restart"));
+    }
 
     #[test]
     fn bootstrap_queue_base_names_match_suffixes() {
