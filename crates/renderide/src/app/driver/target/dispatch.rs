@@ -64,7 +64,7 @@ impl Barrier {
             }
         }
 
-        if self.since.elapsed() >= Duration::from_secs(1) {
+        if self.since.elapsed() >= Duration::from_mins(1) {
             self.waits.sort_unstable();
             let waits = self.waits.len();
             let percentile = |p: usize| {
