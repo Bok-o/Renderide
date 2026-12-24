@@ -916,6 +916,10 @@ impl DataTransferState {
 
         let atoms = self.xconn.atoms();
         let selection = clipboard.selection_atom(atoms);
+        // Nothing has been copied yet, which is not an error.
+        if matches!(self.xconn.selection_owner(selection), Ok(None)) {
+            return;
+        }
         let property = clipboard.property_atom(atoms);
         if let Err(e) = self.xconn.convert_selection(xwindow, selection, atoms[TARGETS], property) {
             let selection = self.xconn.atom_str(selection);
